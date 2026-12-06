@@ -972,7 +972,53 @@ pub fn map_driver_err_to_outcome(err: &ArmDriverError) -> MotorWriteOutcome {
     }
 }
 
+/// Zero-allocation snapshot of torque-shadow backlog and overflow/loss watermarks sampled on the
+/// RT thread for PR4a-2 step-1 baseline measurement (`feature = "rt-probe"`).
+#[cfg(all(feature = "rt-probe", not(target_arch = "wasm32")))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShadowProbeOverflowSnapshot {
+    pub fifo_len: u32,
+    pub tap_len: u32,
+    pub tap_dropped: u64,
+    pub staging_overflow_events: u64,
+    pub staging_dropped_records: u64,
+    pub driver_staging_dropped: u64,
+    pub ring_overflow_events: u64,
+    pub ring_dropped_records: u64,
+    pub interval_unverifiable: bool,
+}
+
 impl crate::torque::shadow::ShadowRuntime {
+    /// Read-only, zero-allocation snapshot of owner FIFO, tap buffer, driver staging, and ring
+    /// backlog / overflow counters for `rt-probe` baseline attribution.
+    #[cfg(all(feature = "rt-probe", not(target_arch = "wasm32")))]
+    #[inline]
+    pub fn probe_overflow_snapshot(&self) -> ShadowProbeOverflowSnapshot {
+        use std::sync::atomic::Ordering;
+        let (tap_len, tap_dropped) = self
+            .inner
+            .as_ref()
+            .map_or((0, 0), |i| (i.tap_buf.len().min(u32::MAX as usize) as u32, i.tap_buf.dropped));
+        ShadowProbeOverflowSnapshot {
+            fifo_len: self.pending_len.min(u32::MAX as usize) as u32,
+            tap_len,
+            tap_dropped,
+            staging_overflow_events: self.overflow.staging_overflow_events.load(Ordering::Relaxed),
+            staging_dropped_records: self.overflow.staging_dropped_records.load(Ordering::Relaxed),
+            driver_staging_dropped: self.overflow.staging_live_dropped.load(Ordering::Relaxed),
+            ring_overflow_events: self.overflow.ring_overflow_events.load(Ordering::Relaxed),
+            ring_dropped_records: self.overflow.ring_dropped_records.load(Ordering::Relaxed),
+            interval_unverifiable: self.overflow.interval_unverifiable_mirror.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Monotonic capture order sequence counter (used by `rt-probe` to count items captured).
+    #[cfg(all(feature = "rt-probe", not(target_arch = "wasm32")))]
+    #[inline]
+    pub fn probe_capture_order_seq(&self) -> u64 {
+        self.next_order_seq
+    }
+
     /// Allocate the next shared monotonic capture order sequence across immediate FIFO inputs
     /// (`Stop`, `LeaseLoss`, `Grasp`, `Release`, ...) and post-call driver tap records.
     #[inline]
@@ -1115,8 +1161,15 @@ impl crate::torque::shadow::ShadowRuntime {
         if !self.is_enabled() {
             return;
         }
+        let _probe_cap_t0 = crate::rt_core::probe::phase_start!();
+        let _probe_seq0 = self.next_order_seq;
         if !drv.shadow().uses_post_call_executor_tap() {
             self.drain_from_driver(drv);
+            crate::rt_core::probe::mark!(
+                shadow_capture,
+                _probe_cap_t0,
+                self.next_order_seq.wrapping_sub(_probe_seq0) as usize
+            );
             return;
         }
         let order_seq = &mut self.next_order_seq;
@@ -1125,6 +1178,11 @@ impl crate::torque::shadow::ShadowRuntime {
                 .tap_buf
                 .tap_read_post_call_with_seq(drv, states, dof, order_seq);
         }
+        crate::rt_core::probe::mark!(
+            shadow_capture,
+            _probe_cap_t0,
+            self.next_order_seq.wrapping_sub(_probe_seq0) as usize
+        );
     }
 
     /// Post-call executor tap after a bounded motion/hold write returns.
@@ -1141,8 +1199,15 @@ impl crate::torque::shadow::ShadowRuntime {
         if !self.is_enabled() {
             return;
         }
+        let _probe_cap_t0 = crate::rt_core::probe::phase_start!();
+        let _probe_seq0 = self.next_order_seq;
         if !drv.shadow().uses_post_call_write_tap() {
             self.drain_from_driver(drv);
+            crate::rt_core::probe::mark!(
+                shadow_capture,
+                _probe_cap_t0,
+                self.next_order_seq.wrapping_sub(_probe_seq0) as usize
+            );
             return;
         }
         let order_seq = &mut self.next_order_seq;
@@ -1157,6 +1222,11 @@ impl crate::torque::shadow::ShadowRuntime {
                 order_seq,
             );
         }
+        crate::rt_core::probe::mark!(
+            shadow_capture,
+            _probe_cap_t0,
+            self.next_order_seq.wrapping_sub(_probe_seq0) as usize
+        );
     }
 
     /// Post-call executor tap after an enable/disable start or poll call returns (uses caller's
@@ -1207,6 +1277,8 @@ impl crate::torque::shadow::ShadowRuntime {
         if !self.is_enabled() {
             return;
         }
+        let _probe_cap_t0 = crate::rt_core::probe::phase_start!();
+        let _probe_seq0 = self.next_order_seq;
         if !drv.shadow().uses_post_call_write_tap() {
             let drained_writes = self.drain_from_driver_counting_writes(drv);
             if drv.shadow().stages_own_write_results() {
@@ -1263,6 +1335,11 @@ impl crate::torque::shadow::ShadowRuntime {
                     }
                 }
             }
+            crate::rt_core::probe::mark!(
+                shadow_capture,
+                _probe_cap_t0,
+                self.next_order_seq.wrapping_sub(_probe_seq0) as usize
+            );
             return;
         }
         let order_seq = &mut self.next_order_seq;
@@ -1278,6 +1355,11 @@ impl crate::torque::shadow::ShadowRuntime {
                 order_seq,
             );
         }
+        crate::rt_core::probe::mark!(
+            shadow_capture,
+            _probe_cap_t0,
+            self.next_order_seq.wrapping_sub(_probe_seq0) as usize
+        );
     }
 
     /// Post-call executor tap for pure read-only serial quarantines (e.g. after `end_release`).
@@ -1286,10 +1368,17 @@ impl crate::torque::shadow::ShadowRuntime {
         if !self.is_enabled() || !drv.shadow().uses_post_call_executor_tap() {
             return;
         }
+        let _probe_cap_t0 = crate::rt_core::probe::phase_start!();
+        let _probe_seq0 = self.next_order_seq;
         let order_seq = &mut self.next_order_seq;
         if let Some(ref mut inner) = self.inner {
             inner.tap_buf.pull_driver_quarantines_with_seq(drv, order_seq);
         }
+        crate::rt_core::probe::mark!(
+            shadow_capture,
+            _probe_cap_t0,
+            self.next_order_seq.wrapping_sub(_probe_seq0) as usize
+        );
     }
 
     /// Post-call executor tap after `service_post_output` / `service_scheduled_shutdown`:
@@ -1309,6 +1398,8 @@ impl crate::torque::shadow::ShadowRuntime {
         if !self.is_enabled() || !drv.shadow().uses_post_call_executor_tap() {
             return;
         }
+        let _probe_cap_t0 = crate::rt_core::probe::phase_start!();
+        let _probe_seq0 = self.next_order_seq;
         let order_seq = &mut self.next_order_seq;
         let Some(ref mut inner) = self.inner else {
             return;
@@ -1330,6 +1421,11 @@ impl crate::torque::shadow::ShadowRuntime {
             live_stopped,
         );
         inner.tap_buf.pull_driver_quarantines_with_seq(drv, order_seq);
+        crate::rt_core::probe::mark!(
+            shadow_capture,
+            _probe_cap_t0,
+            self.next_order_seq.wrapping_sub(_probe_seq0) as usize
+        );
     }
 
     /// Test-only helper: commits the tap buffer and returns a snapshot of the merged `pending_inputs`
