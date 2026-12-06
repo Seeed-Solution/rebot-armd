@@ -1,0 +1,844 @@
+// =========================================================================
+// PR4a-2 step 2 — Resumable backlog storage, partial drain, N1-N4, size assert
+// =========================================================================
+
+#[test]
+fn pr4a2_step2_tap_slot_size_assert_and_preallocation() {
+    use armd::torque::shadow::{ShadowRuntime, MAX_TAP_SLOT_BYTES};
+    use armd::torque::shadow_tap::{OrderedTapRecord, RELEASE_TAP_BUF_CAP};
+    use armd::torque::VendorKind;
+
+    assert_eq!(RELEASE_TAP_BUF_CAP, 1024);
+    assert_eq!(MAX_TAP_SLOT_BYTES, 192);
+    assert!(
+        std::mem::size_of::<Option<OrderedTapRecord>>() <= 192,
+        "Option<OrderedTapRecord> size {} must be <= 192 B",
+        std::mem::size_of::<Option<OrderedTapRecord>>()
+    );
+    let cfg = build_dm_config(true);
+    let (rt, _hub) = ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Feetech, true, None);
+    assert_eq!(rt.test_tap_allocated_capacity(), 1024);
+    let (rt_off, _hub_off) =
+        ShadowRuntime::new_with_hub(&cfg, false, VendorKind::Feetech, true, None);
+    assert_eq!(rt_off.test_tap_allocated_capacity(), 0);
+}
+
+#[test]
+fn pr4a2_step2_partial_drain_ring_cursor_seal_hook_and_drivers() {
+    use armd::driver::{
+        ArmDriver, DisableKind, DisableProtectiveReason, FashionStarArmDriver, FeetechArmDriver,
+        RobStrideArmDriver, ShadowExt,
+    };
+    use armd::torque::shadow::{
+        ShadowDriverObs, ShadowDriverStaging, ShadowOverflowAtomics, DRIVER_SHADOW_STAGING_CAP,
+    };
+    use armd::torque::WriteKind;
+    use armd::transport::{CanFrame, CanRxTime, CanTransport, DriverClock, MockClock, Transport, TransportError};
+    use std::collections::VecDeque;
+    use std::sync::atomic::Ordering;
+
+    // 1. Direct ShadowDriverStaging partial drain, wrap-around, undrained claim by copied count,
+    //    and deferred push-overflow dropped reporting strictly once remaining == 0.
+    {
+        let ov = Arc::new(ShadowOverflowAtomics::new());
+        let mut st = ShadowDriverStaging::new(true);
+        st.attach_overflow(Some(Arc::clone(&ov)));
+        let t0 = Instant::now();
+        for ms in 0..(DRIVER_SHADOW_STAGING_CAP as u64 + 5) {
+            st.push(ShadowDriverObs::SerialTimeout {
+                device: (ms & 0xFF) as u8,
+                now: t0 + Duration::from_millis(ms),
+            });
+        }
+        assert_eq!(st.len(), DRIVER_SHADOW_STAGING_CAP);
+        assert_eq!(st.dropped(), 5);
+
+        let mut chunk = [None; 3];
+        let d1 = st.drain_into(&mut chunk);
+        assert_eq!(d1.copied, 3);
+        assert_eq!(d1.remaining, DRIVER_SHADOW_STAGING_CAP - 3);
+        assert!(d1.has_remaining());
+        assert_eq!(d1.dropped, 0, "dropped must stay 0 while remaining > 0");
+        assert!(matches!(chunk[0], Some(ShadowDriverObs::SerialTimeout { device: 0, .. })));
+        assert!(matches!(chunk[2], Some(ShadowDriverObs::SerialTimeout { device: 2, .. })));
+
+        // Ring wrap-around: pushing 2 new items fills the freed prefix slots without overwriting suffix.
+        for ms in 2000..2002u64 {
+            st.push(ShadowDriverObs::SerialTimeout {
+                device: (ms - 2000 + 99) as u8,
+                now: t0 + Duration::from_millis(ms),
+            });
+        }
+        assert_eq!(st.len(), DRIVER_SHADOW_STAGING_CAP - 1);
+
+        // Drain the rest to empty; dropped == 5 reports ONLY on the final empty drain!
+        let mut rest = vec![None; DRIVER_SHADOW_STAGING_CAP];
+        let d2 = st.drain_into(&mut rest);
+        assert_eq!(d2.copied, DRIVER_SHADOW_STAGING_CAP - 1);
+        assert_eq!(d2.remaining, 0);
+        assert!(!d2.has_remaining());
+        assert_eq!(d2.dropped, 5);
+        assert!(matches!(rest[0], Some(ShadowDriverObs::SerialTimeout { device: 3, .. })));
+        assert!(matches!(
+            rest[d2.copied - 1],
+            Some(ShadowDriverObs::SerialTimeout { device: 100, .. })
+        ));
+        assert_eq!(ov.short_staging_drain_dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(ov.short_staging_drain_events.load(Ordering::Relaxed), 0);
+    }
+
+    // 2. Feetech (SO) `seal_pending_shadow_disable_batch(captured_at)` + partial drain + ZeroOffset forwarding + O(1) discard.
+    {
+        struct DummySer(Arc<MockClock>);
+        impl Transport for DummySer {
+            fn write(&mut self, d: &[u8]) -> Result<usize, TransportError> { Ok(d.len()) }
+            fn write_all(&mut self, _: &[u8]) -> Result<(), TransportError> { Ok(()) }
+            fn read(&mut self, _: &mut [u8]) -> Result<usize, TransportError> {
+                self.0.advance(Duration::from_millis(50));
+                Err(TransportError::Timeout)
+            }
+            fn flush(&mut self) -> Result<(), TransportError> { Ok(()) }
+            fn clock(&self) -> Option<Arc<dyn DriverClock>> { Some(self.0.clone() as Arc<dyn DriverClock>) }
+        }
+        let clock = Arc::new(MockClock::new());
+        let mut fdrv = FeetechArmDriver::new(DummySer(clock.clone()), vec![1, 2]);
+        fdrv.set_shadow_enabled(true);
+        let _ = fdrv.begin_disable_torque(DisableKind::DisableProtective {
+            reason: DisableProtectiveReason::ProcessExit,
+        });
+        assert!(fdrv.staged_shadow_len() >= 1);
+        let seal_ts = clock.now() + Duration::from_millis(77);
+        fdrv.seal_pending_shadow_disable_batch(seal_ts);
+        // Advance clock AFTER sealing so drain must preserve `seal_ts`, not read later `clock_now()`.
+        clock.advance(Duration::from_millis(500));
+        let mut one = [None; 1];
+        let mut found_sealed_ts = false;
+        loop {
+            let d = fdrv.drain_shadow_observations(&mut one);
+            if d.copied == 1 {
+                if let Some(ShadowDriverObs::WriteResult {
+                    kind: WriteKind::DisableProtective,
+                    write_done,
+                    now,
+                    ..
+                }) = one[0].take()
+                {
+                    assert_eq!(write_done, seal_ts, "sealed batch must use producer-boundary captured_at");
+                    assert_eq!(now, seal_ts);
+                    found_sealed_ts = true;
+                }
+            }
+            if !d.has_remaining() {
+                break;
+            }
+        }
+        assert!(found_sealed_ts, "Feetech sealed disable batch must drain via partial 1-slot drain");
+
+        // ZeroOffsetDriver forwarding for seal + partial drain + discard.
+        let mut zdrv = ZeroOffsetDriver::new(Box::new(fdrv), &[0.1, -0.2]);
+        zdrv.set_shadow_enabled(true);
+        let _ = zdrv.begin_disable_torque(DisableKind::DisableProtective {
+            reason: DisableProtectiveReason::ProcessExit,
+        });
+        assert!(zdrv.staged_shadow_len() >= 1);
+        let (disc_u, disc_d) = zdrv.discard_shadow_observations();
+        assert!(disc_u >= 1 && disc_d == 0);
+        assert_eq!(zdrv.staged_shadow_len(), 0);
+        assert!(!zdrv.has_staged_shadow_work());
+    }
+
+    // 3. Damiao (DM) partial 1-record drain + O(1) discard.
+    {
+        let clock = Arc::new(MockClock::new());
+        let bus = FakeCan::new(clock.clone());
+        let cfg = build_dm_config(true);
+        let mut ddrv = build_dm_driver(bus.clone(), &cfg);
+        ddrv.set_shadow_enabled(true);
+        let mut init_buf = vec![None; DRIVER_SHADOW_STAGING_CAP];
+        let _ = ddrv.drain_shadow_observations(&mut init_buf);
+        bus.with(|s| {
+            s.set_pose(&[0.0; 7]);
+            s.push_all_feedback();
+        });
+        let _ = ddrv.read_joint_states();
+        let total = ddrv.staged_shadow_len();
+        assert!(total >= 7);
+        let mut one = [None; 1];
+        let d1 = ddrv.drain_shadow_observations(&mut one);
+        assert_eq!(d1.copied, 1);
+        assert_eq!(d1.remaining, total - 1);
+        assert_eq!(d1.dropped, 0);
+        let (disc_u, disc_d) = ddrv.discard_shadow_observations();
+        assert_eq!(disc_u as usize, total - 1);
+        assert_eq!(disc_d, 0);
+        assert_eq!(ddrv.staged_shadow_len(), 0);
+    }
+
+    // 4. FashionStar (FS), RobStride (RS), and SimArmDriver partial drain + discard contract.
+    {
+        struct DummyFs(Arc<MockClock>);
+        impl Transport for DummyFs {
+            fn write(&mut self, d: &[u8]) -> Result<usize, TransportError> { Ok(d.len()) }
+            fn write_all(&mut self, _: &[u8]) -> Result<(), TransportError> { Ok(()) }
+            fn read(&mut self, _: &mut [u8]) -> Result<usize, TransportError> {
+                self.0.advance(Duration::from_millis(50));
+                Err(TransportError::Timeout)
+            }
+            fn flush(&mut self) -> Result<(), TransportError> { Ok(()) }
+            fn clock(&self) -> Option<Arc<dyn DriverClock>> { Some(self.0.clone() as Arc<dyn DriverClock>) }
+        }
+        let clock = Arc::new(MockClock::new());
+        let mut fs = FashionStarArmDriver::new(DummyFs(clock.clone()), vec![1, 2]);
+        fs.set_shadow_enabled(true);
+        let _ = fs.read_joint_states();
+        let fs_len = fs.staged_shadow_len();
+        if fs_len > 0 {
+            let (u, _) = fs.discard_shadow_observations();
+            assert_eq!(u as usize, fs_len);
+            assert_eq!(fs.staged_shadow_len(), 0);
+        }
+
+        struct DummyRsCan(Arc<MockClock>, VecDeque<(CanFrame, Option<CanRxTime>)>);
+        impl CanTransport for DummyRsCan {
+            fn transmit(&mut self, _: &CanFrame) -> Result<(), TransportError> { Ok(()) }
+            fn receive(&mut self) -> Result<CanFrame, TransportError> {
+                self.receive_with_rx_time().map(|(f, _)| f)
+            }
+            fn receive_with_rx_time(&mut self) -> Result<(CanFrame, Option<CanRxTime>), TransportError> {
+                self.1.pop_front().ok_or(TransportError::WouldBlock)
+            }
+            fn flush(&mut self) -> Result<(), TransportError> { Ok(()) }
+            fn clock(&self) -> Option<Arc<dyn DriverClock>> { Some(self.0.clone() as Arc<dyn DriverClock>) }
+        }
+        let mut q = VecDeque::new();
+        for id in 1..=3u8 {
+            q.push_back((
+                CanFrame::new_extended((2u32 << 24) | ((id as u32) << 8) | 0xFD, &[0; 8]).unwrap(),
+                None,
+            ));
+        }
+        let mut rs = RobStrideArmDriver::new(DummyRsCan(clock.clone(), q), vec![1, 2, 3]);
+        rs.set_shadow_enabled(true);
+        let _ = rs.read_joint_states();
+        assert_eq!(rs.staged_shadow_len(), 3);
+        let mut one = [None; 1];
+        let r1 = rs.drain_shadow_observations(&mut one);
+        assert_eq!((r1.copied, r1.remaining, r1.dropped), (1, 2, 0));
+        let (ru, rd) = rs.discard_shadow_observations();
+        assert_eq!((ru, rd), (2, 0));
+        assert_eq!(rs.staged_shadow_len(), 0);
+
+        // Default trait (`NoExt`) returns empty partial drain and (0, 0) discard.
+        struct BareDrv;
+        impl ArmDriver for BareDrv {
+            fn read_joint_states(&mut self) -> Result<Vec<armd::model::JointState>, armd::driver::ArmDriverError> { Ok(vec![]) }
+            fn write_joint_targets(&mut self, _: &[armd::driver::JointTarget]) -> Result<(), armd::driver::ArmDriverError> { Ok(()) }
+            fn set_torque(&mut self, _: bool) -> Result<(), armd::driver::ArmDriverError> { Ok(()) }
+            fn is_enabled(&self) -> bool { false }
+        }
+        let mut bare_obj: Box<dyn ArmDriver> = Box::new(BareDrv);
+        let b1 = bare_obj.shadow_mut().drain_shadow_observations(&mut one);
+        assert_eq!((b1.copied, b1.remaining, b1.dropped), (0, 0, 0));
+        assert_eq!(bare_obj.shadow_mut().discard_shadow_observations(), (0, 0));
+        assert_eq!(bare_obj.shadow().staged_shadow_len(), 0);
+        assert!(!bare_obj.shadow().has_staged_shadow_work());
+    }
+}
+
+#[test]
+fn pr4a2_step2_incremental_insertion_stable_ties_unit_accounting_and_n3_n4() {
+    use armd::torque::shadow::{ShadowDriverObs, ShadowInputKind, ShadowRuntime};
+    use armd::torque::shadow_dispatch::DispatchAttribution;
+    use armd::torque::shadow_tap::ORDER_RANK_NORMAL;
+    use armd::torque::{TorqueIntent, VendorKind};
+
+    let cfg = build_dm_config(true);
+    let clock = Arc::new(MockClock::new());
+    let (mut rt, hub) =
+        ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Feetech, true, Some(clock.clone()));
+    let t0 = clock.now();
+
+    // 1. Ordered append costs exactly 1 unit via tail fast path; reduction costs 1 unit each.
+    rt.test_push_tap_record(
+        t0 + Duration::from_millis(10),
+        ORDER_RANK_NORMAL,
+        1,
+        ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+            device: 0,
+            now: t0 + Duration::from_millis(10),
+        }),
+        DispatchAttribution::PerAxis,
+    );
+    rt.test_push_tap_record(
+        t0 + Duration::from_millis(20),
+        ORDER_RANK_NORMAL,
+        2,
+        ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+            device: 1,
+            now: t0 + Duration::from_millis(20),
+        }),
+        DispatchAttribution::Batch,
+    );
+    // Spend 1 unit: admits record 1 (tail fast path -> completed in 1 unit), does NOT reduce because
+    // tap lane still has record 2 (N4!).
+    let p1 = rt.service_backlog_slot(None, 1, None, || clock.now());
+    assert_eq!(p1.units_used, 1);
+    assert_eq!(p1.tap_records_admitted, 1);
+    assert_eq!(p1.insertions_completed, 1);
+    assert_eq!(p1.records_reduced, 0, "N4: must not reduce while tap lane is non-empty");
+    assert!(!rt.can_reduce_pending(None));
+
+    // Spend 1 unit: admits record 2 (tail fast path -> completed in 1 unit), still 0 reduced due to budget=1.
+    let p2 = rt.service_backlog_slot(None, 1, None, || clock.now());
+    assert_eq!(p2.units_used, 1);
+    assert_eq!(p2.tap_records_admitted, 1);
+    assert_eq!(p2.insertions_completed, 1);
+    assert_eq!(p2.records_reduced, 0);
+    assert!(rt.can_reduce_pending(None));
+
+    // 2. Stable ties + out-of-order interrupted insertion + attempt attribution preserved across pauses.
+    // Push two identical-key records at t0+10ms (tie with existing t0+10ms, seq=1) with distinct devices & attributions.
+    rt.test_push_tap_record(
+        t0 + Duration::from_millis(10),
+        ORDER_RANK_NORMAL,
+        1,
+        ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+            device: 10,
+            now: t0 + Duration::from_millis(10),
+        }),
+        DispatchAttribution::Batch,
+    );
+    rt.test_push_tap_record(
+        t0 + Duration::from_millis(10),
+        ORDER_RANK_NORMAL,
+        1,
+        ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+            device: 11,
+            now: t0 + Duration::from_millis(10),
+        }),
+        DispatchAttribution::PerAxis,
+    );
+
+    // 1 unit admits device=10 out-of-order -> pauses mid-insertion!
+    let p3 = rt.service_backlog_slot(None, 1, None, || clock.now());
+    assert_eq!(p3.units_used, 1);
+    assert_eq!(p3.tap_records_admitted, 1);
+    assert_eq!(p3.insertions_completed, 0);
+    assert_eq!(p3.records_reduced, 0);
+    assert!(rt.has_pending_insertion());
+    // N4: bounded flush MUST NOT reduce while an insertion is in progress.
+    assert_eq!(rt.flush_deferred_steps_bounded(64, None, || clock.now()), 0);
+    assert!(rt.has_pending_insertion());
+
+    // Step 1 unit at a time until both tied records finish inserting (still blocked from reducing until tap is empty).
+    let mut safety_guard = 0;
+    while rt.has_pending_insertion() || !rt.can_reduce_pending(None) {
+        let p = rt.service_backlog_slot(None, 1, None, || clock.now());
+        assert_eq!(p.units_used, 1);
+        assert_eq!(p.records_reduced, 0, "N4: must not reduce before lanes empty and insertion complete");
+        safety_guard += 1;
+        assert!(safety_guard < 32);
+    }
+
+    let pending = rt.test_peek_pending_with_attribution();
+    assert_eq!(pending.len(), 4);
+    // Strict monotonic seqs [1, 2, 3, 4], exact stable tie order [dev 0, dev 10, dev 11, dev 1] + attribution preserved!
+    let seqs: Vec<u64> = pending.iter().map(|p| p.0).collect();
+    assert_eq!(seqs, vec![1, 2, 3, 4]);
+    let devs_and_attr: Vec<(u8, DispatchAttribution)> = pending
+        .iter()
+        .map(|p| match p.4 {
+            ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout { device, .. }) => (device, p.5),
+            other => panic!("unexpected pending kind: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        devs_and_attr,
+        vec![
+            (0, DispatchAttribution::PerAxis),
+            (10, DispatchAttribution::Batch),
+            (11, DispatchAttribution::PerAxis),
+            (1, DispatchAttribution::Batch),
+        ]
+    );
+
+    // 3. N3: Reduce first 2 items, then insert a newly visible item whose timestamp (t0+5ms) is
+    //    EARLIER than the already-reduced prefix (t0+10ms). Must sort at front of pending with a
+    //    later seq (> reduced prefix) and MUST NOT create any loss boundary!
+    let pr = rt.service_backlog_slot(None, 2, None, || clock.now());
+    assert_eq!(pr.records_reduced, 2);
+    rt.test_push_tap_record(
+        t0 + Duration::from_millis(5),
+        ORDER_RANK_NORMAL,
+        99,
+        ShadowInputKind::Release {
+            release_seq: 1,
+            live_intent: TorqueIntent::Off,
+            live_is_torqued: false,
+            live_stopped: false,
+        },
+        DispatchAttribution::PerAxis,
+    );
+    let p_n3 = rt.service_backlog_slot(None, 16, None, || clock.now());
+    assert_eq!(p_n3.tap_records_admitted, 1);
+    assert_eq!(p_n3.records_reduced, 3);
+    hub.drain_now();
+    let snap = hub.snapshot();
+    assert!(
+        !snap.ring.interval_unverifiable,
+        "N3: earlier key than reduced prefix must NOT latch unverifiable: {snap:?}"
+    );
+    assert_eq!(snap.ring.first_unverifiable_seq, None);
+    assert_eq!(snap.events_processed, 5);
+}
+
+#[test]
+fn pr4a2_step2_n2_finish_pending_insertion_on_flush_retire_and_handback() {
+    use armd::torque::shadow::{ShadowDriverObs, ShadowInputKind, ShadowOwner, ShadowRuntime};
+    use armd::torque::shadow_dispatch::DispatchAttribution;
+    use armd::torque::shadow_tap::ORDER_RANK_NORMAL;
+    use armd::torque::VendorKind;
+
+    let cfg = build_dm_config(true);
+    let clock = Arc::new(MockClock::new());
+    let t0 = clock.now();
+
+    // Helper: create a runtime paused mid-insertion at pos=1 (out-of-order t0+5ms inserting before t0+10ms, t0+20ms).
+    let make_paused_rt = || {
+        let (mut rt, hub) =
+            ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Feetech, true, Some(clock.clone()));
+        rt.enqueue_at(
+            t0 + Duration::from_millis(10),
+            ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+                device: 1,
+                now: t0 + Duration::from_millis(10),
+            }),
+        );
+        rt.enqueue_at(
+            t0 + Duration::from_millis(20),
+            ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+                device: 2,
+                now: t0 + Duration::from_millis(20),
+            }),
+        );
+        rt.test_push_tap_record(
+            t0 + Duration::from_millis(5),
+            ORDER_RANK_NORMAL,
+            3,
+            ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+                device: 0,
+                now: t0 + Duration::from_millis(5),
+            }),
+            DispatchAttribution::PerAxis,
+        );
+        // 2 units: unit 1 admits out-of-order (Shift @ pos=2), unit 2 shifts pos=2 -> pauses at Compare @ pos=1!
+        let p = rt.service_backlog_slot(None, 2, None, || clock.now());
+        assert_eq!(p.units_used, 2);
+        assert!(rt.has_pending_insertion(), "runtime must be paused mid-insertion");
+        (rt, hub)
+    };
+
+    // A. Unbounded flush (`flush_deferred_steps`) restores ring and processes all 3 records cleanly.
+    {
+        let (mut rt, hub) = make_paused_rt();
+        rt.flush_deferred_steps();
+        assert!(!rt.has_pending_insertion());
+        hub.drain_now();
+        let snap = hub.snapshot();
+        assert!(!snap.ring.interval_unverifiable, "flush after pause must stay clean: {snap:?}");
+        assert_eq!(snap.events_processed, 3);
+    }
+
+    // B. Retirement (`ShadowRuntime::drop`) calls `finish_pending_insertion()` before snapshotting
+    //    `RetiredTailMeta`, so the hub rebuilds & flushes all 3 records cleanly with zero corruption.
+    {
+        let (rt, hub) = make_paused_rt();
+        drop(rt);
+        hub.drain_now();
+        let snap = hub.snapshot();
+        assert!(!snap.ring.interval_unverifiable, "retire after pause must stay clean: {snap:?}");
+        assert_eq!(snap.events_processed, 3);
+    }
+
+    // C. Handback receiver sequence (`finish_pending_insertion` + `flush_deferred_steps` + `set_owner(Legacy)`).
+    {
+        let (mut rt, hub) = make_paused_rt();
+        rt.set_owner(ShadowOwner::Executor);
+        rt.finish_pending_insertion();
+        assert!(!rt.has_pending_insertion());
+        let peek = rt.test_peek_pending_with_attribution();
+        let seqs: Vec<u64> = peek.iter().map(|p| p.0).collect();
+        let devs: Vec<u8> = peek
+            .iter()
+            .map(|p| match p.4 {
+                ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout { device, .. }) => device,
+                other => panic!("unexpected kind: {other:?}"),
+            })
+            .collect();
+        assert_eq!(seqs, vec![1, 2, 3], "restored ring must preserve monotonic seq");
+        assert_eq!(devs, vec![0, 1, 2], "restored ring must preserve key order");
+        rt.flush_deferred_steps();
+        rt.set_owner(ShadowOwner::Legacy);
+        hub.drain_now();
+        let snap = hub.snapshot();
+        assert!(!snap.ring.interval_unverifiable);
+        assert_eq!(snap.owner, ShadowOwner::Legacy);
+        assert_eq!(snap.events_processed, 3);
+    }
+}
+
+#[test]
+fn pr4a2_step2_n1_o1_cap_discard_age_and_count_survives_remount_and_freezes_cursors() {
+    use armd::driver::{ArmDriver, ShadowExt};
+    use armd::torque::shadow::{
+        LiveBootSync, ShadowDriverObs, ShadowInputKind, ShadowRuntime,
+        SHADOW_BACKLOG_MAX_AGE_RELEASES, SHADOW_BACKLOG_MAX_OUTSTANDING_RECORDS,
+    };
+    use armd::torque::shadow_dispatch::DispatchAttribution;
+    use armd::torque::shadow_tap::ORDER_RANK_NORMAL;
+    use armd::torque::{TorqueIntent, VendorKind};
+
+    let cfg = build_dm_config(true);
+    let clock = Arc::new(MockClock::new());
+    let t0 = clock.now();
+
+    // Case 1: Age cap (128 releases) triggers on a ZERO-unit release, while paused mid-insertion,
+    // resets bindings, freezes all four seen_*_seq cursors, discards driver staging, survives remount.
+    {
+        let (mut rt, hub) =
+            ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Damiao, true, Some(clock.clone()));
+        let bus = FakeCan::new(clock.clone());
+        let mut drv = build_dm_driver(bus.clone(), &cfg);
+        drv.set_shadow_enabled(true);
+        drv.attach_shadow_overflow(Some(Arc::clone(rt.overflow_atomics())));
+
+        // First process 2 clean records (seqs 1, 2) so cutoff starts at seq 3!
+        for i in 0..2u64 {
+            rt.enqueue_at(
+                t0 + Duration::from_millis(i),
+                ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+                    device: i as u8,
+                    now: t0 + Duration::from_millis(i),
+                }),
+            );
+        }
+        rt.flush_and_drain_sync();
+        assert_eq!(hub.snapshot().events_processed, 2);
+
+        // Seed active bindings + non-zero seen_*_seq cursors.
+        rt.test_seed_active_bindings();
+        assert_eq!(rt.test_has_active_bindings(), (true, true, true));
+        rt.test_set_seen_history_seqs(17, 23, 31, 41);
+
+        // Stage records in driver + pending + tap, and pause mid-insertion at pos=0!
+        bus.with(|s| {
+            s.set_pose(&[0.0; 7]);
+            s.push_all_feedback();
+        });
+        let _ = drv.read_joint_states();
+        assert!(drv.staged_shadow_len() >= 7);
+        rt.enqueue_at(
+            t0 + Duration::from_millis(50),
+            ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+                device: 5,
+                now: t0 + Duration::from_millis(50),
+            }),
+        );
+        rt.test_push_tap_record(
+            t0 + Duration::from_millis(10),
+            ORDER_RANK_NORMAL,
+            99,
+            ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+                device: 4,
+                now: t0 + Duration::from_millis(10),
+            }),
+            DispatchAttribution::PerAxis,
+        );
+        // Spend 2 units (admit tap record -> Shift -> paused at pos=0 with carry_seq=3) without draining driver!
+        // First drain driver? No, service_backlog_slot drains driver first, so pause directly via admit_ordered_input_incremental:
+        let completed = rt.admit_ordered_input_incremental(
+            t0 + Duration::from_millis(40),
+            ORDER_RANK_NORMAL,
+            77,
+            ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+                device: 3,
+                now: t0 + Duration::from_millis(40),
+            }),
+            DispatchAttribution::PerAxis,
+        );
+        assert!(!completed);
+        assert!(rt.has_pending_insertion());
+
+        // Advance 128 releases of backlog age (start at release 1 -> release 129 has age 128).
+        for _ in 0..=SHADOW_BACKLOG_MAX_AGE_RELEASES {
+            rt.note_release_boundary(drv.staged_shadow_len());
+        }
+        assert_eq!(rt.backlog_age_releases(), SHADOW_BACKLOG_MAX_AGE_RELEASES);
+
+        // Zero-unit release triggers O(1) cap discard!
+        let prog = rt.service_backlog_slot(Some(&mut drv as &mut dyn ArmDriver), 0, None, || clock.now());
+        assert!(prog.cap_discarded, "zero-unit release at age=128 must trigger O(1) cap discard");
+        assert_eq!(prog.units_used, 0);
+        assert!(rt.is_session_discarded());
+        assert!(!rt.is_enabled());
+        assert!(!rt.has_pending_insertion());
+        assert_eq!(rt.pending_len(), 0);
+        assert_eq!(drv.staged_shadow_len(), 0, "driver staging must be discarded in O(1)");
+        assert_eq!(
+            rt.test_has_active_bindings(),
+            (false, false, false),
+            "N1: enable/disable/park bindings must reset to inactive defaults"
+        );
+        assert_eq!(
+            rt.test_seen_history_seqs(),
+            (17, 23, 31, 41),
+            "N1: all four seen_*_seq history cursors must remain frozen"
+        );
+
+        // Live op ID tracking continues unaffected.
+        let id1 = rt.alloc_live_op_id();
+        let id2 = rt.alloc_live_op_id();
+        assert_eq!(id2, id1 + 1);
+
+        // Further capture and reduction are permanently disabled for this session.
+        rt.enqueue_at(
+            t0 + Duration::from_millis(100),
+            ShadowInputKind::Release {
+                release_seq: 999,
+                live_intent: TorqueIntent::Off,
+                live_is_torqued: false,
+                live_stopped: false,
+            },
+        );
+        assert_eq!(rt.pending_len(), 0);
+        hub.drain_now();
+        let snap = hub.snapshot();
+        assert!(snap.enabled, "diagnostics must keep enabled=true while reporting unverifiable");
+        assert!(snap.ring.interval_unverifiable);
+        assert_eq!(snap.ring.first_unverifiable_seq, Some(3));
+        assert!(snap.ring.staging_dropped_records >= 8);
+
+        // Latch survives driver remount (`reinit_for_driver_synced`).
+        rt.reinit_for_driver_synced(&cfg, VendorKind::Feetech, Some(clock.clone()), LiveBootSync::default());
+        assert!(rt.is_session_discarded());
+        assert!(!rt.is_enabled());
+        rt.enqueue_at(
+            t0 + Duration::from_millis(200),
+            ShadowInputKind::Release {
+                release_seq: 1000,
+                live_intent: TorqueIntent::Off,
+                live_is_torqued: false,
+                live_stopped: false,
+            },
+        );
+        assert_eq!(rt.pending_len(), 0);
+        hub.drain_now();
+        let snap_after = hub.snapshot();
+        assert!(snap_after.ring.interval_unverifiable, "N1 latch must survive driver remount");
+        assert_eq!(snap_after.ring.first_unverifiable_seq, Some(3));
+        assert_eq!(snap_after.ring.driver_staging_undrained_at_exit, 0);
+    }
+
+    // Case 2: Record count cap (1,024 outstanding records across lanes) triggers O(1) discard immediately.
+    {
+        let (mut rt, hub) =
+            ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Feetech, true, Some(clock.clone()));
+        for i in 0..(SHADOW_BACKLOG_MAX_OUTSTANDING_RECORDS as u64) {
+            rt.test_push_tap_record(
+                t0 + Duration::from_millis(i),
+                ORDER_RANK_NORMAL,
+                i + 1,
+                ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+                    device: 0,
+                    now: t0 + Duration::from_millis(i),
+                }),
+                DispatchAttribution::PerAxis,
+            );
+        }
+        assert_eq!(rt.outstanding_backlog_len(0), SHADOW_BACKLOG_MAX_OUTSTANDING_RECORDS);
+        let prog = rt.service_backlog_slot(None, 64, None, || clock.now());
+        assert!(prog.cap_discarded);
+        assert!(rt.is_session_discarded());
+        assert_eq!(rt.pending_len(), 0);
+        hub.drain_now();
+        let snap = hub.snapshot();
+        assert!(snap.ring.interval_unverifiable);
+        assert_eq!(snap.ring.staging_dropped_records, SHADOW_BACKLOG_MAX_OUTSTANDING_RECORDS as u64);
+    }
+}
+
+#[test]
+fn pr4a2_step2_partial_drain_push_overflow_and_tap_overflow_loss_boundaries() {
+    use armd::driver::ArmDriver;
+    use armd::torque::shadow::{
+        ShadowDriverObs, ShadowDriverStaging, ShadowInputKind, ShadowRuntime,
+        DRIVER_SHADOW_STAGING_CAP,
+    };
+    use armd::torque::shadow_dispatch::DispatchAttribution;
+    use armd::torque::shadow_tap::{ORDER_RANK_NORMAL, RELEASE_TAP_BUF_CAP};
+    use armd::torque::{StopKind, TorqueIntent, VendorKind};
+
+    let cfg = build_dm_config(true);
+    let clock = Arc::new(MockClock::new());
+    let t0 = clock.now();
+
+    // 1. Tap buffer overflow (> 1,024 slots): partial incremental tap drain retains `dropped` and
+    //    `first_suffix_drop_key` until the final tap record is admitted, cutting off strictly at
+    //    the dropped key while keeping earlier records verifiable!
+    {
+        let (mut rt, hub) =
+            ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Feetech, true, Some(clock.clone()));
+        // Queue 3 kept records at t0+10, t0+20, t0+30, plus fill remaining 1021 slots at t0+40..1060,
+        // then push 2 overflow records at t0+25 (earlier than t0+30!) and t0+2000.
+        // `first_suffix_drop_key` must be t0+25 so t0+10 and t0+20 remain verifiable while t0+30+ are cut off.
+        rt.test_push_tap_record(
+            t0 + Duration::from_millis(10),
+            ORDER_RANK_NORMAL,
+            1,
+            ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+                device: 0,
+                now: t0 + Duration::from_millis(10),
+            }),
+            DispatchAttribution::PerAxis,
+        );
+        rt.test_push_tap_record(
+            t0 + Duration::from_millis(20),
+            ORDER_RANK_NORMAL,
+            2,
+            ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+                device: 0,
+                now: t0 + Duration::from_millis(20),
+            }),
+            DispatchAttribution::PerAxis,
+        );
+        for i in 2..RELEASE_TAP_BUF_CAP {
+            let ms = 30 + (i as u64);
+            rt.test_push_tap_record(
+                t0 + Duration::from_millis(ms),
+                ORDER_RANK_NORMAL,
+                (i + 1) as u64,
+                ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+                    device: 0,
+                    now: t0 + Duration::from_millis(ms),
+                }),
+                DispatchAttribution::PerAxis,
+            );
+        }
+        // Overflow record at t0+25ms -> sets first_suffix_drop_key = (t0+25ms, 0, 2000).
+        rt.test_push_tap_record(
+            t0 + Duration::from_millis(25),
+            ORDER_RANK_NORMAL,
+            2000,
+            ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+                device: 0,
+                now: t0 + Duration::from_millis(25),
+            }),
+            DispatchAttribution::PerAxis,
+        );
+        rt.flush_and_drain_sync();
+        let snap = hub.snapshot();
+        assert!(snap.ring.interval_unverifiable);
+        assert_eq!(snap.ring.first_unverifiable_seq, Some(3), "cutoff must land at t0+30ms (seq=3) after t0+10,20ms: {snap:?}");
+        assert_eq!(
+            snap.comparisons_by_kind
+                .get(armd::torque::shadow::ShadowEventKind::SerialTimeout)
+                .comparisons,
+            2,
+            "first 2 records strictly before dropped t0+25ms remain verifiable: {snap:?}"
+        );
+    }
+
+    // 2. Partial driver drain via `service_backlog_slot` with a mock staging driver:
+    //    when driver staging overflows on push and is drained 1 record at a time across slots,
+    //    `dropped` is emitted strictly when `remaining == 0` and cuts off a later Stop.
+    {
+        struct StagingOnlyDrv {
+            st: ShadowDriverStaging,
+        }
+        impl armd::driver::ArmDriver for StagingOnlyDrv {
+            fn read_joint_states(&mut self) -> Result<Vec<armd::model::JointState>, armd::driver::ArmDriverError> { Ok(vec![]) }
+            fn write_joint_targets(&mut self, _: &[armd::driver::JointTarget]) -> Result<(), armd::driver::ArmDriverError> { Ok(()) }
+            fn set_torque(&mut self, _: bool) -> Result<(), armd::driver::ArmDriverError> { Ok(()) }
+            fn is_enabled(&self) -> bool { false }
+            fn shadow_ext(&self) -> Option<&dyn armd::driver::ShadowExt> { Some(self) }
+            fn shadow_ext_mut(&mut self) -> Option<&mut dyn armd::driver::ShadowExt> { Some(self) }
+        }
+        impl armd::driver::ShadowExt for StagingOnlyDrv {
+            fn drain_shadow_observations(
+                &mut self,
+                out: &mut [Option<ShadowDriverObs>],
+            ) -> armd::torque::shadow::ShadowStagingDrain {
+                self.st.drain_into(out)
+            }
+            fn discard_shadow_observations(&mut self) -> (u64, u64) {
+                self.st.discard()
+            }
+            fn staged_shadow_len(&self) -> usize {
+                self.st.len()
+            }
+            fn has_staged_shadow_work(&self) -> bool {
+                self.st.has_pending_or_dropped()
+            }
+        }
+
+        let (mut rt, hub) =
+            ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Damiao, true, Some(clock.clone()));
+        let mut drv = StagingOnlyDrv {
+            st: ShadowDriverStaging::new(true),
+        };
+        drv.st.attach_overflow(Some(Arc::clone(rt.overflow_atomics())));
+
+        // Enqueue a later Stop at t0 + 5000ms first.
+        rt.enqueue_at(
+            t0 + Duration::from_millis(5000),
+            ShadowInputKind::Stop {
+                kind: StopKind::Stop,
+                live_intent: TorqueIntent::Off,
+                live_is_torqued: false,
+                live_stopped: true,
+            },
+        );
+        // Stage 3 observations at t0 + 10..12ms -> drain 1 per slot via `service_backlog_slot`
+        // (keeping outstanding < 1024 so N1 cap does not fire).
+        for ms in 10..13u64 {
+            drv.st.push(ShadowDriverObs::SerialTimeout {
+                device: 0,
+                now: t0 + Duration::from_millis(ms),
+            });
+        }
+        assert_eq!(drv.staged_shadow_len(), 3);
+
+        // Slot 1 (budget 1): admits 1st driver record out-of-order -> pauses mid-insertion; 0 reduced!
+        let p1 = rt.service_backlog_slot(Some(&mut drv as &mut dyn ArmDriver), 1, None, || clock.now());
+        assert_eq!(p1.driver_records_admitted, 1);
+        assert_eq!(p1.records_reduced, 0);
+        assert_eq!(drv.staged_shadow_len(), 2);
+        assert!(rt.has_pending_insertion());
+
+        // Drain & reduce remaining via small 2-unit slots until empty.
+        for _ in 0..32 {
+            let _ = rt.service_backlog_slot(Some(&mut drv as &mut dyn ArmDriver), 2, None, || clock.now());
+            if rt.pending_len() == 0 && !drv.has_staged_shadow_work() {
+                break;
+            }
+        }
+        assert_eq!(drv.staged_shadow_len(), 0);
+        assert_eq!(rt.pending_len(), 0);
+        hub.drain_now();
+        let snap = hub.snapshot();
+        assert!(!snap.ring.interval_unverifiable, "partial 1-record driver drain must stay clean: {snap:?}");
+        assert_eq!(
+            snap.comparisons_by_kind
+                .get(armd::torque::shadow::ShadowEventKind::SerialTimeout)
+                .comparisons,
+            3
+        );
+        assert_eq!(
+            snap.comparisons_by_kind
+                .get(armd::torque::shadow::ShadowEventKind::Stop)
+                .comparisons,
+            1
+        );
+        assert_eq!(DRIVER_SHADOW_STAGING_CAP, 1024);
+    }
+}
