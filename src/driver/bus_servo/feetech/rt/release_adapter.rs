@@ -107,6 +107,8 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
                             Ok(false) => {}
                             Err(error) => self.rt_fail_goal_readback(error),
                         }
+                    } else if let Some(survey) = &mut self.rt.enable_survey {
+                        survey.note_release_deferral();
                     }
                     return self.rt_service_goal_protection();
                 }
@@ -142,7 +144,11 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
                     if self.rt.schedule.enabled() {
                         let mut fence = job.fence;
                         fence.authority_deadline = Some(fence.authority_deadline.map_or(job.expires, |at| at.min(job.expires)));
-                        self.rt_scheduled_verify(job.mask, fence, job.park)?;
+                        if !self.rt_scheduled_verify(job.mask, fence, job.park)? {
+                            if let Some(survey) = &mut self.rt.enable_survey {
+                                survey.note_release_deferral();
+                            }
+                        }
                         self.rt_finalize();
                         return Ok(());
                     }
@@ -163,6 +169,8 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
                             self.rt_finalize();
                         }
                         return Ok(());
+                    } else if let Some(survey) = &mut self.rt.enable_survey {
+                        survey.note_release_deferral();
                     }
                 }
                 Phase::Actuate => {}

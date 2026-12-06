@@ -15,6 +15,21 @@ pub(super) fn goal_mismatch(
         register,
         observed,
         expected,
+        expiry_diag: None,
+    })
+}
+
+pub(super) fn goal_mismatch_with_expiry(
+    id: u8,
+    expected: u16,
+    expiry_diag: FeetechEnableExpiryDiag,
+) -> ArmDriverError {
+    ArmDriverError::FeetechGoalMismatch(FeetechGoalMismatchInfo {
+        servo_id: id,
+        register: "Enable proof expired",
+        observed: None,
+        expected,
+        expiry_diag: Some(expiry_diag),
     })
 }
 

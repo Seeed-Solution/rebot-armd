@@ -948,7 +948,7 @@ fn arm_driver_error_write_bounded_and_clear_fault_error_cover_all_variants_zero_
             joints: [None; armd::rt_core::mailbox::MAX_DOF],
         }),
         ArmDriverError::FeetechGoalMismatch(armd::driver::FeetechGoalMismatchInfo {
-            servo_id: 4, register: "goal", observed: Some(0), expected: 2114,
+            servo_id: 4, register: "goal", observed: Some(0), expected: 2114, expiry_diag: None,
         }),
         ArmDriverError::AmbiguousDuplicateReply(2),
         ArmDriverError::FeetechReadbackFailed { servo_id: 2, error_code: "FEETECH_READ_TIMEOUT" },
@@ -1066,6 +1066,34 @@ fn arm_driver_error_write_bounded_and_clear_fault_error_cover_all_variants_zero_
         assert_eq!(buf.to_string(), expected, "write_bounded text mismatch for {tag}");
         assert_eq!(cf.to_string(), expected, "ClearFaultDriverError text mismatch for {tag}");
     }
+
+    // Enable proof expiry diagnostic fits in SAFETY_LOG_TEXT_CAPACITY (448 B) with zero heap allocations.
+    let expiry_err = ArmDriverError::FeetechGoalMismatch(armd::driver::FeetechGoalMismatchInfo {
+        servo_id: 1,
+        register: "Enable proof expired",
+        observed: None,
+        expected: 2035,
+        expiry_diag: Some(armd::driver::FeetechEnableExpiryDiag {
+            phase: armd::driver::FeetechEnableExpiryPhase::Verify,
+            elapsed_ms: 750,
+            window_ms: 750,
+            retries: 2,
+            release_deferrals: 5,
+            axis_count: 6,
+            axes: [armd::driver::FeetechAxisExpiryProof {
+                servo_id: 1,
+                reads: 1,
+                pair_age_ms: Some(24),
+                pos_age_ms: Some(36),
+            }; armd::rt_core::mailbox::MAX_DOF],
+        }),
+    });
+    let _ = alloc::take();
+    let mut expiry_buf = BoundedText::<{ armd::safety::SAFETY_LOG_TEXT_CAPACITY }>::empty();
+    expiry_err.write_bounded(&mut expiry_buf);
+    let expiry_allocs = alloc::take();
+    assert_eq!(expiry_allocs.calls, 0, "expiry write_bounded allocated: {expiry_allocs:?}");
+    assert_eq!(expiry_buf.to_string(), expiry_err.to_string());
 
     #[cfg(unix)]
     {

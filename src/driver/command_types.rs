@@ -466,11 +466,105 @@ impl ArmDriverError {
 pub const FEETECH_GOAL_MISMATCH: &str = "FEETECH_GOAL_MISMATCH";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeetechEnableExpiryPhase {
+    Survey,
+    Preseed,
+    Verify,
+}
+
+impl FeetechEnableExpiryPhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Survey => "survey",
+            Self::Preseed => "preseed",
+            Self::Verify => "verify",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct FeetechAxisExpiryProof {
+    pub servo_id: u8,
+    pub reads: u8,
+    pub pair_age_ms: Option<u16>,
+    pub pos_age_ms: Option<u16>,
+}
+
+impl FeetechAxisExpiryProof {
+    pub const EMPTY: Self = Self {
+        servo_id: 0,
+        reads: 0,
+        pair_age_ms: None,
+        pos_age_ms: None,
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeetechEnableExpiryDiag {
+    pub phase: FeetechEnableExpiryPhase,
+    pub elapsed_ms: u16,
+    pub window_ms: u16,
+    pub retries: u16,
+    pub release_deferrals: u16,
+    pub axis_count: u8,
+    pub axes: [FeetechAxisExpiryProof; crate::rt_core::mailbox::MAX_DOF],
+}
+
+impl Serialize for FeetechEnableExpiryDiag {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let count = usize::from(self.axis_count).min(self.axes.len());
+        let mut s = serializer.serialize_struct("FeetechEnableExpiryDiag", 6)?;
+        s.serialize_field("phase", &self.phase)?;
+        s.serialize_field("elapsed_ms", &self.elapsed_ms)?;
+        s.serialize_field("window_ms", &self.window_ms)?;
+        s.serialize_field("retries", &self.retries)?;
+        s.serialize_field("release_deferrals", &self.release_deferrals)?;
+        s.serialize_field("axes", &self.axes[..count])?;
+        s.end()
+    }
+}
+
+impl core::fmt::Display for FeetechEnableExpiryDiag {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "[phase={} {}/{}ms retries={} defers={} axes=",
+            self.phase.as_str(),
+            self.elapsed_ms,
+            self.window_ms,
+            self.retries,
+            self.release_deferrals,
+        )?;
+        let count = usize::from(self.axis_count).min(self.axes.len());
+        for (i, axis) in self.axes[..count].iter().enumerate() {
+            if i > 0 {
+                f.write_str(",")?;
+            }
+            write!(f, "{}:{}r@", axis.servo_id, axis.reads)?;
+            match axis.pair_age_ms {
+                Some(ms) => write!(f, "{ms}")?,
+                None => f.write_str("-")?,
+            }
+            f.write_str("/")?;
+            match axis.pos_age_ms {
+                Some(ms) => write!(f, "{ms}ms")?,
+                None => f.write_str("-")?,
+            }
+        }
+        f.write_str("]")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct FeetechGoalMismatchInfo {
     pub servo_id: u8,
     pub register: &'static str,
     pub observed: Option<i32>,
     pub expected: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expiry_diag: Option<FeetechEnableExpiryDiag>,
 }
 
 impl core::fmt::Display for FeetechGoalMismatchInfo {
@@ -480,6 +574,9 @@ impl core::fmt::Display for FeetechGoalMismatchInfo {
             write!(f, "{} reads {observed}, expected {} steps.", self.register, self.expected)?;
         } else {
             write!(f, "{} could not be verified, expected {} steps.", self.register, self.expected)?;
+        }
+        if let Some(diag) = self.expiry_diag {
+            write!(f, " {diag}")?;
         }
         f.write_str(" Protective torque disable requested. Check that torque is off, then power-cycle the servos before retrying Enable.")
     }
