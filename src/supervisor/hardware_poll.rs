@@ -771,6 +771,7 @@ impl SupervisorInner {
                             self.torque_intent = TorqueIntent::Off;
                         }
                     }
+                    self.reconcile_protective_enable_disarm();
                 }
                 Err(crate::supervisor_lock::DriverTryError::WouldBlock) => {
                     // M4: Never block on a contended legacy driver mutex during Step-2 RX poll.

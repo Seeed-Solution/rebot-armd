@@ -282,13 +282,15 @@ pub(crate) fn end_executor_release(
             release.post_output_pending = false;
             return rt.service_shutdown_disarm_reads().map(|()| true);
         }
-        service_post_output(
+        let res = service_post_output(
             ctx_guard.driver_mut(),
             &mut release,
             remaining,
             cutoff.filter(|_| !blocked && !estop_latched),
-        )
-        .map(|()| false)
+        );
+        drop(ctx_guard);
+        core.reconcile_protective_enable_disarm();
+        res.map(|()| false)
     }));
 
     let Some(drv) = core

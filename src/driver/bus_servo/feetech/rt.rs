@@ -113,6 +113,7 @@ pub(in crate::driver::bus_servo) struct FeetechRt {
     finished: Option<Result<TorqueOutcome, ArmDriverError>>,
     goal_monitor_until: Option<Instant>,
     goal_drift: Option<ArmDriverError>,
+    pub(super) goal_protection_disarm_confirmed: bool,
     pub(super) release_stamp: (u64, u64),
     enable_authority: (Option<Instant>, Option<u64>),
     // Staged by the owner and consumed when copied into a new requested transition.
@@ -158,6 +159,7 @@ impl FeetechRt {
             #[cfg(test)]
             recovery_test_inhibit_mask: 0,
             finished: None,
+            goal_protection_disarm_confirmed: false,
             goal_monitor_until: None,
             goal_drift: None,
             release_stamp: (0, 0),
@@ -277,6 +279,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             self.rt.transition = None;
             self.rt.finished = None;
             self.rt.enable_survey = None;
+            self.rt.goal_protection_disarm_confirmed = false;
         }
     }
     pub(in crate::driver::bus_servo) fn rt_disarmed(&self) -> bool {
@@ -570,6 +573,9 @@ impl<T: Transport> FeetechArmDriver<T> {
         }
         self.rt.finished = None;
         self.rt.goal_monitor_until = None;
+        if disable.is_none() {
+            self.rt.goal_protection_disarm_confirmed = false;
+        }
         self.rt.enable_survey = (self.feetech_qualification && disable.is_none()).then(EnableSurvey::new);
         if let Some(ctx) = requested_ctx {
             self.rt.disable_keys.commit_started(ctx);
@@ -739,6 +745,16 @@ impl<T: Transport> FeetechArmDriver<T> {
                         }
                     }
                 } else {
+                    if !self.servo_ids.is_empty()
+                        && matches!(
+                            job.disable,
+                            Some(DisableKind::DisableProtective {
+                                reason: DisableProtectiveReason::FeetechEnableVerification
+                            })
+                        )
+                    {
+                        self.rt.goal_protection_disarm_confirmed = true;
+                    }
                     self.rt
                         .legacy_goal_proof
                         .fill(LegacyGoalProof::Unverified);
@@ -1074,6 +1090,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         mask: u64,
         fence: TxFence,
     ) -> Result<Tx, ArmDriverError> {
+        self.rt.goal_protection_disarm_confirmed = false;
         if class == TxClass::TorqueOn {
             self.check_feetech_goal_range(positions)?;
         } else {

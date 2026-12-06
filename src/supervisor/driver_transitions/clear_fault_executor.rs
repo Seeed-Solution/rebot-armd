@@ -611,6 +611,8 @@ impl SupervisorInner {
             let tx_probe_confirmed = drv.tx().tx_probe_confirmed();
             let tx_probe_sent = drv.tx().tx_probe_pending();
             let hw_fault = drv.has_hardware_fault();
+            let driver_confirmed_off = drv.protective_enable_disarm_confirmed()
+                || (self.config.feetech.is_some() && drv.is_hardware_disarmed_confirmed());
             let caps = drv.capabilities();
             let temp_fb = caps.temperature_feedback;
             let enable_fb = caps.enable_feedback;
@@ -922,7 +924,12 @@ impl SupervisorInner {
                 commit.is_torqued = Some(false);
                 commit.reset_disarmed_hold = true;
             } else if self.enable_lifecycle == EnableLifecycle::FailedHold {
-                commit.is_torqued = Some(true);
+                if driver_confirmed_off {
+                    commit.is_torqued = Some(false);
+                    commit.reset_disarmed_hold = true;
+                } else {
+                    commit.is_torqued = Some(true);
+                }
             }
             commit.thermal_cooldown = Some(next_cd);
         } else {

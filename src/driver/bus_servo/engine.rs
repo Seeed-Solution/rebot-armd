@@ -628,6 +628,10 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
                 .all(|ts| ts.is_some_and(|t| self.elapsed_since(t) <= Duration::from_millis(600)))
     }
 
+    fn protective_enable_disarm_confirmed(&self) -> bool {
+        self.rt_protective_enable_disarm_confirmed()
+    }
+
     fn reported_torque_loss_sample_seq(&self) -> Option<u64> {
         Some(self.reported_torque_loss_sample_seq)
     }

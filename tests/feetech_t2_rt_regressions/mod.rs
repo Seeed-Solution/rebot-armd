@@ -9,6 +9,8 @@ mod deferred_shutdown;
 mod torque_off;
 #[cfg(feature = "testing")]
 mod thermal;
+#[cfg(feature = "testing")]
+mod enable_failed_disarm;
 
 const TORQUE: usize = REG_TORQUE_ENABLE as usize;
 const OVERLOAD: u8 = 0x20;
