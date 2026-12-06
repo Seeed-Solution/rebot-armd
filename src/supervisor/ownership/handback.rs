@@ -162,6 +162,7 @@ impl ArmSupervisor {
                     core.reset_consumed_broker_stamps();
                     let ts = crate::rt_core::ops::CoreOps::now_timestamp(&*core);
                     let _ = core.publish_at(ts, self.inner.generation(), false);
+                    core.torque_shadow.finish_pending_insertion();
                     core.flush_torque_shadow();
                     core.torque_shadow
                         .set_owner(crate::torque::shadow::ShadowOwner::Legacy);
