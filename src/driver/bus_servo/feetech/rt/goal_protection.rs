@@ -15,6 +15,21 @@ pub(super) fn goal_mismatch(
         register,
         observed,
         expected,
+        expiry_diag: None,
+    })
+}
+
+pub(super) fn goal_mismatch_with_expiry(
+    id: u8,
+    expected: u16,
+    expiry_diag: FeetechEnableExpiryDiag,
+) -> ArmDriverError {
+    ArmDriverError::FeetechGoalMismatch(FeetechGoalMismatchInfo {
+        servo_id: id,
+        register: "Enable proof expired",
+        observed: None,
+        expected,
+        expiry_diag: Some(expiry_diag),
     })
 }
 
@@ -40,6 +55,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         self.rt_cancel_read();
         self.rt.enable_survey = None;
         self.rt.goal_monitor_until = None;
+        self.rt.goal_protection_disarm_confirmed = false;
         self.feetech_limits_verified_for_goals = false;
         self.line.set_hold_owed(false);
         self.rt.hold_wait_since = None;
@@ -68,6 +84,14 @@ impl<T: Transport> FeetechArmDriver<T> {
                 })
             )
         })
+    }
+
+    pub(in crate::driver::bus_servo) fn rt_protective_enable_disarm_confirmed(&self) -> bool {
+        self.rt.active
+            && self.rt.goal_protection_disarm_confirmed
+            && self.rt.transition.is_none()
+            && !self.rt.enable_dispatched
+            && !self.torque_enable_commanded
     }
 
     pub(in crate::driver::bus_servo::feetech) fn rt_attempt_goal_protection(

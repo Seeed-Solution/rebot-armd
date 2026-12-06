@@ -562,6 +562,7 @@ impl SupervisorInner {
                 Some(cutoff),
             );
             driver_release::end_driver_release(drv);
+            self.reconcile_protective_enable_disarm();
         }
         timestamp
     }

@@ -2,7 +2,10 @@
 
 use std::collections::VecDeque;
 
-use crate::driver::{CtrlModeReadbackMismatchInfo, FeetechGoalMismatchInfo, MotorTimeoutUnsetInfo, FEETECH_GOAL_MISMATCH};
+use crate::driver::{
+    CtrlModeReadbackMismatchInfo, FeetechEnableSurveyExpiredInfo, FeetechGoalMismatchInfo,
+    MotorTimeoutUnsetInfo, FEETECH_GOAL_MISMATCH,
+};
 use crate::model::{FeetechLimitRefusal, FEETECH_POSITION_OUTSIDE_LIMITS};
 
 use super::broker::RequestId;
@@ -17,6 +20,7 @@ pub enum EnableWitness {
     TimeoutUnset(MotorTimeoutUnsetInfo),
     MotorNoReply(u32),
     FeetechLimits(FeetechLimitRefusal),
+    FeetechSurveyExpired(FeetechEnableSurveyExpiredInfo),
     FeetechGoalMismatch(FeetechGoalMismatchInfo),
     CtrlModeReadbackMismatch(CtrlModeReadbackMismatchInfo),
 }
@@ -43,7 +47,9 @@ impl EnableWitness {
         match self {
             Self::MotorNoReply(_) => code == "MOTOR_NO_REPLY",
             Self::FeetechGoalMismatch(_) => code == FEETECH_GOAL_MISMATCH,
-            Self::FeetechLimits(_) => code == FEETECH_POSITION_OUTSIDE_LIMITS,
+            Self::FeetechLimits(_) | Self::FeetechSurveyExpired(_) => {
+                code == FEETECH_POSITION_OUTSIDE_LIMITS
+            }
             Self::TimeoutUnset(_) => code == "MOTOR_TIMEOUT_UNSET",
             Self::CtrlModeReadbackMismatch(_) => code == "ENABLE_FAILED",
         }

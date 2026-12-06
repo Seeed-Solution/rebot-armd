@@ -232,6 +232,9 @@ pub struct ArmObservation {
     /// Structured cause while the safety state is Fault or EStop; null otherwise.
     #[serde(default)]
     pub fault: Option<crate::safety::FaultInfo>,
+    /// All currently latched fault codes, primary (`fault.code`) first; empty when healthy.
+    #[serde(default)]
+    pub faults: crate::safety::FaultCodeList,
     /// Measured torque minus model gravity torque for J1..J6 (N·m); null without a
     /// gravity model or valid torque feedback. Observation only, no fault is raised from it.
     #[serde(default)]
@@ -314,7 +317,7 @@ impl ArmObservation {
             stop_generation: 0, jog_gen: 1, jog_cause: JogCause::default(), jog_echo: None,
             action: None, previous_action: None, control_mode: ControlMode::default(), gravity_comp: GravityCompObservation::default(),
             driver_range_check: None, lease_holder: None, motion_limit: None, workspace_violation: None, motor_errors: Vec::new(),
-            fault: None, residual_torques: None, collision: None, power: None, gripper_zero: None, tcp: None, gripper: None,
+            fault: None, faults: crate::safety::FaultCodeList::empty(), residual_torques: None, collision: None, power: None, gripper_zero: None, tcp: None, gripper: None,
             loads: None, policy: None, watchdog_park_blocked_reason: None, safety_log_dropped: 0,
             effective_owner: EffectiveOwner::Legacy,
             owner_reason: OwnerReason::Default,
@@ -479,4 +482,4 @@ impl ArmObservation {
     }
 }
 
-crate::fieldwise_clone!(ArmObservation { safe_hold, can, feetech_qualification, feetech_servo_limits, feetech_limit_spare, model_rev, timestamp, positions, velocities, torques, temperatures, is_torqued, safety_state, epoch_id, gravity_compensated, gravity_torques, driver_capabilities, enable_state, feedback_age_ms, disable_pending, feedback_valid, commanded_positions, stop_generation, jog_gen, jog_cause, jog_echo, action, previous_action, control_mode, gravity_comp, driver_range_check, lease_holder, motion_limit, workspace_violation, motor_errors, fault, residual_torques, collision, power, gripper_zero, tcp, gripper, loads, policy, watchdog_park_blocked_reason, safety_log_dropped, effective_owner, owner_reason, motor_settings, position_inhibits, isolated_axes, rt_admission_metrics, safety_text_spare, workspace_violation_spare });
+crate::fieldwise_clone!(ArmObservation { safe_hold, can, feetech_qualification, feetech_servo_limits, feetech_limit_spare, model_rev, timestamp, positions, velocities, torques, temperatures, is_torqued, safety_state, epoch_id, gravity_compensated, gravity_torques, driver_capabilities, enable_state, feedback_age_ms, disable_pending, feedback_valid, commanded_positions, stop_generation, jog_gen, jog_cause, jog_echo, action, previous_action, control_mode, gravity_comp, driver_range_check, lease_holder, motion_limit, workspace_violation, motor_errors, fault, faults, residual_torques, collision, power, gripper_zero, tcp, gripper, loads, policy, watchdog_park_blocked_reason, safety_log_dropped, effective_owner, owner_reason, motor_settings, position_inhibits, isolated_axes, rt_admission_metrics, safety_text_spare, workspace_violation_spare });

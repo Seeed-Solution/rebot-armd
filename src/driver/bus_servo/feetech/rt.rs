@@ -22,7 +22,7 @@ use super::torque_sequence::TorqueSequence;
 
 mod disable_write;
 mod goal_protection;
-use goal_protection::goal_mismatch;
+use goal_protection::{goal_mismatch, goal_mismatch_with_expiry};
 mod release_adapter;
 mod qualification_enable;
 mod shutdown_rest;
@@ -113,6 +113,7 @@ pub(in crate::driver::bus_servo) struct FeetechRt {
     finished: Option<Result<TorqueOutcome, ArmDriverError>>,
     goal_monitor_until: Option<Instant>,
     goal_drift: Option<ArmDriverError>,
+    pub(super) goal_protection_disarm_confirmed: bool,
     pub(super) release_stamp: (u64, u64),
     enable_authority: (Option<Instant>, Option<u64>),
     // Staged by the owner and consumed when copied into a new requested transition.
@@ -158,6 +159,7 @@ impl FeetechRt {
             #[cfg(test)]
             recovery_test_inhibit_mask: 0,
             finished: None,
+            goal_protection_disarm_confirmed: false,
             goal_monitor_until: None,
             goal_drift: None,
             release_stamp: (0, 0),
@@ -277,6 +279,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             self.rt.transition = None;
             self.rt.finished = None;
             self.rt.enable_survey = None;
+            self.rt.goal_protection_disarm_confirmed = false;
         }
     }
     pub(in crate::driver::bus_servo) fn rt_disarmed(&self) -> bool {
@@ -526,7 +529,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             }
             if self.feetech_qualification && !self.feetech_startup_probe_complete {
                 return Err(ArmDriverError::FeetechPositionOutsideLimits(
-                    EnableSurvey::new().expired(self.axis_mask() as u8),
+                    EnableSurvey::new(now).expired(self.axis_mask() as u8),
                 ));
             }
             if !self.config.calibrated
@@ -570,7 +573,10 @@ impl<T: Transport> FeetechArmDriver<T> {
         }
         self.rt.finished = None;
         self.rt.goal_monitor_until = None;
-        self.rt.enable_survey = (self.feetech_qualification && disable.is_none()).then(EnableSurvey::new);
+        if disable.is_none() {
+            self.rt.goal_protection_disarm_confirmed = false;
+        }
+        self.rt.enable_survey = (self.feetech_qualification && disable.is_none()).then(|| EnableSurvey::new(now));
         if let Some(ctx) = requested_ctx {
             self.rt.disable_keys.commit_started(ctx);
         } else {
@@ -685,7 +691,8 @@ impl<T: Transport> FeetechArmDriver<T> {
                         .find(|&axis| !self.rt_torque_verified(axis, TorqueReg::On, now)))
                     .unwrap_or(0);
                 let (id, expected) = goal.rows[axis];
-                self.rt_fail_goal_readback(goal_mismatch(id, expected, None, "Enable proof expired"));
+                let diag = self.build_enable_expiry_diag(job, survey, now);
+                self.rt_fail_goal_readback(goal_mismatch_with_expiry(id, expected, diag));
                 return;
             }
         }
@@ -696,6 +703,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             && (0..self.servo_ids.len())
                 .all(|axis| self.rt_torque_verified(axis, job.target(), now));
         if confirmed || expired {
+            let was_goal_protection = self.rt_goal_protection_pending();
             self.rt_cancel_read();
             self.rt.transition = None;
             let survey = self.rt.enable_survey.take();
@@ -703,7 +711,15 @@ impl<T: Transport> FeetechArmDriver<T> {
                 if now >= job.expires && matches!(job.phase, Phase::Preseed) {
                     self.feetech_limits.fill(None);
                     self.feetech_limits_verified_for_goals = false;
-                    self.rt.finished = Some(Err(ArmDriverError::FeetechPositionOutsideLimits(survey.expired(job.mask as u8))));
+                    let refusal = survey.expired(job.mask as u8);
+                    let expiry_diag = self.build_enable_expiry_diag(job, survey, now);
+                    self.rt.finished = Some(Err(ArmDriverError::FeetechEnableSurveyExpired(
+                        FeetechEnableSurveyExpiredInfo {
+                            unreadable_mask: refusal.unreadable_mask,
+                            setting_mismatch: refusal.setting_mismatch,
+                            expiry_diag,
+                        },
+                    )));
                     return;
                 }
             }
@@ -739,6 +755,9 @@ impl<T: Transport> FeetechArmDriver<T> {
                         }
                     }
                 } else {
+                    if !self.servo_ids.is_empty() && was_goal_protection {
+                        self.rt.goal_protection_disarm_confirmed = true;
+                    }
                     self.rt
                         .legacy_goal_proof
                         .fill(LegacyGoalProof::Unverified);
@@ -812,7 +831,12 @@ impl<T: Transport> FeetechArmDriver<T> {
             }
         }
         match tx {
-            Tx::NotSent(reason) => ignore_deferral(reason),
+            Tx::NotSent(reason) => {
+                if let Some(survey) = &mut self.rt.enable_survey {
+                    survey.note_release_deferral();
+                }
+                ignore_deferral(reason)
+            }
             _ => Ok(()),
         }
     }
@@ -865,7 +889,12 @@ impl<T: Transport> FeetechArmDriver<T> {
             }
         }
         match result {
-            Tx::NotSent(reason) => ignore_deferral(reason),
+            Tx::NotSent(reason) => {
+                if let Some(survey) = &mut self.rt.enable_survey {
+                    survey.note_release_deferral();
+                }
+                ignore_deferral(reason)
+            }
             _ => Ok(()),
         }
     }
@@ -969,6 +998,9 @@ impl<T: Transport> FeetechArmDriver<T> {
     fn rt_preseed(&mut self, job: Transition) -> Result<(), ArmDriverError> {
         let (positions, pose_deadline) = if self.feetech_qualification {
             let Some(cutoff) = self.rt_claim_enable_cutoff() else {
+                if let Some(survey) = &mut self.rt.enable_survey {
+                    survey.note_release_deferral();
+                }
                 return Ok(());
             };
             let Some(preseed) = self.qualification_preseed(job, cutoff).map_err(ArmDriverError::FeetechPositionOutsideLimits)? else {
@@ -1047,7 +1079,12 @@ impl<T: Transport> FeetechArmDriver<T> {
                 }
                 Ok(())
             }
-            Tx::NotSent(reason) => ignore_deferral(reason),
+            Tx::NotSent(reason) => {
+                if let Some(survey) = &mut self.rt.enable_survey {
+                    survey.note_release_deferral();
+                }
+                ignore_deferral(reason)
+            }
         }
     }
 
@@ -1074,6 +1111,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         mask: u64,
         fence: TxFence,
     ) -> Result<Tx, ArmDriverError> {
+        self.rt.goal_protection_disarm_confirmed = false;
         if class == TxClass::TorqueOn {
             self.check_feetech_goal_range(positions)?;
         } else {

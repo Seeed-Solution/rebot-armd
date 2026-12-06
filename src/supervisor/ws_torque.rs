@@ -1201,13 +1201,17 @@ impl ArmSupervisor {
                 error
             }
             crate::model::FEETECH_POSITION_OUTSIDE_LIMITS => {
-                let info = handle.broker().lock().ok()
+                let (info, expiry_diag) = handle.broker().lock().ok()
                     .and_then(|mut broker| broker.take_enable_witness(request))
-                    .and_then(|witness| match witness {
-                        crate::rt_core::enable_witness::EnableWitness::FeetechLimits(info) => Some(info),
-                        _ => None,
-                    });
-                feetech_limits_api_error(info, safety_state_hint)
+                    .map(|witness| match witness {
+                        crate::rt_core::enable_witness::EnableWitness::FeetechLimits(info) => (Some(info), None),
+                        crate::rt_core::enable_witness::EnableWitness::FeetechSurveyExpired(info) => {
+                            (Some(info.as_limit_refusal()), Some(info.expiry_diag))
+                        }
+                        _ => (None, None),
+                    })
+                    .unwrap_or((None, None));
+                feetech_limits_api_error(info, expiry_diag, safety_state_hint)
             }
             "MOTOR_TIMEOUT_UNSET" => self.format_executor_motor_timeout_unset(handle, request),
             "MOTOR_NO_REPLY" => {
@@ -1295,6 +1299,7 @@ impl ArmSupervisor {
 
 fn feetech_limits_api_error(
     evidence: Option<crate::model::FeetechLimitRefusal>,
+    expiry_diag: Option<crate::driver::FeetechEnableExpiryDiag>,
     safety_state_hint: Option<&SafetyState>,
 ) -> crate::api::rest::ApiError {
     let joints: Vec<_> = evidence
@@ -1352,6 +1357,9 @@ fn feetech_limits_api_error(
     if let Some(mismatch) = setting_mismatch {
         details["setting_mismatch"] = serde_json::json!(mismatch);
     }
+    if let Some(diag) = expiry_diag {
+        details["expiry_diag"] = serde_json::json!(diag);
+    }
     error.details = Some(Box::new(details));
     error
 }
@@ -1375,7 +1383,7 @@ mod feetech_limits_api_tests {
             max: 3000,
             mode: 1,
         });
-        let error = feetech_limits_api_error(Some(evidence), Some(&SafetyState::Idle));
+        let error = feetech_limits_api_error(Some(evidence), None, Some(&SafetyState::Idle));
         assert_eq!(error.status, axum::http::StatusCode::CONFLICT);
         assert_eq!(error.code.as_deref(), Some(crate::model::FEETECH_POSITION_OUTSIDE_LIMITS));
         assert_eq!(
@@ -1395,11 +1403,38 @@ mod feetech_limits_api_tests {
             unreadable_mask: 0b10_0010,
             setting_mismatch: None,
         };
-        let error = feetech_limits_api_error(Some(evidence), None);
+        let error = feetech_limits_api_error(Some(evidence), None, None);
         assert_eq!(
             error.message,
             "Could not verify servo settings or position for J2, J6. Check their bus connection, then retry Enable."
         );
         assert_eq!(error.details.unwrap()["unreadable_joints"], serde_json::json!([2, 6]));
+    }
+
+    #[test]
+    fn feetech_survey_expiry_refusal_keeps_code_and_attaches_expiry_diag() {
+        let diag = crate::driver::FeetechEnableExpiryDiag {
+            phase: crate::driver::FeetechEnableExpiryPhase::Survey,
+            elapsed_ms: 750,
+            window_ms: 750,
+            retries: 1,
+            release_deferrals: 2,
+            axis_count: 6,
+            axes: [crate::driver::FeetechAxisExpiryProof::new(1, 0, None, Some(20));
+                crate::driver::FEETECH_EXPIRY_MAX_AXES],
+        };
+        let evidence = FeetechLimitRefusal {
+            joints: Default::default(),
+            unreadable_mask: 0b11_1111,
+            setting_mismatch: None,
+        };
+        let error = feetech_limits_api_error(Some(evidence), Some(diag), Some(&SafetyState::Idle));
+        assert_eq!(error.code.as_deref(), Some(crate::model::FEETECH_POSITION_OUTSIDE_LIMITS));
+        // Counters stay in structured details only; the message keeps the user-facing repair text.
+        assert!(!error.message.contains("phase="), "{}", error.message);
+        assert!(error.message.contains("retry Enable"), "{}", error.message);
+        let details = error.details.unwrap();
+        assert_eq!(details["expiry_diag"]["phase"], "survey");
+        assert_eq!(details["expiry_diag"]["window_ms"], 750);
     }
 }

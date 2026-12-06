@@ -1473,7 +1473,7 @@ fn feetech_goal_readback_refuses_missing_preseed_row() {
     }
 
     assert!(matches!(error, Some(ArmDriverError::FeetechGoalMismatch(FeetechGoalMismatchInfo {
-        servo_id: 4, register: "goal", expected: 2114, observed: Some(0),
+        servo_id: 4, register: "goal", expected: 2114, observed: Some(0), expiry_diag: None,
     }))), "{error:?}");
     let bus = driver.transport();
     assert_eq!(

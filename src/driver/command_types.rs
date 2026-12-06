@@ -466,11 +466,173 @@ impl ArmDriverError {
 pub const FEETECH_GOAL_MISMATCH: &str = "FEETECH_GOAL_MISMATCH";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeetechEnableExpiryPhase {
+    Survey,
+    Preseed,
+    Verify,
+}
+
+impl FeetechEnableExpiryPhase {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Survey => "survey",
+            Self::Preseed => "preseed",
+            Self::Verify => "verify",
+        }
+    }
+}
+
+pub const FEETECH_EXPIRY_MAX_AXES: usize = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeetechAxisExpiryProof {
+    pub servo_id: u8,
+    pub reads: u8,
+    pair_age_ms_raw: u16,
+    pos_age_ms_raw: u16,
+}
+
+impl FeetechAxisExpiryProof {
+    pub const EMPTY: Self = Self {
+        servo_id: 0,
+        reads: 0,
+        pair_age_ms_raw: u16::MAX,
+        pos_age_ms_raw: u16::MAX,
+    };
+
+    pub const fn new(
+        servo_id: u8,
+        reads: u8,
+        pair_age_ms: Option<u16>,
+        pos_age_ms: Option<u16>,
+    ) -> Self {
+        Self {
+            servo_id,
+            reads,
+            pair_age_ms_raw: match pair_age_ms {
+                Some(ms) if ms < u16::MAX => ms,
+                Some(_) => u16::MAX - 1,
+                None => u16::MAX,
+            },
+            pos_age_ms_raw: match pos_age_ms {
+                Some(ms) if ms < u16::MAX => ms,
+                Some(_) => u16::MAX - 1,
+                None => u16::MAX,
+            },
+        }
+    }
+
+    pub const fn pair_age_ms(self) -> Option<u16> {
+        if self.pair_age_ms_raw == u16::MAX { None } else { Some(self.pair_age_ms_raw) }
+    }
+
+    pub const fn pos_age_ms(self) -> Option<u16> {
+        if self.pos_age_ms_raw == u16::MAX { None } else { Some(self.pos_age_ms_raw) }
+    }
+}
+
+impl Serialize for FeetechAxisExpiryProof {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut s = serializer.serialize_struct("FeetechAxisExpiryProof", 4)?;
+        s.serialize_field("servo_id", &self.servo_id)?;
+        s.serialize_field("reads", &self.reads)?;
+        s.serialize_field("pair_age_ms", &self.pair_age_ms())?;
+        s.serialize_field("pos_age_ms", &self.pos_age_ms())?;
+        s.end()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FeetechEnableExpiryDiag {
+    pub phase: FeetechEnableExpiryPhase,
+    pub elapsed_ms: u16,
+    pub window_ms: u16,
+    pub retries: u8,
+    pub release_deferrals: u8,
+    pub axis_count: u8,
+    pub axes: [FeetechAxisExpiryProof; FEETECH_EXPIRY_MAX_AXES],
+}
+
+impl Serialize for FeetechEnableExpiryDiag {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let count = usize::from(self.axis_count).min(self.axes.len());
+        let mut s = serializer.serialize_struct("FeetechEnableExpiryDiag", 6)?;
+        s.serialize_field("phase", &self.phase)?;
+        s.serialize_field("elapsed_ms", &self.elapsed_ms)?;
+        s.serialize_field("window_ms", &self.window_ms)?;
+        s.serialize_field("retries", &self.retries)?;
+        s.serialize_field("release_deferrals", &self.release_deferrals)?;
+        s.serialize_field("axes", &self.axes[..count])?;
+        s.end()
+    }
+}
+
+impl core::fmt::Display for FeetechEnableExpiryDiag {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "[phase={} {}/{}ms retries={} defers={} axes=",
+            self.phase.as_str(),
+            self.elapsed_ms,
+            self.window_ms,
+            self.retries,
+            self.release_deferrals,
+        )?;
+        let count = usize::from(self.axis_count).min(self.axes.len());
+        for (i, axis) in self.axes[..count].iter().enumerate() {
+            if i > 0 {
+                f.write_str(",")?;
+            }
+            write!(f, "{}:{}r@", axis.servo_id, axis.reads)?;
+            match axis.pair_age_ms() {
+                Some(ms) => write!(f, "{ms}")?,
+                None => f.write_str("-")?,
+            }
+            f.write_str("/")?;
+            match axis.pos_age_ms() {
+                Some(ms) => write!(f, "{ms}ms")?,
+                None => f.write_str("-")?,
+            }
+        }
+        f.write_str("]")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct FeetechEnableSurveyExpiredInfo {
+    pub unreadable_mask: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setting_mismatch: Option<crate::model::FeetechSettingMismatch>,
+    pub expiry_diag: FeetechEnableExpiryDiag,
+}
+
+impl FeetechEnableSurveyExpiredInfo {
+    pub const fn as_limit_refusal(&self) -> crate::model::FeetechLimitRefusal {
+        crate::model::FeetechLimitRefusal {
+            joints: [None; crate::rt_core::ids::MAX_DOF],
+            unreadable_mask: self.unreadable_mask,
+            setting_mismatch: self.setting_mismatch,
+        }
+    }
+}
+
+impl core::fmt::Display for FeetechEnableSurveyExpiredInfo {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{} {}", self.as_limit_refusal(), self.expiry_diag)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct FeetechGoalMismatchInfo {
     pub servo_id: u8,
     pub register: &'static str,
     pub observed: Option<i32>,
     pub expected: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expiry_diag: Option<FeetechEnableExpiryDiag>,
 }
 
 impl core::fmt::Display for FeetechGoalMismatchInfo {
@@ -480,6 +642,9 @@ impl core::fmt::Display for FeetechGoalMismatchInfo {
             write!(f, "{} reads {observed}, expected {} steps.", self.register, self.expected)?;
         } else {
             write!(f, "{} could not be verified, expected {} steps.", self.register, self.expected)?;
+        }
+        if let Some(diag) = self.expiry_diag {
+            write!(f, " {diag}")?;
         }
         f.write_str(" Protective torque disable requested. Check that torque is off, then power-cycle the servos before retrying Enable.")
     }
@@ -498,6 +663,9 @@ pub enum ArmDriverError {
 
     #[error("{0}")]
     FeetechPositionOutsideLimits(crate::model::FeetechLimitRefusal),
+
+    #[error("{0}")]
+    FeetechEnableSurveyExpired(FeetechEnableSurveyExpiredInfo),
 
     #[error("{0}")]
     FeetechGoalMismatch(FeetechGoalMismatchInfo),

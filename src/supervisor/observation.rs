@@ -596,8 +596,9 @@ impl SupervisorInner {
         // `fault` reflects the most severe recorded kind and worst-of recoverability
         // (`FaultInfo` is stack-allocated `Copy`, 0 heap ops).
         let state = self.safety.state();
-        if state.is_stopped() || self.safety.has_latched_fault() || out.fault.is_some() {
+        if state.is_stopped() || self.safety.has_latched_fault() || out.fault.is_some() || !out.faults.is_empty() {
             out.fault = self.safety.fault();
+            out.faults = self.safety.latched_faults();
             if let Some(ref mut fi) = out.fault {
                 if fi.code == FaultCode::EnableFailed
                     && self.enable_lifecycle == EnableLifecycle::FailedHold

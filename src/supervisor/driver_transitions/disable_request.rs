@@ -733,6 +733,23 @@ impl SupervisorInner {
         self.disable_accepted_inner(true);
     }
 
+    /// Reconciles supervisor disarm bookkeeping when a driver-initiated protective disable
+    /// after `FailedHold` has confirmed post-write Off proof on every axis.
+    /// Keeps any latched safety fault intact.
+    pub(crate) fn reconcile_protective_enable_disarm(&mut self) -> bool {
+        if self.enable_lifecycle != EnableLifecycle::FailedHold {
+            return false;
+        }
+        let confirmed = self
+            .read_driver_for_tick()
+            .is_some_and(|drv| drv.protective_enable_disarm_confirmed());
+        if !confirmed {
+            return false;
+        }
+        self.disable_accepted();
+        true
+    }
+
     /// Settles a disable the driver reported `Done(outcome)`. True: accepted. False: the driver
     /// could not prove every axis off (Feetech `Unconfirmed`); torque is reported on, the disable
     /// stays pending and is retried every [`super::PROTECTIVE_DISABLE_PERSISTENT_INTERVAL`] until

@@ -284,6 +284,7 @@ pub(crate) struct TerminalCaptureRecord {
     pub(crate) epoch_id: u64,
     pub(crate) safety_state: CapturedSafetyState,
     pub(crate) fault: Option<FaultInfo>,
+    pub(crate) faults: crate::safety::FaultCodeList,
     pub(crate) control_mode: ControlMode,
     pub(crate) driver_caps: DriverCapabilities,
     pub(crate) enable_state: EnableState,
@@ -377,10 +378,10 @@ impl TerminalCaptureRecord {
         }
 
         let state = inner.safety.state();
-        let fault = if state.is_stopped() || inner.safety.has_latched_fault() {
-            inner.safety.fault()
+        let (fault, faults) = if state.is_stopped() || inner.safety.has_latched_fault() {
+            (inner.safety.fault(), inner.safety.latched_faults())
         } else {
-            None
+            (None, crate::safety::FaultCodeList::empty())
         };
         let dof = inner.config.dof.min(CAPTURE_MAX_DOF) as u8;
         let tcp = if inner.config.dof >= inner.config.arm_dof()
@@ -599,6 +600,7 @@ impl TerminalCaptureRecord {
             epoch_id: inner.safety.epoch_id(),
             safety_state: CapturedSafetyState::from_safety_state(state),
             fault,
+            faults,
             control_mode: if inner.gravity_comp.is_some() {
                 ControlMode::GravityComp
             } else {
@@ -798,6 +800,7 @@ impl TerminalCaptureRecord {
         obs.epoch_id = self.epoch_id;
         obs.safety_state = self.safety_state.to_safety_state();
         obs.fault = self.fault;
+        obs.faults = self.faults;
         obs.control_mode = self.control_mode;
         obs.gravity_comp.phase = self.gravity_comp_phase;
         obs.gravity_comp.ramp = self.gravity_comp_ramp;

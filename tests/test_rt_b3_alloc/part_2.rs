@@ -873,6 +873,7 @@ fn arm_driver_error_write_bounded_and_clear_fault_error_cover_all_variants_zero_
             ArmDriverError::Protocol(_) => "Protocol",
             ArmDriverError::ProtocolStatic(_) => "ProtocolStatic",
             ArmDriverError::FeetechPositionOutsideLimits(_) => "FeetechPositionOutsideLimits",
+            ArmDriverError::FeetechEnableSurveyExpired(_) => "FeetechEnableSurveyExpired",
             ArmDriverError::FeetechGoalMismatch(_) => "FeetechGoalMismatch",
             ArmDriverError::AmbiguousDuplicateReply(_) => "AmbiguousDuplicateReply",
             ArmDriverError::FeetechReadbackFailed { .. } => "FeetechReadbackFailed",
@@ -947,8 +948,22 @@ fn arm_driver_error_write_bounded_and_clear_fault_error_cover_all_variants_zero_
             unreadable_mask: 0,
             joints: [None; armd::rt_core::mailbox::MAX_DOF],
         }),
+        ArmDriverError::FeetechEnableSurveyExpired(armd::driver::FeetechEnableSurveyExpiredInfo {
+            unreadable_mask: 0b01,
+            setting_mismatch: None,
+            expiry_diag: armd::driver::FeetechEnableExpiryDiag {
+                phase: armd::driver::FeetechEnableExpiryPhase::Survey,
+                elapsed_ms: 750,
+                window_ms: 750,
+                retries: 1,
+                release_deferrals: 2,
+                axis_count: 2,
+                axes: [armd::driver::FeetechAxisExpiryProof::new(1, 0, None, Some(20));
+                    armd::driver::FEETECH_EXPIRY_MAX_AXES],
+            },
+        }),
         ArmDriverError::FeetechGoalMismatch(armd::driver::FeetechGoalMismatchInfo {
-            servo_id: 4, register: "goal", observed: Some(0), expected: 2114,
+            servo_id: 4, register: "goal", observed: Some(0), expected: 2114, expiry_diag: None,
         }),
         ArmDriverError::AmbiguousDuplicateReply(2),
         ArmDriverError::FeetechReadbackFailed { servo_id: 2, error_code: "FEETECH_READ_TIMEOUT" },
@@ -1066,6 +1081,52 @@ fn arm_driver_error_write_bounded_and_clear_fault_error_cover_all_variants_zero_
         assert_eq!(buf.to_string(), expected, "write_bounded text mismatch for {tag}");
         assert_eq!(cf.to_string(), expected, "ClearFaultDriverError text mismatch for {tag}");
     }
+
+    // Enable proof expiry diagnostic fits in SAFETY_LOG_TEXT_CAPACITY (448 B) with zero heap allocations.
+    let expiry_err = ArmDriverError::FeetechGoalMismatch(armd::driver::FeetechGoalMismatchInfo {
+        servo_id: 1,
+        register: "Enable proof expired",
+        observed: None,
+        expected: 2035,
+        expiry_diag: Some(armd::driver::FeetechEnableExpiryDiag {
+            phase: armd::driver::FeetechEnableExpiryPhase::Verify,
+            elapsed_ms: 750,
+            window_ms: 750,
+            retries: 2,
+            release_deferrals: 5,
+            axis_count: 6,
+            axes: [armd::driver::FeetechAxisExpiryProof::new(1, 1, Some(24), Some(36));
+                armd::driver::FEETECH_EXPIRY_MAX_AXES],
+        }),
+    });
+    let _ = alloc::take();
+    let mut expiry_buf = BoundedText::<{ armd::safety::SAFETY_LOG_TEXT_CAPACITY }>::empty();
+    expiry_err.write_bounded(&mut expiry_buf);
+    let expiry_allocs = alloc::take();
+    assert_eq!(expiry_allocs.calls, 0, "expiry write_bounded allocated: {expiry_allocs:?}");
+    assert_eq!(expiry_buf.to_string(), expiry_err.to_string());
+
+    let survey_expiry_err =
+        ArmDriverError::FeetechEnableSurveyExpired(armd::driver::FeetechEnableSurveyExpiredInfo {
+            unreadable_mask: 0b11_1111,
+            setting_mismatch: None,
+            expiry_diag: armd::driver::FeetechEnableExpiryDiag {
+                phase: armd::driver::FeetechEnableExpiryPhase::Survey,
+                elapsed_ms: 750,
+                window_ms: 750,
+                retries: 2,
+                release_deferrals: 4,
+                axis_count: 6,
+                axes: [armd::driver::FeetechAxisExpiryProof::new(1, 0, None, Some(24));
+                    armd::driver::FEETECH_EXPIRY_MAX_AXES],
+            },
+        });
+    let _ = alloc::take();
+    let mut survey_buf = BoundedText::<{ armd::safety::SAFETY_LOG_TEXT_CAPACITY }>::empty();
+    survey_expiry_err.write_bounded(&mut survey_buf);
+    let survey_allocs = alloc::take();
+    assert_eq!(survey_allocs.calls, 0, "survey expiry write_bounded allocated: {survey_allocs:?}");
+    assert_eq!(survey_buf.to_string(), survey_expiry_err.to_string());
 
     #[cfg(unix)]
     {

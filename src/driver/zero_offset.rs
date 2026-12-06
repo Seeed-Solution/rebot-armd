@@ -74,6 +74,9 @@ impl ArmDriver for ZeroOffsetDriver {
     fn has_confirmed_disarm_since_last_enable(&self) -> bool {
         self.inner.has_confirmed_disarm_since_last_enable()
     }
+    fn protective_enable_disarm_confirmed(&self) -> bool {
+        self.inner.protective_enable_disarm_confirmed()
+    }
     fn probe_hardware_disarmed_until(&mut self, deadline: Instant) -> bool {
         self.inner.probe_hardware_disarmed_until(deadline)
     }

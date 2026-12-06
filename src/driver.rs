@@ -512,6 +512,13 @@ pub trait ArmDriver: Send {
         self.is_hardware_disarmed_confirmed()
     }
 
+    /// True only when a driver-initiated protective disable after an enable failure
+    /// (e.g. Feetech `FeetechEnableVerification`) has completed with confirmed post-write
+    /// Off proof on every axis and no subsequent enable has been issued.
+    fn protective_enable_disarm_confirmed(&self) -> bool {
+        false
+    }
+
     /// Actively obtain fresh causal per-axis physical disarm proof within `deadline` using ONLY
     /// read-only status polls (NEVER transmitting enable, motion, or disable frames).
     /// Returns `true` ONLY when [`Self::is_hardware_disarmed_confirmed`] holds after probing;

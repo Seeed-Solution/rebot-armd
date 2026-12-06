@@ -53,8 +53,11 @@ pub(super) struct GoalReadback {
 }
 
 pub(super) struct EnableSurvey {
+    pub(super) started_at: Instant,
     pending: Option<PendingRead>,
     retries: u8,
+    pub(super) total_retries: u8,
+    pub(super) release_deferrals: u8,
     limits: [Option<FeetechServoLimits>; MAX_DOF],
     raw: [i32; MAX_DOF],
     settings_axis: usize,
@@ -65,10 +68,13 @@ pub(super) struct EnableSurvey {
 }
 
 impl EnableSurvey {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(started_at: Instant) -> Self {
         Self {
+            started_at,
             pending: None,
             retries: 0,
+            total_retries: 0,
+            release_deferrals: 0,
             limits: [None; MAX_DOF],
             raw: [0; MAX_DOF],
             settings_axis: 0,
@@ -77,6 +83,10 @@ impl EnableSurvey {
             pose_axis: 0,
             oldest_pose_request: None,
         }
+    }
+
+    pub(super) fn note_release_deferral(&mut self) {
+        self.release_deferrals = self.release_deferrals.saturating_add(1);
     }
 
     pub(super) fn has_pending_read(&self) -> bool {
@@ -92,6 +102,7 @@ impl EnableSurvey {
             return Err(Self::failed(unreadable));
         }
         self.retries += 1;
+        self.total_retries = self.total_retries.saturating_add(1);
         Ok(())
     }
 
@@ -186,6 +197,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         if self.clock_now() >= deadline {
             survey.pose_axis = 0;
             survey.oldest_pose_request = None;
+            survey.total_retries = survey.total_retries.saturating_add(1);
             return Ok(None);
         }
         self.feetech_limits = survey.limits;
@@ -391,6 +403,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         let cutoff = cutoff.min(authority);
         let now = self.clock_now();
         if now >= cutoff {
+            survey.note_release_deferral();
             return Ok(None);
         }
         let sources = FenceSources {
@@ -425,6 +438,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         }
 
         let Some(pending) = survey.pending.as_mut() else {
+            survey.note_release_deferral();
             return Ok(None);
         };
         let Some(expires) = self.line.reply_expires_at() else {
@@ -507,6 +521,73 @@ impl<T: Transport> FeetechArmDriver<T> {
         }
         survey.retry(unreadable)?;
         Ok(None)
+    }
+
+    pub(super) fn build_enable_expiry_diag(
+        &self,
+        job: Transition,
+        survey: &EnableSurvey,
+        now: Instant,
+    ) -> FeetechEnableExpiryDiag {
+        let count = self.servo_ids.len().min(FEETECH_EXPIRY_MAX_AXES);
+        let phase = match job.phase {
+            Phase::Verify => FeetechEnableExpiryPhase::Verify,
+            Phase::GoalReadback => FeetechEnableExpiryPhase::Preseed,
+            Phase::Preseed => {
+                if survey.settings_axis < count || survey.pose_axis < count {
+                    FeetechEnableExpiryPhase::Survey
+                } else {
+                    FeetechEnableExpiryPhase::Preseed
+                }
+            }
+            _ => FeetechEnableExpiryPhase::Verify,
+        };
+        let elapsed_ms = now
+            .saturating_duration_since(survey.started_at)
+            .as_millis()
+            .min(u128::from(u16::MAX)) as u16;
+        let window_ms = job
+            .expires
+            .saturating_duration_since(survey.started_at)
+            .as_millis()
+            .min(u128::from(u16::MAX)) as u16;
+        let mut axes = [FeetechAxisExpiryProof::EMPTY; FEETECH_EXPIRY_MAX_AXES];
+        for (axis, slot) in axes.iter_mut().enumerate().take(count) {
+            let ev = self.rt.sequence.evidence(axis);
+            let post_write_on = ev.state == TorqueReg::On
+                && ev.reads > 0
+                && ev.request_seq > ev.last_torque_tx_seq;
+            let reads = if post_write_on { ev.reads } else { 0 };
+            let pair_age_ms = if post_write_on {
+                ev.at.map(|at| {
+                    now.saturating_duration_since(at)
+                        .as_millis()
+                        .min(u128::from(u16::MAX)) as u16
+                })
+            } else {
+                None
+            };
+            let pos_age_ms = self
+                .last_feedback_instant
+                .get(axis)
+                .copied()
+                .flatten()
+                .map(|at| {
+                    now.saturating_duration_since(at)
+                        .as_millis()
+                        .min(u128::from(u16::MAX)) as u16
+                });
+            *slot = FeetechAxisExpiryProof::new(self.servo_ids[axis], reads, pair_age_ms, pos_age_ms);
+        }
+        FeetechEnableExpiryDiag {
+            phase,
+            elapsed_ms,
+            window_ms,
+            retries: survey.total_retries,
+            release_deferrals: survey.release_deferrals,
+            axis_count: count as u8,
+            axes,
+        }
     }
 }
 
