@@ -162,11 +162,7 @@ impl ArmSupervisor {
                     core.reset_consumed_broker_stamps();
                     let ts = crate::rt_core::ops::CoreOps::now_timestamp(&*core);
                     let _ = core.publish_at(ts, self.inner.generation(), false);
-                    core.torque_shadow.finish_pending_insertion();
-                    core.flush_torque_shadow();
-                    core.torque_shadow
-                        .set_owner(crate::torque::shadow::ShadowOwner::Legacy);
-                    self.torque_shadow.wake();
+                    self.finalize_handback_shadow_on_receiver(&mut core);
                 }
                 *guard = *core;
                 guard.refresh_schema_cache();
@@ -239,6 +235,53 @@ impl ArmSupervisor {
                     message: "RT executor exited before handback completed".into(),
                 })
             }
+        }
+    }
+
+    /// Receiver-side shadow handback sequence (N2 + M5): finish any paused incremental insertion,
+    /// drain any retained driver staging into the shadow FIFO, flush all pending steps under the
+    /// outgoing owner, and switch shadow ownership to `Legacy`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn finalize_handback_shadow_on_receiver(&self, core: &mut SupervisorInner) {
+        core.torque_shadow.finish_pending_insertion();
+        if let Some(slot) = core.driver.as_mut() {
+            let shadow_rt = &mut core.torque_shadow;
+            let _ = slot.with_mut(|drv| {
+                while drv.shadow().has_staged_shadow_work() {
+                    let before = drv.shadow().staged_shadow_len();
+                    shadow_rt.drain_from_driver(drv);
+                    if !drv.shadow().has_staged_shadow_work()
+                        || drv.shadow().staged_shadow_len() >= before
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+        core.flush_torque_shadow();
+        core.torque_shadow
+            .set_owner(crate::torque::shadow::ShadowOwner::Legacy);
+        self.torque_shadow.wake();
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
+    #[doc(hidden)]
+    pub fn test_finalize_handback_shadow_on_receiver(&self, core: &mut SupervisorInner) {
+        self.finalize_handback_shadow_on_receiver(core);
+    }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "testing")))]
+impl SupervisorInner {
+    #[doc(hidden)]
+    pub fn test_torque_shadow_mut(&mut self) -> &mut crate::torque::shadow::ShadowRuntime {
+        &mut self.torque_shadow
+    }
+
+    #[doc(hidden)]
+    pub fn test_with_driver_mut(&mut self, f: impl FnOnce(&mut dyn crate::driver::ArmDriver)) {
+        if let Some(slot) = self.driver.as_mut() {
+            let _ = slot.with_mut(f);
         }
     }
 }

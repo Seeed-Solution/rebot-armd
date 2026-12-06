@@ -1415,3 +1415,285 @@ fn pr4a2_step2_m4_producer_boundary_seals_disable_batch_timestamp_on_delayed_dra
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pr4a2_step2_m5_handback_receiver_drains_retained_staging_and_finishes_paused_insertion() {
+    use armd::driver::{ArmDriver, ArmDriverError, DamiaoArmDriver, EnableState, JointTarget, ShadowExt};
+    use armd::model::JointState;
+    use armd::rt_core::executor::ExecutorConfig;
+    use armd::torque::shadow::{
+        ShadowDriverObs, ShadowDriverStaging, ShadowOwner, ShadowStagingDrain,
+    };
+    use armd::torque::VendorKind;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct RtHandbackCan(FakeCan);
+    impl armd::transport::CanTransport for RtHandbackCan {
+        fn transmit(&mut self, f: &armd::transport::CanFrame) -> Result<(), armd::transport::TransportError> {
+            self.0.transmit(f)
+        }
+        fn receive(&mut self) -> Result<armd::transport::CanFrame, armd::transport::TransportError> {
+            self.0.receive()
+        }
+        fn receive_with_rx_time(&mut self) -> Result<(armd::transport::CanFrame, Option<armd::transport::CanRxTime>), armd::transport::TransportError> {
+            self.0.receive_with_rx_time()
+        }
+        fn flush(&mut self) -> Result<(), armd::transport::TransportError> {
+            self.0.flush()
+        }
+        fn clock(&self) -> Option<Arc<dyn armd::transport::DriverClock>> {
+            self.0.clock()
+        }
+        fn supports_nonblocking_rt(&self) -> bool { true }
+        fn supports_bounded_flush(&self) -> bool { true }
+        fn flush_is_noop(&self) -> bool { true }
+    }
+
+    struct HandbackRetainedDrv {
+        inner: DamiaoArmDriver<RtHandbackCan>,
+        extra_st: ShadowDriverStaging,
+        staged_after_rt_exit: Arc<AtomicUsize>,
+    }
+    impl ArmDriver for HandbackRetainedDrv {
+        fn read_joint_states(&mut self) -> Result<Vec<JointState>, ArmDriverError> {
+            self.inner.read_joint_states()
+        }
+        fn read_joint_states_budgeted(
+            &mut self,
+            out: &mut Vec<JointState>,
+            deadline: Instant,
+            max_rx_frames: u16,
+        ) -> Result<(u16, bool), ArmDriverError> {
+            self.inner.read_joint_states_budgeted(out, deadline, max_rx_frames)
+        }
+        fn read_cached_joint_states_into(&self, out: &mut Vec<JointState>) -> Option<()> {
+            self.inner.read_cached_joint_states_into(out)
+        }
+        fn write_joint_targets(&mut self, t: &[JointTarget]) -> Result<(), ArmDriverError> {
+            self.inner.write_joint_targets(t)
+        }
+        fn set_torque(&mut self, en: bool) -> Result<(), ArmDriverError> {
+            self.inner.set_torque(en)
+        }
+        fn is_enabled(&self) -> bool {
+            false
+        }
+        fn enable_state(&self) -> EnableState {
+            EnableState::Disabled
+        }
+        fn is_hardware_disarmed_confirmed(&self) -> bool {
+            true
+        }
+        fn set_rt_mode(&mut self, active: bool) {
+            self.inner.set_rt_mode(active);
+            // Runs at control_loop.rs:1304 strictly AFTER sender drain, so observations pushed here
+            // remain retained in driver staging when `handback.rs` receives `core`.
+            if !active {
+                let now = Instant::now();
+                self.extra_st.push(ShadowDriverObs::SerialTimeout { device: 0, now });
+                self.extra_st.push(ShadowDriverObs::SerialTimeout {
+                    device: 1,
+                    now: now + Duration::from_millis(1),
+                });
+                self.staged_after_rt_exit.store(self.extra_st.len(), Ordering::Release);
+            }
+        }
+        fn supports_rt_executor(&self) -> Result<(), &'static str> {
+            self.inner.supports_rt_executor()
+        }
+        fn capabilities(&self) -> armd::driver::DriverCapabilities {
+            self.inner.capabilities()
+        }
+        fn driver_clock(&self) -> Option<Arc<dyn armd::transport::DriverClock>> {
+            self.inner.driver_clock()
+        }
+        fn rt_ext(&self) -> Option<&dyn armd::driver::rt_contract::RtDriverExt> {
+            self.inner.rt_ext()
+        }
+        fn rt_ext_mut(&mut self) -> Option<&mut dyn armd::driver::rt_contract::RtDriverExt> {
+            self.inner.rt_ext_mut()
+        }
+        fn tx_ext(&self) -> Option<&dyn armd::driver::BoundedTxExt> {
+            self.inner.tx_ext()
+        }
+        fn tx_ext_mut(&mut self) -> Option<&mut dyn armd::driver::BoundedTxExt> {
+            self.inner.tx_ext_mut()
+        }
+        fn shadow_ext(&self) -> Option<&dyn ShadowExt> {
+            Some(self)
+        }
+        fn shadow_ext_mut(&mut self) -> Option<&mut dyn ShadowExt> {
+            Some(self)
+        }
+    }
+    impl ShadowExt for HandbackRetainedDrv {
+        fn shadow_vendor_kind(&self) -> VendorKind {
+            VendorKind::Damiao
+        }
+        fn set_shadow_enabled(&mut self, enabled: bool) {
+            self.inner.set_shadow_enabled(enabled);
+            self.extra_st.set_enabled(enabled);
+        }
+        fn attach_shadow_overflow(
+            &mut self,
+            overflow: Option<Arc<armd::torque::shadow::ShadowOverflowAtomics>>,
+        ) {
+            self.inner.attach_shadow_overflow(overflow.clone());
+            self.extra_st.attach_overflow(overflow);
+        }
+        fn drain_shadow_observations(
+            &mut self,
+            out: &mut [Option<ShadowDriverObs>],
+        ) -> ShadowStagingDrain {
+            if self.extra_st.has_pending_or_dropped() {
+                let res = self.extra_st.drain_into(out);
+                self.staged_after_rt_exit.store(res.remaining, Ordering::Release);
+                return res;
+            }
+            self.inner.drain_shadow_observations(out)
+        }
+        fn discard_shadow_observations(&mut self) -> (u64, u64) {
+            let (u1, d1) = self.inner.discard_shadow_observations();
+            let (u2, d2) = self.extra_st.discard();
+            self.staged_after_rt_exit.store(0, Ordering::Release);
+            (u1 + u2, d1 + d2)
+        }
+        fn staged_shadow_len(&self) -> usize {
+            self.inner.staged_shadow_len() + self.extra_st.len()
+        }
+        fn has_staged_shadow_work(&self) -> bool {
+            self.inner.has_staged_shadow_work() || self.extra_st.has_pending_or_dropped()
+        }
+    }
+
+    let cfg = build_dm_config(true);
+    let clock = Arc::new(MockClock::new());
+    let bus = FakeCan::new(clock);
+    bus.with(|s| {
+        s.set_pose(&[0.0; 7]);
+        s.push_all_feedback();
+    });
+    let limits: Vec<armd::protocol::damiao::DamiaoLimits> = cfg
+        .damiao_ranges
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|r| r.limits())
+        .collect();
+    let mut dm = DamiaoArmDriver::new_without_timeout_check(
+        RtHandbackCan(bus),
+        (1..=7).collect(),
+    )
+    .with_joint_limits(limits)
+    .unwrap();
+    let _ = dm.read_joint_states();
+    let sup = Arc::new(ArmSupervisor::new(cfg));
+    let staged_counter = Arc::new(AtomicUsize::new(0));
+    sup.set_driver(Box::new(HandbackRetainedDrv {
+        inner: dm,
+        extra_st: ShadowDriverStaging::new(true),
+        staged_after_rt_exit: Arc::clone(&staged_counter),
+    }))
+    .await;
+
+    let _handle = sup
+        .start_executor(ExecutorConfig::for_tests(Duration::from_millis(20)))
+        .await
+        .expect("start executor");
+    let (stop_legacy, jh_legacy) = sup
+        .handback_to_legacy_with_live_loop(Duration::from_secs(3), Duration::from_millis(20))
+        .await
+        .expect("handback to legacy");
+    stop_legacy.store(true, Ordering::Release);
+    let _ = jh_legacy.join();
+
+    assert_eq!(
+        staged_counter.load(Ordering::Acquire),
+        0,
+        "M5: handback receiver must drain retained driver staging before reduction and Legacy switch"
+    );
+    sup.torque_shadow_hub().drain_now();
+    let snap = sup.torque_shadow_diagnostics();
+    assert_eq!(snap.owner, ShadowOwner::Legacy);
+    assert!(!snap.ring.interval_unverifiable, "handback must remain verifiable: {snap:?}");
+    assert!(
+        snap.comparisons_by_kind
+            .get(armd::torque::shadow::ShadowEventKind::SerialTimeout)
+            .comparisons
+            >= 2,
+        "M5: retained driver staging observations must be reduced by handback receiver: {snap:?}"
+    );
+
+    // Part B: Exercise the exact receiver helper with BOTH a paused incremental insertion AND
+    // retained driver staging present simultaneously at handback arrival.
+    {
+        let cfg2 = build_dm_config(true);
+        let clock2 = Arc::new(MockClock::new());
+        let t0 = clock2.now();
+        let bus2 = FakeCan::new(clock2.clone());
+        let limits2: Vec<armd::protocol::damiao::DamiaoLimits> = cfg2
+            .damiao_ranges
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|r| r.limits())
+            .collect();
+        let dm2 = DamiaoArmDriver::new_without_timeout_check(
+            RtHandbackCan(bus2),
+            (1..=7).collect(),
+        )
+        .with_joint_limits(limits2)
+        .unwrap();
+        let sup2 = Arc::new(ArmSupervisor::new(cfg2));
+        let staged_counter2 = Arc::new(AtomicUsize::new(0));
+        sup2.set_driver(Box::new(HandbackRetainedDrv {
+            inner: dm2,
+            extra_st: ShadowDriverStaging::new(true),
+            staged_after_rt_exit: Arc::clone(&staged_counter2),
+        }))
+        .await;
+        // Seed 2 retained driver observations + 2 pending records (one paused mid-insertion).
+        {
+            let mut inner = sup2.inner().write().await;
+            inner.test_torque_shadow_mut().set_owner(ShadowOwner::Executor);
+            // Trigger set_rt_mode(false) to retain 2 observations in driver staging, then pause an insertion.
+            inner.test_with_driver_mut(|drv| drv.set_rt_mode(false));
+            assert_eq!(staged_counter2.load(Ordering::Acquire), 2);
+            inner.test_torque_shadow_mut().enqueue_at(
+                t0 + Duration::from_millis(20),
+                armd::torque::shadow::ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+                    device: 20,
+                    now: t0 + Duration::from_millis(20),
+                }),
+            );
+            let done = inner.test_torque_shadow_mut().admit_ordered_input_incremental(
+                t0 + Duration::from_millis(10),
+                armd::torque::shadow_tap::ORDER_RANK_NORMAL,
+                99,
+                armd::torque::shadow::ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+                    device: 10,
+                    now: t0 + Duration::from_millis(10),
+                }),
+                armd::torque::shadow_dispatch::DispatchAttribution::PerAxis,
+            );
+            assert!(!done && inner.test_torque_shadow_mut().has_pending_insertion());
+
+            sup2.test_finalize_handback_shadow_on_receiver(&mut inner);
+            assert!(!inner.test_torque_shadow_mut().has_pending_insertion());
+            assert_eq!(inner.test_torque_shadow_mut().pending_len(), 0);
+            assert_eq!(inner.test_torque_shadow_mut().owner(), ShadowOwner::Legacy);
+        }
+        assert_eq!(staged_counter2.load(Ordering::Acquire), 0);
+        sup2.torque_shadow_hub().drain_now();
+        let snap2 = sup2.torque_shadow_diagnostics();
+        assert_eq!(snap2.owner, ShadowOwner::Legacy);
+        assert!(!snap2.ring.interval_unverifiable, "receiver handback must stay clean: {snap2:?}");
+        assert_eq!(
+            snap2.comparisons_by_kind
+                .get(armd::torque::shadow::ShadowEventKind::SerialTimeout)
+                .comparisons,
+            4,
+            "M5: receiver must finish paused insertion (2) + drain retained driver staging (2) before Legacy switch: {snap2:?}"
+        );
+    }
+}
