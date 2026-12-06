@@ -1342,9 +1342,6 @@ fn feetech_limits_api_error(
             .join(", ");
         repair.push(format!("Could not verify servo settings or position for {names}. Check their bus connection, then retry Enable."));
     }
-    if let Some(diag) = expiry_diag {
-        repair.push(diag.to_string());
-    }
     if repair.is_empty() {
         repair.push("Move the affected joints inside their servo limits by hand with torque off, or recalibrate the servo limits.".into());
     }
@@ -1433,7 +1430,9 @@ mod feetech_limits_api_tests {
         };
         let error = feetech_limits_api_error(Some(evidence), Some(diag), Some(&SafetyState::Idle));
         assert_eq!(error.code.as_deref(), Some(crate::model::FEETECH_POSITION_OUTSIDE_LIMITS));
-        assert!(error.message.contains("phase=survey 750/750ms retries=1 defers=2"), "{}", error.message);
+        // Counters stay in structured details only; the message keeps the user-facing repair text.
+        assert!(!error.message.contains("phase="), "{}", error.message);
+        assert!(error.message.contains("retry Enable"), "{}", error.message);
         let details = error.details.unwrap();
         assert_eq!(details["expiry_diag"]["phase"], "survey");
         assert_eq!(details["expiry_diag"]["window_ms"], 750);
