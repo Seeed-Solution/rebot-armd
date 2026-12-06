@@ -154,7 +154,10 @@ impl PosForceExt for Inner {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl ShadowExt for Inner {
-    fn drain_shadow_observations(&mut self, out: &mut [Option<ShadowDriverObs>]) -> (usize, u64) {
+    fn drain_shadow_observations(
+        &mut self,
+        out: &mut [Option<ShadowDriverObs>],
+    ) -> armd::torque::shadow::ShadowStagingDrain {
         let now = Instant::now();
         if out.len() >= 2 {
             out[0] = Some(ShadowDriverObs::CausalSample {
@@ -171,9 +174,9 @@ impl ShadowExt for Inner {
                 provenance: EvidenceProvenance::MockSynthetic,
             });
             out[1] = Some(ShadowDriverObs::SerialTimeout { device: 1, now });
-            (2, 7)
+            armd::torque::shadow::ShadowStagingDrain { copied: 2, remaining: 0, dropped: 7 }
         } else {
-            (0, 0)
+            armd::torque::shadow::ShadowStagingDrain::default()
         }
     }
 }
@@ -246,8 +249,12 @@ fn reads_subtract_the_offset() {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let mut obs = [None; 4];
-        let (count, dropped) = d.shadow_mut().drain_shadow_observations(&mut obs);
-        assert_eq!((count, dropped), (2, 7), "drain_shadow_observations count/dropped");
+        let drain = d.shadow_mut().drain_shadow_observations(&mut obs);
+        assert_eq!(
+            (drain.copied, drain.remaining, drain.dropped),
+            (2, 0, 7),
+            "drain_shadow_observations count/remaining/dropped"
+        );
         match obs[0] {
             Some(ShadowDriverObs::CausalSample {
                 channel,

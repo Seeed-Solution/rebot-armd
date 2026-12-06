@@ -355,7 +355,7 @@ fn pr2_redesign_all_four_drivers_live_parity_and_deadline_edges() {
             rt.tap_driver_torque_progress_post_call(&mut drv, WriteKind::DisableRequested, prev, &res, 2, clock.inner.now());
             let _ = drv.end_release();
             let mut buf = vec![None; DRIVER_SHADOW_STAGING_CAP];
-            let (in_driver_staged, _) = drv.drain_shadow_observations(&mut buf);
+            let in_driver_staged = drv.drain_shadow_observations(&mut buf).copied;
             let sent = tx.lock().unwrap().clone();
             (norm_progress(res, started_at), sent, in_driver_staged, rt.pending_len())
         };
@@ -462,7 +462,7 @@ fn pr2_redesign_all_four_drivers_live_parity_and_deadline_edges() {
             rt.tap_driver_torque_progress_post_call(&mut drv, WriteKind::DisableRequested, prev, &res, 2, clock.inner.now());
             let _ = drv.end_release();
             let mut buf = vec![None; DRIVER_SHADOW_STAGING_CAP];
-            let (in_driver_staged, _) = drv.drain_shadow_observations(&mut buf);
+            let in_driver_staged = drv.drain_shadow_observations(&mut buf).copied;
             let sent = tx.lock().unwrap().clone();
             (norm_progress(res, started_at), sent, in_driver_staged, rt.pending_len())
         };
@@ -546,7 +546,7 @@ fn pr2_redesign_all_four_drivers_live_parity_and_deadline_edges() {
             rt.tap_driver_torque_progress_post_call(&mut drv, WriteKind::DisableRequested, prev, &res, 2, clock.inner.now());
             let _ = drv.end_release();
             let mut buf = vec![None; DRIVER_SHADOW_STAGING_CAP];
-            let (in_driver_staged, _) = drv.drain_shadow_observations(&mut buf);
+            let in_driver_staged = drv.drain_shadow_observations(&mut buf).copied;
             let sent = tx.lock().unwrap().clone();
             (norm_progress(res, started_at), sent, in_driver_staged, rt.pending_len())
         };
@@ -1072,7 +1072,7 @@ fn pr2_final_items_1_to_6_fidelity_and_rt_guards() {
         // Short write triggers `poison_line` in `fashionstar/rt.rs:889` -> MUST NOT push to shadow_staging!
         let _ = drv.write_joint_targets_bounded(&targets);
         let mut sbuf = vec![None; DRIVER_SHADOW_STAGING_CAP];
-        let (staged, _) = drv.drain_shadow_observations(&mut sbuf);
+        let staged = drv.drain_shadow_observations(&mut sbuf).copied;
         assert_eq!(staged, 0, "FashionStar RT partial-write poison_line must do 0 in-driver staging");
         let mut qbuf = [(None, 0u64); 8];
         let (q_copied, q_seen, q_drop) = drv.copy_line_quarantines_since(0, &mut qbuf);
@@ -1160,7 +1160,7 @@ fn pr2_final_items_1_to_6_fidelity_and_rt_guards() {
         let mut states = vec![JointState::default(); 1];
         let _ = drv.read_joint_states_budgeted(&mut states, now + Duration::from_millis(10), 16);
         let mut staged_buf = vec![None; DRIVER_SHADOW_STAGING_CAP];
-        let (staged, _) = drv.drain_shadow_observations(&mut staged_buf);
+        let staged = drv.drain_shadow_observations(&mut staged_buf).copied;
         assert_eq!(staged, 0, "RobStride RT missing-timestamp feedback must do 0 in-driver staging");
 
         let mut tap = armd::torque::shadow_tap::ReleaseTapBuffer::new();

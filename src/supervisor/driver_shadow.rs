@@ -454,6 +454,7 @@ impl SupervisorInner {
             tracker.reset_faults(self.safety.latched_fault_kinds());
             tracker.reset_stop_and_lease_dedup();
             tracker.clear_grasp_dedup();
+            self.torque_shadow.finish_pending_insertion();
             self.torque_shadow.drain_from_driver(&mut *driver);
             self.torque_shadow.flush_deferred_steps();
         }
@@ -479,6 +480,7 @@ impl SupervisorInner {
     pub(crate) fn flush_torque_shadow(&mut self) {
         #[cfg(not(target_arch = "wasm32"))]
         {
+            self.torque_shadow.finish_pending_insertion();
             self.sync_shadow_fault_latches();
             self.torque_shadow.flush_deferred_steps();
         }

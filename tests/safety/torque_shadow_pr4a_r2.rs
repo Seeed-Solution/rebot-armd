@@ -473,7 +473,7 @@ fn pr4a_r2_legacy_fashionstar_and_robstride_record_unknown_only_no_double_count(
             assert_eq!(res.is_ok(), fail_at == 0);
             // Structural single-source check: legacy FS must NOT stage WriteKind::Enable!
             let mut buf = vec![None; DRIVER_SHADOW_STAGING_CAP];
-            let (n, _) = drv.drain_shadow_observations(&mut buf);
+            let n = drv.drain_shadow_observations(&mut buf).copied;
             let staged_en = buf[..n].iter().flatten().filter(|o| {
                 matches!(o, ShadowDriverObs::WriteResult { kind: WriteKind::Enable, .. })
             }).count();
@@ -497,7 +497,7 @@ fn pr4a_r2_legacy_fashionstar_and_robstride_record_unknown_only_no_double_count(
             let res = drv.begin_torque(true);
             assert_eq!(res.is_ok(), fail_at == 0);
             let mut buf = vec![None; DRIVER_SHADOW_STAGING_CAP];
-            let (n, _) = drv.drain_shadow_observations(&mut buf);
+            let n = drv.drain_shadow_observations(&mut buf).copied;
             let staged_en = buf[..n].iter().flatten().filter(|o| {
                 matches!(o, ShadowDriverObs::WriteResult { kind: WriteKind::Enable, .. })
             }).count();

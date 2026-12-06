@@ -142,6 +142,7 @@ pub(super) fn run(
                 wake_skipped,
                 next_release_ns
             );
+            crate::rt_core::probe::mark!(shadow_release_start, &core.torque_shadow);
             let remaining_ns = next_release_ns.saturating_sub(now_ns_fn());
             let release_deadline = now_inst() + Duration::from_nanos(remaining_ns);
             publish_gen += 1;

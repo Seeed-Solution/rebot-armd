@@ -634,11 +634,12 @@ fn rt_torque_off_shadow_on_ring_saturation_and_staging_overflow_zero_allocs() {
         (0, 0),
         "driver staging overflow (>DRIVER_SHADOW_STAGING_CAP frames) + drain must perform (0, 0) heap ops"
     );
-    assert_eq!(res.1.0, armd::torque::shadow::DRIVER_SHADOW_STAGING_CAP);
+    assert_eq!(res.1.copied, armd::torque::shadow::DRIVER_SHADOW_STAGING_CAP);
+    assert_eq!(res.1.remaining, 0);
     assert!(
-        res.1.1 >= 80,
+        res.1.dropped >= 80,
         "1120 staged frames into 1024-slot buffer must report >= 80 dropped, got {}",
-        res.1.1
+        res.1.dropped
     );
 
     // 4. Hard-RT teardown proof: dropping BOTH `ShadowDriverStaging` and `ShadowRuntime` on
@@ -1084,4 +1085,129 @@ async fn pr2_executor_shadow_taps_zero_alloc_and_zero_locks() {
         .emergency_process_exit_disable_until(Instant::now() + Duration::from_secs(3))
         .await;
     assert_eq!(outcome, armd::supervisor::PanicDisableOutcome::Confirmed);
+}
+
+#[test]
+fn pr4a2_step2_resumable_backlog_incremental_insert_and_o1_discard_zero_rt_alloc_lock() {
+    use armd::driver::{ArmDriver, DamiaoArmDriver, ShadowExt};
+    use armd::protocol::damiao::DamiaoLimits;
+    use armd::torque::shadow::{
+        ShadowDriverObs, ShadowInputKind, ShadowRuntime, SHADOW_BACKLOG_MAX_AGE_RELEASES,
+    };
+    use armd::torque::shadow_dispatch::DispatchAttribution;
+    use armd::torque::shadow_tap::{ORDER_RANK_NORMAL, RELEASE_TAP_BUF_CAP};
+    use armd::torque::VendorKind;
+
+    let clock = Arc::new(MockClock::new());
+    let cfg = ArmConfig::rebot_dm();
+    let limits: Vec<DamiaoLimits> = cfg
+        .damiao_ranges
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|r| r.limits())
+        .collect();
+    let bus = ZeroAllocBus::new(clock.clone());
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), (1..=7).collect())
+        .with_joint_limits(limits)
+        .unwrap();
+    drv.set_rt_mode(true);
+    drv.set_shadow_enabled(true);
+
+    let (mut rt, hub) =
+        ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Damiao, true, Some(clock.clone()));
+    drv.attach_shadow_overflow(Some(Arc::clone(rt.overflow_atomics())));
+    assert_eq!(rt.test_tap_allocated_capacity(), RELEASE_TAP_BUF_CAP);
+
+    // Pre-populate RX frames off-count so bus VecDeque never allocates.
+    bus.with(|s| {
+        s.rx.reserve(64);
+        s.push_all_feedback();
+        s.push_all_feedback();
+    });
+    let mut js_buf = Vec::with_capacity(7);
+    let t0 = clock.now();
+
+    let lock_before = armd::rt_core::rt_gate::rt_lock_attempts();
+    let ((), allocs, frees) = counted(|| {
+        let _rt_guard = armd::rt_core::executor::ControlThreadGuard::enter();
+        // 1. Read into driver staging + push out-of-order records into 1024-slot tap lane.
+        let _ = drv.read_joint_states_budgeted(&mut js_buf, t0 + Duration::from_millis(5), 32);
+        for i in (0..16u64).rev() {
+            rt.test_push_tap_record(
+                t0 + Duration::from_millis(i),
+                ORDER_RANK_NORMAL,
+                i + 1,
+                ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+                    device: 0,
+                    now: t0 + Duration::from_millis(i),
+                }),
+                DispatchAttribution::PerAxis,
+            );
+        }
+        // 2. Partial 1-record driver drain + incremental out-of-order insertion across budgeted slots.
+        let p1 = rt.service_backlog_slot(
+            Some(&mut drv as &mut dyn ArmDriver),
+            4,
+            Some(t0 + Duration::from_millis(50)),
+            || t0,
+        );
+        assert_eq!(p1.units_used, 4);
+        // 3. Complete any paused insertion (`finish_pending_insertion`) with 0 alloc/free/lock.
+        rt.finish_pending_insertion();
+        // 4. Drain & reduce remaining via budgeted slots.
+        for _ in 0..32 {
+            let _ = rt.service_backlog_slot(
+                Some(&mut drv as &mut dyn ArmDriver),
+                32,
+                Some(t0 + Duration::from_millis(50)),
+                || t0,
+            );
+            if rt.pending_len() == 0 && !drv.has_staged_shadow_work() {
+                break;
+            }
+        }
+        // 5. Trigger N1 O(1) cap discard on a zero-unit release with active partial insertion.
+        rt.enqueue_at(
+            t0 + Duration::from_millis(100),
+            ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+                device: 0,
+                now: t0 + Duration::from_millis(100),
+            }),
+        );
+        let _ = rt.admit_ordered_input_incremental(
+            t0 + Duration::from_millis(50),
+            ORDER_RANK_NORMAL,
+            999,
+            ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+                device: 1,
+                now: t0 + Duration::from_millis(50),
+            }),
+            DispatchAttribution::Batch,
+        );
+        for _ in 0..=SHADOW_BACKLOG_MAX_AGE_RELEASES {
+            rt.note_release_boundary(drv.staged_shadow_len());
+        }
+        let pd = rt.service_backlog_slot(
+            Some(&mut drv as &mut dyn ArmDriver),
+            0,
+            Some(t0 + Duration::from_millis(50)),
+            || t0,
+        );
+        assert!(pd.cap_discarded);
+        drop(rt);
+    });
+    let lock_after = armd::rt_core::rt_gate::rt_lock_attempts();
+    assert_eq!(
+        (allocs, frees),
+        (0, 0),
+        "PR4a-2 step 2 partial drain + incremental insertion + finish_pending_insertion + O(1) discard + drop must perform (0, 0) heap ops"
+    );
+    assert_eq!(
+        lock_after - lock_before,
+        0,
+        "PR4a-2 step 2 backlog path must perform 0 RT lock attempts"
+    );
+    hub.drain_now();
+    assert!(hub.snapshot().ring.interval_unverifiable);
 }

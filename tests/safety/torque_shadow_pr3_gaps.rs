@@ -272,7 +272,7 @@ fn pr3_model_extensions_and_gaps_4_5_6() {
         let mut states = vec![JointState::default(); 1];
         let _ = drv.read_joint_states_budgeted(&mut states, now + Duration::from_millis(10), 16);
         let mut sbuf = vec![None; DRIVER_SHADOW_STAGING_CAP];
-        let (staged, _) = drv.drain_shadow_observations(&mut sbuf);
+        let staged = drv.drain_shadow_observations(&mut sbuf).copied;
         assert_eq!(staged, 0, "RobStride RT Future reject must do 0 in-driver staging");
 
         let mut tap = armd::torque::shadow_tap::ReleaseTapBuffer::new();
@@ -434,7 +434,7 @@ fn pr3_gap1_zero_offset_four_drivers_shadow_parity() {
             "Damiao ZeroOffset must confirm rest gate at motor == offset"
         );
         let mut obs = vec![None; DRIVER_SHADOW_STAGING_CAP];
-        let (n, _) = drv.drain_shadow_observations(&mut obs);
+        let n = drv.drain_shadow_observations(&mut obs).copied;
         assert!(n >= 7);
         for item in obs.iter().take(n).flatten() {
             if let ShadowDriverObs::CausalSample {

@@ -167,6 +167,12 @@ impl ShadowOverflowAtomics {
         self.pending_loss_min_ns.fetch_min(delta, Ordering::AcqRel);
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_note_drain_loss_instant(&self, ts: Instant) {
+        self.note_drain_loss_instant(ts);
+    }
+
     #[inline]
     pub(super) fn note_drain_loss_unknown_order(&self) {
         self.pending_loss_unknown_order.store(true, Ordering::Release);
@@ -460,9 +466,29 @@ pub(super) fn reclaim_retired_driver_staging() {
     }
 }
 
+/// Result of a non-destructive partial or full drain of driver shadow staging (`drain_shadow_observations`).
+///
+/// Consumes only the prefix that fits in `out`. Unconsumed suffix records and accumulated push-overflow
+/// loss metadata remain intact in the driver's ring; `dropped` (and its loss boundary) is reported
+/// strictly once no staged records remain (`remaining == 0`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShadowStagingDrain {
+    pub copied: usize,
+    pub remaining: usize,
+    pub dropped: u64,
+}
+
+impl ShadowStagingDrain {
+    #[inline]
+    pub const fn has_remaining(&self) -> bool {
+        self.remaining > 0
+    }
+}
+
 /// Bounded preallocated staging ring embedded in each driver struct (0 RT allocs, 0 locks, 0 RT frees).
 pub struct ShadowDriverStaging {
     enabled: bool,
+    head: usize,
     len: usize,
     dropped: u64,
     sample_seq: u64,
@@ -510,6 +536,7 @@ impl ShadowDriverStaging {
         };
         Self {
             enabled,
+            head: 0,
             len: 0,
             dropped: 0,
             sample_seq: 0,
@@ -573,6 +600,7 @@ impl ShadowDriverStaging {
                     let _ = claim_up_to(&ov.staging_live_dropped, self.dropped);
                 }
             }
+            self.head = 0;
             self.len = 0;
             self.dropped = 0;
             self.first_dropped_instant = None;
@@ -604,8 +632,10 @@ impl ShadowDriverStaging {
             self.dropped = self.dropped.saturating_add(1);
             return;
         };
-        if self.len < inner.buf.len() {
-            inner.buf[self.len] = Some(obs);
+        let cap = inner.buf.len();
+        if self.len < cap {
+            let idx = (self.head + self.len) % cap;
+            inner.buf[idx] = Some(obs);
             self.len += 1;
             if let Some(ref ov) = inner.owner_overflow {
                 ov.staging_live_undrained.fetch_add(1, Ordering::Release);
@@ -645,8 +675,10 @@ impl ShadowDriverStaging {
             self.dropped = self.dropped.saturating_add(1);
             return;
         };
-        if self.len < inner.buf.len() {
-            inner.buf[self.len] = Some(obs);
+        let cap = inner.buf.len();
+        if self.len < cap {
+            let idx = (self.head + self.len) % cap;
+            inner.buf[idx] = Some(obs);
             self.len += 1;
             if let Some(ref ov) = inner.owner_overflow {
                 ov.staging_live_undrained.fetch_add(1, Ordering::Release);
@@ -661,56 +693,104 @@ impl ShadowDriverStaging {
         }
     }
 
-    /// Copy staged observations out into `out`, returning `(copied, dropped_count)`.
-    /// Resets the staging buffer cleanly with zero heap allocation.
+    /// Copy up to `out.len()` staged observations from the ring head without treating a short
+    /// output slice as loss (PR4a-2 step 2 partial-drain contract).
+    ///
+    /// - Claims `staging_live_undrained` strictly by `copied`.
+    /// - Retains the unconsumed suffix and accumulated push-overflow loss metadata while
+    ///   `remaining > 0`.
+    /// - Reports `dropped` and its loss boundary strictly once `remaining == 0`.
     #[inline]
-    pub fn drain_into(&mut self, out: &mut [Option<ShadowDriverObs>]) -> (usize, u64) {
+    pub fn drain_into(&mut self, out: &mut [Option<ShadowDriverObs>]) -> ShadowStagingDrain {
         let Some(ref mut inner) = self.buf else {
             let dropped = self.dropped;
+            self.head = 0;
             self.len = 0;
             self.dropped = 0;
             self.last_refusal = None;
             self.first_dropped_instant = None;
-            return (0, dropped);
+            return ShadowStagingDrain {
+                copied: 0,
+                remaining: 0,
+                dropped,
+            };
         };
+        let cap = inner.buf.len();
         let prev_len = self.len;
-        let prev_dropped = self.dropped;
-        let count = prev_len.min(out.len()).min(inner.buf.len());
-        let overflow_from_small_out = prev_len.saturating_sub(count) as u64;
-        for (dst, src) in out.iter_mut().zip(inner.buf.iter_mut()).take(count) {
-            *dst = src.take();
+        let count = prev_len.min(out.len()).min(cap);
+        for (i, dst) in out.iter_mut().take(count).enumerate() {
+            let idx = (self.head + i) % cap;
+            *dst = inner.buf[idx].take();
         }
-        let mut first_lost_ts = self.first_dropped_instant.take();
-        for slot in inner.buf.iter_mut().take(prev_len).skip(count) {
-            if let Some(obs) = slot.take() {
-                let ts = obs_edge_instant(&obs);
-                first_lost_ts = Some(first_lost_ts.map_or(ts, |p| p.min(ts)));
+        self.len = prev_len - count;
+        self.head = if self.len == 0 {
+            0
+        } else {
+            (self.head + count) % cap
+        };
+        if count > 0 {
+            if let Some(ref ov) = inner.owner_overflow {
+                let _ = claim_up_to(&ov.staging_live_undrained, count as u64);
             }
         }
-        let dropped = prev_dropped.saturating_add(overflow_from_small_out);
-        if let Some(ref ov) = inner.owner_overflow {
-            let _ = claim_up_to(&ov.staging_live_undrained, prev_len as u64);
-            let _ = claim_up_to(&ov.staging_live_dropped, prev_dropped);
-            if overflow_from_small_out > 0 {
-                ov.record_short_staging_drain(overflow_from_small_out);
-            }
-            if dropped > 0 {
-                if let Some(ts) = first_lost_ts {
-                    ov.note_drain_loss_instant(ts);
-                } else {
-                    ov.note_drain_loss_unknown_order();
+        let dropped = if self.len == 0 {
+            let prev_dropped = std::mem::replace(&mut self.dropped, 0);
+            let first_lost_ts = self.first_dropped_instant.take();
+            self.last_refusal = None;
+            if prev_dropped > 0 {
+                if let Some(ref ov) = inner.owner_overflow {
+                    let _ = claim_up_to(&ov.staging_live_dropped, prev_dropped);
+                    if let Some(ts) = first_lost_ts {
+                        ov.note_drain_loss_instant(ts);
+                    } else {
+                        ov.note_drain_loss_unknown_order();
+                    }
                 }
             }
+            prev_dropped
+        } else {
+            0
+        };
+        ShadowStagingDrain {
+            copied: count,
+            remaining: self.len,
+            dropped,
         }
+    }
+
+    /// Discard all staged observations and accumulated loss metadata in O(1) without walking slots
+    /// (N1 cap discard). Returns `(discarded_staged, discarded_already_dropped)`.
+    #[inline]
+    pub fn discard(&mut self) -> (u64, u64) {
+        let undrained = self.len as u64;
+        let dropped = self.dropped;
+        if let Some(ref inner) = self.buf {
+            if let Some(ref ov) = inner.owner_overflow {
+                let _ = claim_up_to(&ov.staging_live_undrained, undrained);
+                let _ = claim_up_to(&ov.staging_live_dropped, dropped);
+            }
+        }
+        self.head = 0;
         self.len = 0;
         self.dropped = 0;
         self.last_refusal = None;
-        (count, dropped)
+        self.first_dropped_instant = None;
+        (undrained, dropped)
     }
 
     #[inline]
     pub fn len(&self) -> usize {
         self.len
+    }
+
+    #[inline]
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    #[inline]
+    pub fn has_pending_or_dropped(&self) -> bool {
+        self.len > 0 || self.dropped > 0
     }
 
     #[inline]

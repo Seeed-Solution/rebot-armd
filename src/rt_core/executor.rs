@@ -850,6 +850,7 @@ fn control_thread_main_inner(
             let core_ref = core_slot.as_deref_mut().expect("core owned by timeout loser");
             core_ref.revoke_sessions_on_stop("STARTUP_TIMEOUT");
             if core_is_confirmed_disarmed(core_ref) {
+                core_ref.torque_shadow.finish_pending_insertion();
                 core_ref.flush_torque_shadow();
                 lifecycle.set_owner_state(LC_OWNER_DISARMED_EXITED);
                 if let Some(mut c) = core_slot.take() {

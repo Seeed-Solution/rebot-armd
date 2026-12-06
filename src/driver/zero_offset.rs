@@ -666,9 +666,9 @@ impl ShadowExt for ZeroOffsetDriver {
     fn drain_shadow_observations(
         &mut self,
         out: &mut [Option<crate::torque::shadow::ShadowDriverObs>],
-    ) -> (usize, u64) {
-        let (count, dropped) = self.inner.shadow_mut().drain_shadow_observations(out);
-        for slot in out.iter_mut().take(count) {
+    ) -> crate::torque::shadow::ShadowStagingDrain {
+        let res = self.inner.shadow_mut().drain_shadow_observations(out);
+        for slot in out.iter_mut().take(res.copied) {
             if let Some(crate::torque::shadow::ShadowDriverObs::CausalSample {
                 channel,
                 position_rad,
@@ -681,7 +681,21 @@ impl ShadowExt for ZeroOffsetDriver {
                 }
             }
         }
-        (count, dropped)
+        res
+    }
+    fn seal_pending_shadow_disable_batch(&mut self, captured_at: Instant) {
+        self.inner
+            .shadow_mut()
+            .seal_pending_shadow_disable_batch(captured_at);
+    }
+    fn discard_shadow_observations(&mut self) -> (u64, u64) {
+        self.inner.shadow_mut().discard_shadow_observations()
+    }
+    fn staged_shadow_len(&self) -> usize {
+        self.inner.shadow().staged_shadow_len()
+    }
+    fn has_staged_shadow_work(&self) -> bool {
+        self.inner.shadow().has_staged_shadow_work()
     }
     fn uses_post_call_executor_tap(&self) -> bool {
         self.inner.shadow().uses_post_call_executor_tap()

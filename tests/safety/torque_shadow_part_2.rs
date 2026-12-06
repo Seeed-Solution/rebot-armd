@@ -53,7 +53,8 @@ fn clock_normalization_all_5_rx_cases_and_robstride_drift() {
     let rs_fb = CanFrame::new_extended((2u32 << 24) | (1u32 << 8) | 0xFD, &[0; 8]).unwrap();
     rs_bus.with(|s| s.rx.push_back((rs_fb, None)));
     let _ = rs_drv.read_joint_states();
-    let (n, dropped) = rs_drv.drain_shadow_observations(&mut obs_buf);
+    let drain = rs_drv.drain_shadow_observations(&mut obs_buf);
+    let (n, dropped) = (drain.copied, drain.dropped);
     assert_eq!(dropped, 0);
     assert!(
         obs_buf[..n].iter().any(|o| matches!(
@@ -88,7 +89,7 @@ fn zero_offset_driver_subtracts_offsets_and_recalibration_drains_first() {
     });
     let _ = wrapped.read_joint_states().unwrap();
     let mut out = vec![None; DRIVER_SHADOW_STAGING_CAP];
-    let (n, _) = wrapped.drain_shadow_observations(&mut out);
+    let n = wrapped.drain_shadow_observations(&mut out).copied;
     assert!(n >= 7);
     let j0_pos = out[..n].iter().find_map(|o| match o {
         Some(ShadowDriverObs::CausalSample {
@@ -446,7 +447,8 @@ fn feetech_shadow_vendor_clock_and_staging_overflow_bounded() {
     // Repeated reads time out and poison the serial line -> stages SerialTimeout cleanly with 0 panic.
     let _ = drv.read_joint_states();
     let mut out = vec![None; DRIVER_SHADOW_STAGING_CAP];
-    let (n, dropped) = drv.drain_shadow_observations(&mut out);
+    let drain = drv.drain_shadow_observations(&mut out);
+    let (n, dropped) = (drain.copied, drain.dropped);
     assert_eq!(dropped, 0);
     assert!(
         out[..n]
@@ -760,7 +762,7 @@ async fn r1_review_regressions_comparator_remount_unknown_queue_and_disabled_all
         let mut js = Vec::with_capacity(7);
         let dl = clock.now() + Duration::from_millis(10);
         let _ = drv.read_joint_states_budgeted(&mut js, dl, 3);
-        let (n, _) = drv.drain_shadow_observations(&mut obs_buf);
+        let n = drv.drain_shadow_observations(&mut obs_buf).copied;
         assert!(
             obs_buf[..n].iter().any(|o| matches!(
                 o,

@@ -34,6 +34,7 @@ use crate::supervisor::{
 
 mod endpoint;
 mod operator_release;
+mod probe_wiring;
 pub(crate) use operator_release::OperatorReleaseStatus;
 use operator_release::{OperatorRelease, OperatorReleaseMailbox};
 pub(crate) use endpoint::SafeHoldSample;
@@ -431,6 +432,7 @@ pub struct SafeHoldBuffers {
     estop_applied: Option<std::sync::Arc<AtomicU64>>,
     stop_requests: Option<StopRequests>,
     operator_release: OperatorRelease,
+    probe: probe_wiring::SafeHoldProbeState,
 }
 
 impl SafeHoldBuffers {
@@ -475,6 +477,7 @@ impl SafeHoldBuffers {
             estop_applied: None,
             stop_requests: None,
             operator_release: OperatorRelease::from_config(config),
+            probe: probe_wiring::SafeHoldProbeState::new(),
         }
     }
 
@@ -641,6 +644,14 @@ impl SafeHoldBuffers {
         mut shadow: Option<&mut crate::torque::shadow::ShadowRuntime>,
     ) {
         let progress_entry = ctrl.progress.enter(super::writer_monitor::Phase::SafeHold);
+        let release_seq = ctrl.ticks.load(Ordering::Acquire).saturating_add(1);
+        let _probe_clear = self.probe.begin_tick(
+            release_seq,
+            self.period,
+            release_deadline,
+            now_fn,
+            shadow.as_deref(),
+        );
         if drv.hold_cadence_blocks_release() {
             ctrl.mark_operator_release_blocked_by_hold_cadence();
         }
@@ -655,6 +666,7 @@ impl SafeHoldBuffers {
                 self.publish_startup_hold_unconfirmed(ctrl);
             }
             ctrl.ticks.fetch_add(1, Ordering::Release);
+            self.probe.finish_tick(shadow.as_deref(), false, probe_wiring::SKIP_EARLY_DEADLINE);
             return;
         };
         let Ok((drv_now, _, drv_cap)) =
@@ -665,9 +677,9 @@ impl SafeHoldBuffers {
                 self.publish_startup_hold_unconfirmed(ctrl);
             }
             ctrl.ticks.fetch_add(1, Ordering::Release);
+            self.probe.finish_tick(shadow.as_deref(), false, probe_wiring::SKIP_EARLY_DEADLINE);
             return;
         };
-        let release_seq = ctrl.ticks.load(Ordering::Acquire).saturating_add(1);
         let driver_release_seq = 0x8000_0000_0000_0000u64 | release_seq;
         begin_legacy_release_if_needed(drv, driver_release_seq);
         let tx_cap = drv
@@ -682,15 +694,17 @@ impl SafeHoldBuffers {
         );
         let thermal_confirmed = ctrl.thermal_disable_confirmed.load(Ordering::Acquire);
         if let Some(ref mut sh) = shadow {
-            sh.enqueue_at(
-                drv_now,
-                crate::torque::shadow::ShadowInputKind::Release {
-                    release_seq,
-                    live_intent: crate::torque::TorqueIntent::On,
-                    live_is_torqued: !thermal_confirmed,
-                    live_stopped: true,
-                },
-            );
+            probe_wiring::capture(sh, |s| {
+                s.enqueue_at(
+                    drv_now,
+                    crate::torque::shadow::ShadowInputKind::Release {
+                        release_seq,
+                        live_intent: crate::torque::TorqueIntent::On,
+                        live_is_torqued: !thermal_confirmed,
+                        live_stopped: true,
+                    },
+                );
+            });
         }
 
         // 2. Zero-alloc live RX intake across all supported drivers (Damiao, RobStride, Feetech).
@@ -736,7 +750,7 @@ impl SafeHoldBuffers {
             }
         };
         if let Some(ref mut sh) = shadow {
-            sh.drain_from_driver(drv);
+            probe_wiring::capture(sh, |s| s.drain_from_driver(drv));
         }
 
         // 3. Zero-alloc feedback ages and fresh measured position capture.
@@ -798,12 +812,14 @@ impl SafeHoldBuffers {
             if let Some((hot_j, hot_temp)) = hot {
                 ctrl.thermal_tripped.store(true, Ordering::Release);
                 if let Some(ref mut sh) = shadow {
-                    sh.enqueue(crate::torque::shadow::ShadowInputKind::Thermal {
-                        channel: hot_j as u8,
-                        temperature_c: hot_temp,
-                        live_intent: crate::torque::TorqueIntent::On,
-                        live_is_torqued: true,
-                        live_stopped: true,
+                    probe_wiring::capture(sh, |s| {
+                        s.enqueue(crate::torque::shadow::ShadowInputKind::Thermal {
+                            channel: hot_j as u8,
+                            temperature_c: hot_temp,
+                            live_intent: crate::torque::TorqueIntent::On,
+                            live_is_torqued: true,
+                            live_stopped: true,
+                        });
                     });
                 }
             }
@@ -869,7 +885,7 @@ impl SafeHoldBuffers {
                     ledger.charge_tx(after_poll.1.saturating_sub(before_poll.1));
                 }
                 if let Some(ref mut sh) = shadow {
-                    sh.drain_from_driver(drv);
+                    probe_wiring::capture(sh, |s| s.drain_from_driver(drv));
                 }
             }
             if self.startup_hold_mask.is_some() {
@@ -880,12 +896,14 @@ impl SafeHoldBuffers {
             let sample = self.capture_sample(drv, ctrl, captured_at, rx_ok);
             self.service_post_output(&mut release, ctrl, &ledger, owner_cap, false, now_fn);
             drop(release);
+            let thermal_steady = thermal_confirmed && (release_seq > 1 || self.probe.is_post_exit());
             if let Some(ref mut sh) = shadow {
-                sh.observe_rest_pose_gate(sample.at, sample.rest_pose_gate);
-                sh.flush_deferred_steps();
+                probe_wiring::capture(sh, |s| s.observe_rest_pose_gate(sample.at, sample.rest_pose_gate));
             }
+            self.probe.flush_slot(&mut shadow, thermal_steady, 0);
             self.publish_sample(ctrl, sample, stop_request);
             ctrl.ticks.fetch_add(1, Ordering::Release);
+            self.probe.finish_tick(shadow.as_deref(), thermal_steady, 0);
             return;
         }
 
@@ -905,12 +923,14 @@ impl SafeHoldBuffers {
             let was_latched = ctrl.bus_loss_latched.swap(true, Ordering::AcqRel);
             if !was_latched {
                 if let Some(ref mut sh) = shadow {
-                    sh.enqueue(crate::torque::shadow::ShadowInputKind::BusLoss {
-                        device: 0,
-                        multi_device_gap: false,
-                        live_intent: crate::torque::TorqueIntent::On,
-                        live_is_torqued: true,
-                        live_stopped: true,
+                    probe_wiring::capture(sh, |s| {
+                        s.enqueue(crate::torque::shadow::ShadowInputKind::BusLoss {
+                            device: 0,
+                            multi_device_gap: false,
+                            live_intent: crate::torque::TorqueIntent::On,
+                            live_is_torqued: true,
+                            live_stopped: true,
+                        });
                     });
                 }
             }
@@ -919,10 +939,14 @@ impl SafeHoldBuffers {
         let release_status = ctrl.operator_release_status();
         let all_axes = (1u64 << dof) - 1;
         let mut release_affected = 0;
-        if matches!(release_status, OperatorReleaseStatus::Pending | OperatorReleaseStatus::DisableUnconfirmed) {
+        let operator_release_active = matches!(
+            release_status,
+            OperatorReleaseStatus::Pending | OperatorReleaseStatus::DisableUnconfirmed
+        );
+        if operator_release_active {
             let sample = self.capture_sample(drv, ctrl, captured_at, rx_ok && !ledger.rx_exhausted());
             if let Some(ref mut sh) = shadow {
-                sh.observe_rest_pose_gate(sample.at, sample.rest_pose_gate);
+                probe_wiring::capture(sh, |s| s.observe_rest_pose_gate(sample.at, sample.rest_pose_gate));
             }
             if release_status == OperatorReleaseStatus::Pending {
                 let before = drv.release_budget_consumed();
@@ -935,11 +959,10 @@ impl SafeHoldBuffers {
             if ctrl.operator_release_confirmed() || release_affected == all_axes {
                 ctrl.unheld_axis_mask.store(all_axes, Ordering::Release);
                 drop(release);
-                if let Some(ref mut sh) = shadow {
-                    sh.flush_deferred_steps();
-                }
+                self.probe.flush_slot(&mut shadow, false, 0);
                 self.publish_sample(ctrl, sample, stop_request);
                 ctrl.ticks.fetch_add(1, Ordering::Release);
+                self.probe.finish_tick(shadow.as_deref(), false, 0);
                 return;
             }
         }
@@ -1057,7 +1080,7 @@ impl SafeHoldBuffers {
             let after_hold = drv.release_budget_consumed();
             ledger.charge_rx(after_hold.0.saturating_sub(before_hold.0), false);
             ledger.charge_tx(after_hold.1.saturating_sub(before_hold.1));
-            if let Some(ref mut sh) = shadow { sh.drain_from_driver(drv); }
+            if let Some(ref mut sh) = shadow { probe_wiring::capture(sh, |s| s.drain_from_driver(drv)); }
         }
         inhibited_mask |= drv.rt_ext().map_or(0, |e| e.position_inhibit_mask()) & all_axes;
         ctrl.inhibited_axis_mask.store(inhibited_mask, Ordering::Release);
@@ -1091,25 +1114,30 @@ impl SafeHoldBuffers {
         if let Some(ref mut sh) = shadow {
             // One checkpoint per tick; with no hold attempted both masks are empty.
             let checkpoint_now = drv.clock_now();
-            sh.enqueue_at(
-                checkpoint_now,
-                crate::torque::shadow::ShadowInputKind::LiveHoldCheckpoint {
-                    hold_mask: crate::torque::ChannelMask(sent_hold_mask as u32),
-                    stale_held_mask: crate::torque::ChannelMask(stale_hold_mask as u32),
-                    contended: false,
-                    escalated: false,
-                    live_intent: crate::torque::TorqueIntent::On,
-                    live_is_torqued: true,
-                    live_stopped: true,
-                },
-            );
+            probe_wiring::capture(sh, |s| {
+                s.enqueue_at(
+                    checkpoint_now,
+                    crate::torque::shadow::ShadowInputKind::LiveHoldCheckpoint {
+                        hold_mask: crate::torque::ChannelMask(sent_hold_mask as u32),
+                        stale_held_mask: crate::torque::ChannelMask(stale_hold_mask as u32),
+                        contended: false,
+                        escalated: false,
+                        live_intent: crate::torque::TorqueIntent::On,
+                        live_is_torqued: true,
+                        live_stopped: true,
+                    },
+                );
+            });
         }
 
         let mut sample = self.capture_sample(drv, ctrl, captured_at, rx_ok);
+        let ordinary_steady = (release_seq > 1 || self.probe.is_post_exit())
+            && !operator_release_active
+            && !stopped_this_release;
         if let Some(ref mut sh) = shadow {
-            sh.observe_rest_pose_gate(sample.at, sample.rest_pose_gate);
-            sh.flush_deferred_steps();
+            probe_wiring::capture(sh, |s| s.observe_rest_pose_gate(sample.at, sample.rest_pose_gate));
         }
+        self.probe.flush_slot(&mut shadow, ordinary_steady, 0);
         if !ledger.rx_exhausted() {
             self.capture_operator_release_rest(&mut sample);
         }
@@ -1159,6 +1187,7 @@ impl SafeHoldBuffers {
             ctrl.progress.confirm_hold(progress_entry);
         }
         ctrl.ticks.fetch_add(1, Ordering::Release);
+        self.probe.finish_tick(shadow.as_deref(), ordinary_steady, 0);
     }
 
     /// Runs the periodic SAFE-HOLD loop on the exclusively owned driver until an explicit
@@ -1210,6 +1239,7 @@ impl SafeHoldBuffers {
             self.prepare_driver_on_entry(drv);
         }));
         ctrl.mark_active(reason);
+        self.probe.enter_main_loop();
         let period = self.period.max(Duration::from_millis(1));
         loop {
             if ctrl.operator_release_confirmed() {
@@ -1288,6 +1318,7 @@ impl SafeHoldBuffers {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.prepare_driver_on_entry(drv);
         }));
+        self.probe.enter_post_exit_loop();
         let period = self.period.max(Duration::from_millis(1));
         loop {
             let tick_start = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut now_fn))

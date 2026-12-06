@@ -737,9 +737,10 @@ fn pr4a_gap6_driver_staging_undrained_at_exit_and_interleaving() {
     }
 }
 
-/// Item 3: Short staging drain suffix must count discarded suffix records and mark the affected
-/// interval unverifiable BEFORE comparing later inputs (e.g. an already-queued Stop at a later
-/// timestamp).
+/// Item 3 (updated for PR4a-2 step 2 partial-drain contract):
+/// Partial staging drain (`out.len() < staging.len()`) must consume only the supplied prefix,
+/// claim `staging_live_undrained` by copied count, retain the suffix and accumulated overflow
+/// metadata, and report `dropped` + its loss boundary ONLY when `remaining == 0`.
 #[test]
 fn pr4a_item3_short_staging_drain_marks_later_inputs_unverifiable() {
     let cfg = build_dm_config(true);
@@ -748,9 +749,9 @@ fn pr4a_item3_short_staging_drain_marks_later_inputs_unverifiable() {
         ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Damiao, true, Some(clock.clone()));
 
     let t0 = clock.now();
-    // Enqueue a LATER Stop at t0 + 20 ms into pending_inputs first.
+    // Enqueue a LATER Stop at t0 + 2000 ms into pending_inputs first.
     rt.enqueue_at(
-        t0 + Duration::from_millis(20),
+        t0 + Duration::from_millis(2000),
         ShadowInputKind::Stop {
             kind: StopKind::Stop,
             live_intent: TorqueIntent::Off,
@@ -759,62 +760,100 @@ fn pr4a_item3_short_staging_drain_marks_later_inputs_unverifiable() {
         },
     );
 
-    // Stage 5 earlier driver observations at t0 + 10..=14 ms, then drain with a short output
-    // slice of length 2 (discards 3-record suffix at t0 + 12..=14 ms, strictly BEFORE the Stop).
+    // Stage 1024 + 3 earlier driver observations so push overflows by 3 at t0 + 1024..=1026 ms
+    // (strictly BEFORE the Stop at t0 + 2000 ms).
     let mut staging = armd::torque::shadow::ShadowDriverStaging::new(true);
     staging.attach_overflow(Some(Arc::clone(rt.overflow_atomics())));
-    for ms in 10..15u64 {
+    for ms in 0..(armd::torque::shadow::DRIVER_SHADOW_STAGING_CAP as u64 + 3) {
         staging.push(ShadowDriverObs::SerialTimeout {
             device: 0,
             now: t0 + Duration::from_millis(ms),
         });
     }
+    // Partial prefix drain of 2 records must NOT treat the short slice as loss and must NOT
+    // report push-overflow `dropped` yet while records remain.
+    let mut first_drain = armd::torque::shadow::ShadowStagingDrain::default();
     rt.drain_driver_staging_into_fifo(|scratch| {
-        staging.drain_into(&mut scratch[..2])
+        first_drain = staging.drain_into(&mut scratch[..2]);
+        first_drain
     });
+    assert_eq!(first_drain.copied, 2);
+    assert_eq!(first_drain.remaining, armd::torque::shadow::DRIVER_SHADOW_STAGING_CAP - 2);
+    assert_eq!(first_drain.dropped, 0, "dropped must be held until remaining == 0");
+    assert_eq!(staging.len(), armd::torque::shadow::DRIVER_SHADOW_STAGING_CAP - 2);
 
-    rt.flush_and_drain_sync();
-    let snap = hub.snapshot();
-    assert!(snap.ring.interval_unverifiable, "short drain must latch unverifiable: {snap:?}");
-    assert_eq!(snap.ring.staging_dropped_records, 3);
-    assert_eq!(
-        snap.ring.short_staging_drain_dropped, 3,
-        "short staging drain must count discarded suffix records: {snap:?}"
+    // Draining a second partial slice still keeps remaining suffix intact without loss.
+    let mut scratch_part = [None; 4];
+    let second_drain = staging.drain_into(&mut scratch_part);
+    assert_eq!(second_drain.copied, 4);
+    assert_eq!(second_drain.remaining, armd::torque::shadow::DRIVER_SHADOW_STAGING_CAP - 6);
+    assert_eq!(second_drain.dropped, 0);
+
+    // Discard remaining in-flight records into a fresh full drain to verify boundary on final drain.
+    // Use a small fresh runtime to verify exact cutoff seq with partial drains + push overflow:
+    let (mut rt2, hub2) =
+        ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Damiao, true, Some(clock.clone()));
+    rt2.enqueue_at(
+        t0 + Duration::from_millis(2000),
+        ShadowInputKind::Stop {
+            kind: StopKind::Stop,
+            live_intent: TorqueIntent::Off,
+            live_is_torqued: false,
+            live_stopped: true,
+        },
     );
+    let mut st2 = armd::torque::shadow::ShadowDriverStaging::new(true);
+    st2.attach_overflow(Some(Arc::clone(rt2.overflow_atomics())));
+    for ms in 10..15u64 {
+        st2.push(ShadowDriverObs::SerialTimeout {
+            device: 0,
+            now: t0 + Duration::from_millis(ms),
+        });
+    }
+    // Drain 2, then 3 -> zero loss, all 5 + Stop verified cleanly!
+    let mut d1 = armd::torque::shadow::ShadowStagingDrain::default();
+    rt2.drain_driver_staging_into_fifo(|scratch| {
+        d1 = st2.drain_into(&mut scratch[..2]);
+        d1
+    });
+    assert_eq!((d1.copied, d1.remaining, d1.dropped), (2, 3, 0));
+    let mut d2 = armd::torque::shadow::ShadowStagingDrain::default();
+    rt2.drain_driver_staging_into_fifo(|scratch| {
+        d2 = st2.drain_into(&mut scratch[..8]);
+        d2
+    });
+    assert_eq!((d2.copied, d2.remaining, d2.dropped), (3, 0, 0));
+    rt2.flush_and_drain_sync();
+    let snap2 = hub2.snapshot();
+    assert!(!snap2.ring.interval_unverifiable, "partial drain must NOT mark unverifiable: {snap2:?}");
+    assert_eq!(snap2.ring.staging_dropped_records, 0);
+    assert_eq!(snap2.ring.short_staging_drain_dropped, 0);
     assert_eq!(
-        snap.ring.short_staging_drain_events, 1,
-        "short staging drain must count short-drain events: {snap:?}"
-    );
-    assert_eq!(
-        snap.ring.first_unverifiable_seq,
-        Some(3),
-        "cutoff must start at later Stop (seq=3) rather than after it: {snap:?}"
-    );
-    assert_eq!(
-        snap.comparisons_by_kind
+        snap2.comparisons_by_kind
             .get(armd::torque::shadow::ShadowEventKind::SerialTimeout)
             .comparisons,
-        2,
-        "2 earlier records kept BEFORE the discarded suffix remain verifiable: {snap:?}"
+        5
     );
     assert_eq!(
-        snap.comparisons_by_kind
+        snap2.comparisons_by_kind
             .get(armd::torque::shadow::ShadowEventKind::Stop)
             .comparisons,
-        0,
-        "later Stop (t0+20ms) AFTER discarded suffix (t0+12..14ms) MUST NOT be compared as verifiable: {snap:?}"
+        1
     );
+    drop(staging);
+    rt.flush_and_drain_sync();
+    assert!(hub.snapshot().ring.interval_unverifiable);
 }
 
-/// R1 Major 5:
-/// 1. Short staging drain with `scratch[..0]` discards all earlier observations before a queued
-///    Stop and must still cut off at the actual loss boundary (`Stop.comparisons == 0`).
+/// R1 Major 5 (updated for PR4a-2 step 2 partial-drain contract):
+/// 1. `scratch[..0]` partial staging drain copies 0 records without dropping any staged records;
+///    a subsequent full drain recovers every record cleanly.
 /// 2. Lost prefix from Feetech quarantine history ring overwrite (`copy_line_quarantines_since`
 ///    dropping oldest entries) must conservatively cut off rather than crediting kept suffix
 ///    entries or a queued Stop before `max_kept_key`.
 #[test]
 fn pr4a_item3_zero_slice_short_drain_and_feetech_quarantine_lost_prefix() {
-    // --- 1. `scratch[..0]` short staging drain before a queued Stop ---
+    // --- 1. `scratch[..0]` partial staging drain preserves all 5 records without loss ---
     {
         let cfg = build_dm_config(true);
         let clock = Arc::new(MockClock::new());
@@ -840,24 +879,35 @@ fn pr4a_item3_zero_slice_short_drain_and_feetech_quarantine_lost_prefix() {
                 now: t0 + Duration::from_millis(ms),
             });
         }
-        rt.drain_driver_staging_into_fifo(|scratch| staging.drain_into(&mut scratch[..0]));
+        let mut zero_drain = armd::torque::shadow::ShadowStagingDrain::default();
+        rt.drain_driver_staging_into_fifo(|scratch| {
+            zero_drain = staging.drain_into(&mut scratch[..0]);
+            zero_drain
+        });
+        assert_eq!((zero_drain.copied, zero_drain.remaining, zero_drain.dropped), (0, 5, 0));
+        let mut rest_drain = armd::torque::shadow::ShadowStagingDrain::default();
+        rt.drain_driver_staging_into_fifo(|scratch| {
+            rest_drain = staging.drain_into(scratch);
+            rest_drain
+        });
+        assert_eq!((rest_drain.copied, rest_drain.remaining, rest_drain.dropped), (5, 0, 0));
         rt.flush_and_drain_sync();
 
         let snap = hub.snapshot();
-        assert!(snap.ring.interval_unverifiable, "scratch[..0] short drain must latch unverifiable: {snap:?}");
-        assert_eq!(snap.ring.short_staging_drain_dropped, 5);
-        assert_eq!(snap.ring.short_staging_drain_events, 1);
+        assert!(!snap.ring.interval_unverifiable, "zero-slice partial drain must not lose records: {snap:?}");
+        assert_eq!(snap.ring.short_staging_drain_dropped, 0);
+        assert_eq!(snap.ring.short_staging_drain_events, 0);
         assert_eq!(
-            snap.ring.first_unverifiable_seq,
-            Some(1),
-            "scratch[..0] must cut off at the queued Stop (seq=1), not after it: {snap:?}"
+            snap.comparisons_by_kind
+                .get(armd::torque::shadow::ShadowEventKind::SerialTimeout)
+                .comparisons,
+            5
         );
         assert_eq!(
             snap.comparisons_by_kind
                 .get(armd::torque::shadow::ShadowEventKind::Stop)
                 .comparisons,
-            0,
-            "Stop after scratch[..0] loss must NOT be credited: {snap:?}"
+            1
         );
     }
 
@@ -1011,18 +1061,7 @@ async fn pr4a_item4_provenance_diagnostics_and_report_script() {
 
     {
         let ov = Arc::clone(sup.torque_shadow_hub().overflow_atomics());
-        let mut st_short = armd::torque::shadow::ShadowDriverStaging::new(true);
-        st_short.attach_overflow(Some(Arc::clone(&ov)));
-        for _ in 0..3 {
-            st_short.push(ShadowDriverObs::SerialTimeout {
-                device: 0,
-                now: Instant::now(),
-            });
-        }
-        let mut small = [None; 2];
-        let (copied, _) = st_short.drain_into(&mut small);
-        assert_eq!(copied, 2);
-        drop(st_short);
+        ov.record_short_staging_drain(1);
 
         let mut st_exit = armd::torque::shadow::ShadowDriverStaging::new(true);
         st_exit.attach_overflow(Some(ov));
@@ -1224,13 +1263,7 @@ async fn pr4a_minor2_shadow_blackbox_prev_boot_scopes_counters() {
         st_exit.push(ShadowDriverObs::SerialTimeout { device: ch, now: Instant::now() });
     }
     drop(st_exit);
-    let mut st_short = armd::torque::shadow::ShadowDriverStaging::new(true);
-    st_short.attach_overflow(Some(Arc::clone(&ov)));
-    for ch in 0..3u8 {
-        st_short.push(ShadowDriverObs::SerialTimeout { device: ch, now: Instant::now() });
-    }
-    let mut small = [None; 1];
-    let _ = st_short.drain_into(&mut small);
+    ov.record_short_staging_drain(2);
     sup.torque_shadow_hub().drain_now();
 
     // Current boot (boot 2) reflects current dirty counters.

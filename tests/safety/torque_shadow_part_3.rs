@@ -774,7 +774,8 @@ fn shadow_followup_feetech_partial_damiao_refusal_and_panic_contended_loss() {
         reason: armd::driver::DisableProtectiveReason::ProcessExit,
     });
     let mut fbuf = vec![None; DRIVER_SHADOW_STAGING_CAP];
-    let (fn_obs, fdrop) = fdrv.drain_shadow_observations(&mut fbuf);
+    let drain = fdrv.drain_shadow_observations(&mut fbuf);
+    let (fn_obs, fdrop) = (drain.copied, drain.dropped);
     assert_eq!(fdrop, 0);
     let partial_wr = fbuf[..fn_obs].iter().find_map(|o| match o {
         Some(ShadowDriverObs::WriteResult {
@@ -1062,7 +1063,7 @@ fn shadow_followup_feetech_partial_damiao_refusal_and_panic_contended_loss() {
         kd: None,
     }; 7]);
     let mut dbuf = vec![None; DRIVER_SHADOW_STAGING_CAP];
-    let (dn_obs, _) = ddrv.drain_shadow_observations(&mut dbuf);
+    let dn_obs = ddrv.drain_shadow_observations(&mut dbuf).copied;
     let scoped = dbuf[..dn_obs].iter().find_map(|o| match o {
         Some(ShadowDriverObs::WriteResult {
             kind: WriteKind::Hold,

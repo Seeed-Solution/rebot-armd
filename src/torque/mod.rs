@@ -132,6 +132,8 @@ pub mod reducer;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod shadow;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod shadow_backlog;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod shadow_dispatch;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod shadow_metrics;
