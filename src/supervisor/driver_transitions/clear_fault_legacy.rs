@@ -727,10 +727,11 @@ impl SupervisorInner {
             if fb_fresh {
                 staged_feedback = Some((states, loads, ages));
             }
-            let driver_confirmed_off = self.driver.as_ref().and_then(|d| d.read()).is_some_and(|drv| {
-                drv.protective_enable_disarm_confirmed()
-                    || (self.config.feetech.is_some() && drv.is_hardware_disarmed_confirmed())
-            });
+            let driver_confirmed_off = self
+                .driver
+                .as_ref()
+                .and_then(|d| d.read())
+                .is_some_and(|drv| drv.protective_enable_disarm_confirmed());
             if self.torque_intent == TorqueIntent::Off {
                 commit.is_torqued = Some(false);
                 commit.reset_disarmed_hold = true;

@@ -611,8 +611,7 @@ impl SupervisorInner {
             let tx_probe_confirmed = drv.tx().tx_probe_confirmed();
             let tx_probe_sent = drv.tx().tx_probe_pending();
             let hw_fault = drv.has_hardware_fault();
-            let driver_confirmed_off = drv.protective_enable_disarm_confirmed()
-                || (self.config.feetech.is_some() && drv.is_hardware_disarmed_confirmed());
+            let driver_confirmed_off = drv.protective_enable_disarm_confirmed();
             let caps = drv.capabilities();
             let temp_fb = caps.temperature_feedback;
             let enable_fb = caps.enable_feedback;
