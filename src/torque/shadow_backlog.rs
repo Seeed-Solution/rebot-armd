@@ -97,7 +97,6 @@ pub(super) struct UnresolvedLoss {
     pub(super) dropped: u64,
     pub(super) boundary: LossBoundary,
     pub(super) scan_offset: usize,
-    pub(super) fallback_seq: Option<u64>,
 }
 
 /// Fixed-capacity zero-allocation queue of unresolved lane loss boundaries waiting for both
@@ -151,7 +150,6 @@ impl UnresolvedLossQueue {
                 dropped,
                 boundary,
                 scan_offset: 0,
-                fallback_seq: None,
             });
             self.len += 1;
         } else if let Some(last) = self.slots[self.len - 1].as_mut() {
@@ -197,17 +195,6 @@ impl UnresolvedLossQueue {
             sum = sum.saturating_add(slot.dropped);
         }
         sum
-    }
-
-    #[inline]
-    pub(super) fn earliest_fallback_seq(&self) -> Option<u64> {
-        let mut min_seq: Option<u64> = None;
-        for slot in self.slots.iter().take(self.len).flatten() {
-            if let Some(s) = slot.fallback_seq {
-                min_seq = Some(min_seq.map_or(s, |p| p.min(s)));
-            }
-        }
-        min_seq
     }
 }
 
@@ -543,6 +530,21 @@ impl ShadowRuntime {
         }
     }
 
+    /// Allocate fallback seq strictly at loss publication time so an interrupted scan never
+    /// reserves an early cutoff sequence ahead of later-arriving clean records before the loss.
+    #[inline]
+    fn publish_resolved_loss(&mut self, matched_seq: Option<u64>, dropped: u64) {
+        let first_lost = self.alloc_seq();
+        self.next_input_seq = self
+            .next_input_seq
+            .saturating_add(dropped.saturating_sub(1));
+        self.overflow
+            .last_allocated_seq
+            .fetch_max(self.next_input_seq.saturating_sub(1), Ordering::Release);
+        let cutoff = matched_seq.map_or(first_lost, |s| s.min(first_lost));
+        self.overflow.record_staging_loss(cutoff, dropped);
+    }
+
     /// Resolve one unit of the head [`UnresolvedLoss`] against `pending_inputs` (1 slot per unit,
     /// clock-checked by caller before every unit; never scans the whole ring in one unit).
     /// Returns `true` when the head loss entry was resolved and published.
@@ -557,44 +559,26 @@ impl ShadowRuntime {
         let dropped = head.dropped;
         let boundary = head.boundary;
         let scan_offset = head.scan_offset;
-        let fallback_opt = head.fallback_seq;
-
-        let fallback = match fallback_opt {
-            Some(s) => s,
-            None => {
-                let first_lost = self.alloc_seq();
-                self.next_input_seq = self
-                    .next_input_seq
-                    .saturating_add(dropped.saturating_sub(1));
-                self.overflow
-                    .last_allocated_seq
-                    .fetch_max(self.next_input_seq.saturating_sub(1), Ordering::Release);
-                if let Some(h) = self.backlog.unresolved_losses.front_mut() {
-                    h.fallback_seq = Some(first_lost);
-                }
-                first_lost
-            }
-        };
 
         let pending_len = self.pending_len;
         if pending_len == 0 {
-            self.overflow.record_staging_loss(fallback, dropped);
+            self.publish_resolved_loss(None, dropped);
             let _ = self.backlog.unresolved_losses.pop_front();
             return true;
         }
         match boundary {
             LossBoundary::AtFallbackSeq => {
-                self.overflow.record_staging_loss(fallback, dropped);
+                self.publish_resolved_loss(None, dropped);
                 let _ = self.backlog.unresolved_losses.pop_front();
                 true
             }
             LossBoundary::ConservativeEarliestPending => {
-                let cutoff = self
+                let earliest = self
                     .inner
                     .as_ref()
                     .and_then(|i| i.pending_inputs[self.pending_head])
-                    .map_or(fallback, |item| item.seq.min(fallback));
-                self.overflow.record_staging_loss(cutoff, dropped);
+                    .map(|item| item.seq);
+                self.publish_resolved_loss(earliest, dropped);
                 let _ = self.backlog.unresolved_losses.pop_front();
                 true
             }
@@ -602,7 +586,7 @@ impl ShadowRuntime {
             | LossBoundary::AtOrAfterKey(_)
             | LossBoundary::AfterKey(_) => {
                 if scan_offset >= pending_len {
-                    self.overflow.record_staging_loss(fallback, dropped);
+                    self.publish_resolved_loss(None, dropped);
                     let _ = self.backlog.unresolved_losses.pop_front();
                     return true;
                 }
@@ -620,17 +604,17 @@ impl ShadowRuntime {
                             }
                             _ => false,
                         };
-                        hit.then_some(item.seq.min(fallback))
+                        hit.then_some(item.seq)
                     })
                 });
-                if let Some(cutoff) = matched_seq {
-                    self.overflow.record_staging_loss(cutoff, dropped);
+                if let Some(hit_seq) = matched_seq {
+                    self.publish_resolved_loss(Some(hit_seq), dropped);
                     let _ = self.backlog.unresolved_losses.pop_front();
                     true
                 } else {
                     let next_off = scan_offset + 1;
                     if next_off >= pending_len {
-                        self.overflow.record_staging_loss(fallback, dropped);
+                        self.publish_resolved_loss(None, dropped);
                         let _ = self.backlog.unresolved_losses.pop_front();
                         true
                     } else {
@@ -1136,14 +1120,8 @@ impl ShadowRuntime {
         } else {
             None
         };
-        let earliest_unresolved_seq = self.backlog.unresolved_losses.earliest_fallback_seq();
         let unresolved_dropped = self.backlog.unresolved_losses.total_dropped();
-        let cutoff_seq = match (earliest_pending_seq, earliest_unresolved_seq) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => self.alloc_seq(),
-        };
+        let cutoff_seq = earliest_pending_seq.unwrap_or_else(|| self.alloc_seq());
 
         let pending_discarded = self.pending_len as u64;
         self.pending_head = 0;

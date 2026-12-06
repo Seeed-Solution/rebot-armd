@@ -1800,3 +1800,120 @@ fn pr4a2_step2_m1_minor_push_overflow_retained_metadata_short_drain_exact_cutoff
         "m1: Stop strictly after push overflow must NOT be credited as verifiable: {snap:?}"
     );
 }
+
+#[test]
+fn pr4a2_step2_fix2_m2_interrupted_scan_allocates_fallback_seq_at_publish() {
+    use armd::driver::{ArmDriver, ShadowExt};
+    use armd::torque::shadow::{
+        ShadowDriverObs, ShadowInputKind, ShadowRuntime, ShadowStagingDrain,
+    };
+    use armd::torque::shadow_dispatch::DispatchAttribution;
+    use armd::torque::shadow_tap::ORDER_RANK_NORMAL;
+    use armd::torque::VendorKind;
+    use std::sync::atomic::Ordering;
+
+    struct SingleLossDrv {
+        dropped: u64,
+        loss_ts: Instant,
+        ov: Arc<armd::torque::shadow::ShadowOverflowAtomics>,
+    }
+    impl ArmDriver for SingleLossDrv {
+        fn read_joint_states(&mut self) -> Result<Vec<armd::model::JointState>, armd::driver::ArmDriverError> { Ok(vec![]) }
+        fn write_joint_targets(&mut self, _: &[armd::driver::JointTarget]) -> Result<(), armd::driver::ArmDriverError> { Ok(()) }
+        fn set_torque(&mut self, _: bool) -> Result<(), armd::driver::ArmDriverError> { Ok(()) }
+        fn is_enabled(&self) -> bool { false }
+        fn shadow_ext(&self) -> Option<&dyn ShadowExt> { Some(self) }
+        fn shadow_ext_mut(&mut self) -> Option<&mut dyn ShadowExt> { Some(self) }
+    }
+    impl ShadowExt for SingleLossDrv {
+        fn drain_shadow_observations(
+            &mut self,
+            _: &mut [Option<ShadowDriverObs>],
+        ) -> ShadowStagingDrain {
+            let d = std::mem::replace(&mut self.dropped, 0);
+            if d > 0 {
+                self.ov.test_note_drain_loss_instant(self.loss_ts);
+            }
+            ShadowStagingDrain { copied: 0, remaining: 0, dropped: d }
+        }
+        fn has_staged_shadow_work(&self) -> bool {
+            self.dropped > 0
+        }
+    }
+
+    let cfg = build_dm_config(true);
+    let clock = Arc::new(MockClock::new());
+    let (mut rt, hub) =
+        ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Damiao, true, Some(clock.clone()));
+    let t0 = clock.now();
+
+    // Pending holds t10 (seq 1) and t15 (seq 2).
+    rt.enqueue_at(
+        t0 + Duration::from_millis(10),
+        ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+            device: 10,
+            now: t0 + Duration::from_millis(10),
+        }),
+    );
+    rt.enqueue_at(
+        t0 + Duration::from_millis(15),
+        ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+            device: 15,
+            now: t0 + Duration::from_millis(15),
+        }),
+    );
+
+    // One-lane driver loss at t30 (strictly after t10, t15, AND upcoming t20).
+    let mut drv = SingleLossDrv {
+        dropped: 1,
+        loss_ts: t0 + Duration::from_millis(30),
+        ov: Arc::clone(rt.overflow_atomics()),
+    };
+
+    // Spend 2 units:
+    // - Unit 1 ingests driver loss at t30 into unresolved_losses.
+    // - Unit 2 scans slot 0 (t10 < t30) and pauses mid-scan without publishing!
+    let p1 = rt.service_backlog_slot(Some(&mut drv as &mut dyn ArmDriver), 2, None, || clock.now());
+    assert_eq!(p1.units_used, 2);
+    assert_eq!(p1.records_reduced, 0);
+    assert!(rt.has_unresolved_loss());
+    assert_eq!(
+        rt.overflow_atomics().first_staging_loss_seq.load(Ordering::Acquire),
+        u64::MAX,
+        "loss must still be unresolved after partial scan"
+    );
+
+    // Clean tap at t20 (strictly before loss t30) arrives while the scan is interrupted!
+    rt.test_push_tap_record(
+        t0 + Duration::from_millis(20),
+        ORDER_RANK_NORMAL,
+        99,
+        ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+            device: 20,
+            now: t0 + Duration::from_millis(20),
+        }),
+        DispatchAttribution::PerAxis,
+    );
+
+    // Resume and finish merging t20, completing the scan, and reducing all 3 pending records.
+    let p2 = rt.service_backlog_slot(Some(&mut drv as &mut dyn ArmDriver), 32, None, || clock.now());
+    assert_eq!(p2.tap_records_admitted, 1);
+    assert_eq!(p2.records_reduced, 3);
+    assert!(!rt.has_unresolved_loss());
+
+    hub.drain_now();
+    let snap = hub.snapshot();
+    assert!(snap.ring.interval_unverifiable);
+    assert_eq!(
+        snap.ring.first_unverifiable_seq,
+        Some(4),
+        "M2 fix2: fallback seq must be allocated at publish (seq 4 after t10=1, t15=2, t20=3), not at scan start: {snap:?}"
+    );
+    assert_eq!(
+        snap.comparisons_by_kind
+            .get(armd::torque::shadow::ShadowEventKind::SerialTimeout)
+            .comparisons,
+        3,
+        "M2 fix2: clean tap t20 arriving during interrupted scan must remain verifiable: {snap:?}"
+    );
+}
