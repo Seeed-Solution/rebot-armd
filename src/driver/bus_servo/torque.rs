@@ -274,7 +274,7 @@ impl<T: Transport> FeetechArmDriver<T> {
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(super) fn seal_pending_disable_shadow_now(&mut self) {
-        if self.pending_disable_shadow.is_some() {
+        if !self.defer_disable_shadow_seal && self.pending_disable_shadow.is_some() {
             let now = self.clock_now();
             crate::driver::ShadowExt::seal_pending_shadow_disable_batch(self, now);
         }

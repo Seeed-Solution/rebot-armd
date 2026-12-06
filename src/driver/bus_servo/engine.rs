@@ -123,6 +123,8 @@ pub struct FeetechArmDriver<T: Transport> {
     pub(super) in_disable_drain: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) pending_disable_shadow: Option<PendingDisableShadowBatch>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) defer_disable_shadow_seal: bool,
 }
 
 impl<T: Transport> FeetechArmDriver<T> {
@@ -212,6 +214,8 @@ impl<T: Transport> FeetechArmDriver<T> {
             in_disable_drain: false,
             #[cfg(not(target_arch = "wasm32"))]
             pending_disable_shadow: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            defer_disable_shadow_seal: false,
         }
     }
 
@@ -1128,6 +1132,8 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
         }
         let prev_managed = self.control_release_managed;
         self.control_release_managed = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        let prev_defer_seal = std::mem::replace(&mut self.defer_disable_shadow_seal, true);
         let mut last_release_at = self.clock_now();
         let res = (|| {
             let mut progress = self.begin_disable_torque(kind)?;
@@ -1150,6 +1156,11 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
             }
         })();
         self.control_release_managed = prev_managed;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.defer_disable_shadow_seal = prev_defer_seal;
+            self.seal_pending_disable_shadow_now();
+        }
         res
     }
 

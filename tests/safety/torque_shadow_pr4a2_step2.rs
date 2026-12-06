@@ -1917,3 +1917,187 @@ fn pr4a2_step2_fix2_m2_interrupted_scan_allocates_fallback_seq_at_publish() {
         "M2 fix2: clean tap t20 arriving during interrupted scan must remain verifiable: {snap:?}"
     );
 }
+
+#[test]
+fn pr4a2_step2_fix2_m4_feetech_blocking_disable_partial_retry_merges_single_write_record() {
+    use armd::driver::{
+        ArmDriver, DisableKind, FeetechArmDriver, RestPoseEnvelope, ShadowExt, StoppedDisableGate,
+    };
+    use armd::protocol::feetech::{
+        INST_READ, INST_SYNC_READ, INST_WRITE, REG_PRESENT_POSITION, REG_TORQUE_ENABLE,
+    };
+    use armd::torque::shadow::{ShadowDriverObs, DRIVER_SHADOW_STAGING_CAP};
+    use armd::torque::{ChannelMask, MotorWriteOutcome, WriteKind};
+    use armd::transport::{DriverClock, MockClock, Transport, TransportError};
+    use std::collections::VecDeque;
+
+    fn build_reply(id: u8, payload: &[u8]) -> Vec<u8> {
+        let len = (payload.len() + 2) as u8;
+        let mut pkt = Vec::with_capacity(payload.len() + 6);
+        pkt.extend_from_slice(&[0xFF, 0xFF, id, len, 0x00]);
+        pkt.extend_from_slice(payload);
+        let sum: u8 = pkt[2..].iter().fold(0u8, |a, &b| a.wrapping_add(b));
+        pkt.push(!sum);
+        pkt
+    }
+
+    struct PartialRetryFeetechSer {
+        clock: Arc<MockClock>,
+        rx: VecDeque<u8>,
+        disable_writes: usize,
+    }
+    impl PartialRetryFeetechSer {
+        fn enqueue_read_reply(&mut self, id: u8, reg: u8, nbytes: usize) {
+            let mut payload = vec![0u8; nbytes];
+            if reg == REG_PRESENT_POSITION && nbytes >= 8 {
+                let pos = 2048u16.to_le_bytes();
+                payload[0] = pos[0];
+                payload[1] = pos[1];
+                payload[6] = 74; // 7.4 V
+                payload[7] = 30; // 30 C
+            } else if reg == REG_PRESENT_POSITION && nbytes >= 2 {
+                let pos = 2048u16.to_le_bytes();
+                payload[0] = pos[0];
+                payload[1] = pos[1];
+            }
+            self.rx.extend(build_reply(id, &payload));
+        }
+    }
+    impl Transport for PartialRetryFeetechSer {
+        fn write(&mut self, data: &[u8]) -> Result<usize, TransportError> {
+            self.write_all(data)?;
+            Ok(data.len())
+        }
+        fn write_all(&mut self, data: &[u8]) -> Result<(), TransportError> {
+            if data.len() >= 6 && data[0] == 0xFF && data[1] == 0xFF {
+                let id = data[2];
+                let inst = data[4];
+                if inst == INST_READ && data.len() >= 7 {
+                    self.enqueue_read_reply(id, data[5], usize::from(data[6]));
+                } else if inst == INST_SYNC_READ && data.len() >= 8 {
+                    let reg = data[5];
+                    let nbytes = usize::from(data[6]);
+                    for &sid in &data[7..data.len() - 1] {
+                        self.enqueue_read_reply(sid, reg, nbytes);
+                    }
+                } else if inst == INST_WRITE && data.len() >= 7 && data[5] == REG_TORQUE_ENABLE && data[6] == 0 {
+                    self.disable_writes += 1;
+                    // On servo 1's first disable write, advance clock past the 100 ms rest-gate expiry
+                    // so servo 2 defers (`Pending`), forcing `disable_torque` to re-poll and retry servo 2!
+                    if self.disable_writes == 1 {
+                        self.clock.advance(Duration::from_millis(110));
+                    }
+                }
+            }
+            Ok(())
+        }
+        fn read(&mut self, buf: &mut [u8]) -> Result<usize, TransportError> {
+            if self.rx.is_empty() {
+                return Err(TransportError::WouldBlock);
+            }
+            let n = buf.len().min(self.rx.len());
+            for slot in buf.iter_mut().take(n) {
+                *slot = self.rx.pop_front().unwrap();
+            }
+            Ok(n)
+        }
+        fn flush(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+        fn clear_input_buffer(&mut self) {
+            self.rx.clear();
+        }
+        fn clock(&self) -> Option<Arc<dyn DriverClock>> {
+            Some(self.clock.clone() as Arc<dyn DriverClock>)
+        }
+    }
+
+    let clock = Arc::new(MockClock::new());
+    let mut fdrv = FeetechArmDriver::new(
+        PartialRetryFeetechSer {
+            clock: clock.clone(),
+            rx: VecDeque::new(),
+            disable_writes: 0,
+        },
+        vec![1, 2],
+    )
+    .with_tx_echo(Some(false))
+    .with_calibrated(true);
+    let first_states = fdrv.read_joint_states().expect("initial resting read");
+    let mut arm_joints = [0usize; armd::rt_core::mailbox::MAX_DOF];
+    arm_joints[0] = 0;
+    arm_joints[1] = 1;
+    let mut rest_positions = [0.0f32; armd::rt_core::mailbox::MAX_DOF];
+    rest_positions[0] = first_states[0].position;
+    rest_positions[1] = first_states[1].position;
+    fdrv.set_stopped_disable_gate(StoppedDisableGate {
+        safety_stopped: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        has_resting_pose: true,
+        arm_joints,
+        arm_joints_len: 2,
+        rest_positions,
+        rest_pose_tolerance_rad: 0.05,
+    });
+    let mut env = RestPoseEnvelope::from_config(&armd::model::ArmConfig::default());
+    env.has_resting_pose = true;
+    env.policy_valid = true;
+    env.arm_joints[..2].copy_from_slice(&[0, 1]);
+    env.arm_joints_len = 2;
+    env.rest_positions[0] = first_states[0].position;
+    env.rest_positions[1] = first_states[1].position;
+    env.position_tolerances.fill(0.05);
+    env.max_total_deviation = 0.2;
+    env.max_velocities.fill(0.5);
+    fdrv.set_rest_envelope(env);
+    fdrv.set_shadow_enabled(true);
+
+    // Establish K=3 resting pose evidence before calling blocking `disable_torque`.
+    for _ in 0..3 {
+        clock.advance(Duration::from_millis(25));
+        let _ = fdrv.read_joint_states().expect("resting read");
+    }
+    let mut clear_buf = vec![None; DRIVER_SHADOW_STAGING_CAP];
+    let _ = fdrv.drain_shadow_observations(&mut clear_buf);
+
+    let started_at = clock.now();
+    fdrv.disable_torque(DisableKind::DisableRequested { started_at })
+        .expect("blocking disable_torque partial send + retry must succeed");
+    let after_op = clock.now();
+
+    // Delay drain by 10 seconds to prove the single merged batch carries the outer producer timestamp.
+    clock.advance(Duration::from_secs(10));
+    let mut buf = vec![None; DRIVER_SHADOW_STAGING_CAP];
+    let drain = fdrv.drain_shadow_observations(&mut buf);
+
+    let disable_writes: Vec<(ChannelMask, [MotorWriteOutcome; 32], Instant, Instant)> = buf
+        [..drain.copied]
+        .iter()
+        .flatten()
+        .filter_map(|o| match o {
+            ShadowDriverObs::WriteResult {
+                kind: WriteKind::DisableRequested,
+                target_mask,
+                outcomes,
+                write_done,
+                now,
+                ..
+            } => Some((*target_mask, *outcomes, *write_done, *now)),
+            _ => None,
+        })
+        .collect();
+
+    assert_eq!(
+        disable_writes.len(),
+        1,
+        "M4 fix2: blocking disable_torque partial send + retry must emit ONE merged WriteResult (as at 7622e9e0), got {}: {disable_writes:?}",
+        disable_writes.len()
+    );
+    let (mask, outcomes, write_done, now) = disable_writes[0];
+    assert_eq!(mask, ChannelMask(0b11), "merged WriteResult must target both axes");
+    assert_eq!(outcomes[0], MotorWriteOutcome::Sent);
+    assert_eq!(outcomes[1], MotorWriteOutcome::Sent);
+    assert!(
+        write_done >= started_at && write_done <= after_op && now == write_done,
+        "M4 fix2: single merged batch must carry outer blocking producer timestamp (<= {after_op:?}), got {write_done:?}/{now:?}"
+    );
+}
