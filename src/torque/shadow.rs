@@ -402,7 +402,9 @@ pub enum ShadowDriverObs {
     },
 }
 
-pub use super::shadow_staging::{ShadowBbCompact, ShadowDriverStaging, ShadowOverflowAtomics};
+pub use super::shadow_staging::{
+    ShadowBbCompact, ShadowDriverStaging, ShadowOverflowAtomics, ShadowStagingDrain,
+};
 
 // =========================================================================
 // Compact Comparison, Taxonomy & SPSC Record Types
@@ -1325,7 +1327,7 @@ impl ShadowRuntime {
     #[inline]
     pub fn drain_driver_staging_into_fifo(
         &mut self,
-        drain_fn: impl FnOnce(&mut [Option<ShadowDriverObs>]) -> (usize, u64),
+        drain_fn: impl FnOnce(&mut [Option<ShadowDriverObs>]) -> ShadowStagingDrain,
     ) {
         if !self.enabled { return; }
         let mut writes = 0usize;
@@ -1362,7 +1364,7 @@ impl ShadowRuntime {
     #[inline]
     fn drain_driver_staging_into_fifo_inner(
         &mut self,
-        drain_fn: impl FnOnce(&mut [Option<ShadowDriverObs>]) -> (usize, u64),
+        drain_fn: impl FnOnce(&mut [Option<ShadowDriverObs>]) -> ShadowStagingDrain,
         write_attr: super::shadow_dispatch::DispatchAttribution,
         stages_own_writes: bool,
         write_count: &mut usize,
@@ -1370,7 +1372,9 @@ impl ShadowRuntime {
         let Some(ref mut inner) = self.inner else { return; };
         let _probe_drain_t0 = crate::rt_core::probe::phase_start!();
         self.overflow.reset_drain_loss_boundary();
-        let (count, driver_dropped) = drain_fn(&mut inner.driver_scratch);
+        let drain = drain_fn(&mut inner.driver_scratch);
+        let count = drain.copied;
+        let driver_dropped = drain.dropped;
         let mut max_kept_key: Option<(Instant, u8, u64)> = None;
         for i in 0..count {
             let obs = self.inner.as_mut().and_then(|inner| inner.driver_scratch[i].take());
@@ -1388,7 +1392,7 @@ impl ShadowRuntime {
         }
         let ov_boundary = self.overflow.take_drain_loss_boundary();
         crate::rt_core::probe::mark!(staging_drain, _probe_drain_t0, count);
-        if driver_dropped > 0 {
+        if drain.remaining == 0 && driver_dropped > 0 {
             let boundary = ov_boundary.unwrap_or_else(|| max_kept_key.map_or(super::shadow_staging::LossBoundary::AtFallbackSeq, super::shadow_staging::LossBoundary::AfterKey));
             self.record_external_staging_loss_at(driver_dropped, boundary);
         }

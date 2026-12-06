@@ -1150,13 +1150,35 @@ pub trait ShadowExt {
     ) {
     }
 
-    /// Drain staged shadow observations into `out` while the caller ALREADY holds the driver lock.
-    /// Returns `(copied, dropped_count)` with zero heap allocations.
+    /// Drain up to `out.len()` staged shadow observations while the caller ALREADY holds the
+    /// driver lock, without treating a short slice as loss (zero heap allocations).
     fn drain_shadow_observations(
         &mut self,
         _out: &mut [Option<crate::torque::shadow::ShadowDriverObs>],
-    ) -> (usize, u64) {
+    ) -> crate::torque::shadow::ShadowStagingDrain {
+        crate::torque::shadow::ShadowStagingDrain::default()
+    }
+
+    /// Seal any driver-local shadow-only pending disable batch at its producer boundary, using
+    /// `captured_at` for any missing write timestamp before pushing into staging.
+    fn seal_pending_shadow_disable_batch(&mut self, _captured_at: Instant) {}
+
+    /// Discard all staged shadow observations and shadow-only pending batch metadata in O(1)
+    /// without walking staging slots. Returns `(discarded_staged, discarded_already_dropped)`.
+    fn discard_shadow_observations(&mut self) -> (u64, u64) {
         (0, 0)
+    }
+
+    /// Number of currently staged observations (plus 1 if a shadow-only pending disable batch is
+    /// awaiting sealing/drain), read in O(1) without touching staging slots.
+    fn staged_shadow_len(&self) -> usize {
+        0
+    }
+
+    /// True when the driver has any staged observation, unsealed shadow-only disable batch, or
+    /// unreported push-overflow drop waiting to drain.
+    fn has_staged_shadow_work(&self) -> bool {
+        self.staged_shadow_len() > 0
     }
 
     /// True when the driver does not stage RT shadow observations inline; the executor records

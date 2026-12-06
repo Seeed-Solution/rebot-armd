@@ -1195,8 +1195,20 @@ impl<T: Transport> ShadowExt for FashionStarArmDriver<T> {
     fn drain_shadow_observations(
         &mut self,
         out: &mut [Option<crate::torque::shadow::ShadowDriverObs>],
-    ) -> (usize, u64) {
+    ) -> crate::torque::shadow::ShadowStagingDrain {
         self.shadow_staging.drain_into(out)
+    }
+
+    fn discard_shadow_observations(&mut self) -> (u64, u64) {
+        self.shadow_staging.discard()
+    }
+
+    fn staged_shadow_len(&self) -> usize {
+        self.shadow_staging.len()
+    }
+
+    fn has_staged_shadow_work(&self) -> bool {
+        self.shadow_staging.has_pending_or_dropped()
     }
 
     fn uses_post_call_executor_tap(&self) -> bool {

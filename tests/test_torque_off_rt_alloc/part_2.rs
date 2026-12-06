@@ -634,11 +634,12 @@ fn rt_torque_off_shadow_on_ring_saturation_and_staging_overflow_zero_allocs() {
         (0, 0),
         "driver staging overflow (>DRIVER_SHADOW_STAGING_CAP frames) + drain must perform (0, 0) heap ops"
     );
-    assert_eq!(res.1.0, armd::torque::shadow::DRIVER_SHADOW_STAGING_CAP);
+    assert_eq!(res.1.copied, armd::torque::shadow::DRIVER_SHADOW_STAGING_CAP);
+    assert_eq!(res.1.remaining, 0);
     assert!(
-        res.1.1 >= 80,
+        res.1.dropped >= 80,
         "1120 staged frames into 1024-slot buffer must report >= 80 dropped, got {}",
-        res.1.1
+        res.1.dropped
     );
 
     // 4. Hard-RT teardown proof: dropping BOTH `ShadowDriverStaging` and `ShadowRuntime` on

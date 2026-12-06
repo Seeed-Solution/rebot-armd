@@ -82,7 +82,7 @@ fn overflow_cutoffs_credit_pre_loss_backlog_and_latch_terminal_loss() {
         live_stopped: false,
     });
     // Simulate driver staging overflow of 3 dropped obs right after seq 7.
-    rt.drain_driver_staging_into_fifo(|_scratch| (0, 3));
+    rt.drain_driver_staging_into_fifo(|_scratch| ShadowStagingDrain { copied: 0, remaining: 0, dropped: 3 });
     rt.flush_and_drain_sync();
 
     let snap2 = hub.snapshot();

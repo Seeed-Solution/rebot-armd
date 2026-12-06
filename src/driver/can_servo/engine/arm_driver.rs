@@ -1117,16 +1117,34 @@ impl<C: CanTransport> ShadowExt for DamiaoArmDriver<C> {
     fn drain_shadow_observations(
         &mut self,
         out: &mut [Option<crate::torque::shadow::ShadowDriverObs>],
-    ) -> (usize, u64) {
+    ) -> crate::torque::shadow::ShadowStagingDrain {
         if self.pending_disable_shadow.is_some() {
             let now = self.now();
-            PendingDisableShadowBatch::flush_into(
-                &mut self.pending_disable_shadow,
-                &mut self.shadow_staging,
-                now,
-            );
+            self.seal_pending_shadow_disable_batch(now);
         }
         self.shadow_staging.drain_into(out)
+    }
+
+    fn seal_pending_shadow_disable_batch(&mut self, captured_at: Instant) {
+        PendingDisableShadowBatch::flush_into(
+            &mut self.pending_disable_shadow,
+            &mut self.shadow_staging,
+            captured_at,
+        );
+    }
+
+    fn discard_shadow_observations(&mut self) -> (u64, u64) {
+        let pending = u64::from(self.pending_disable_shadow.take().is_some());
+        let (undrained, dropped) = self.shadow_staging.discard();
+        (undrained.saturating_add(pending), dropped)
+    }
+
+    fn staged_shadow_len(&self) -> usize {
+        self.shadow_staging.len() + usize::from(self.pending_disable_shadow.is_some())
+    }
+
+    fn has_staged_shadow_work(&self) -> bool {
+        self.shadow_staging.has_pending_or_dropped() || self.pending_disable_shadow.is_some()
     }
 
     fn uses_post_call_write_tap(&self) -> bool {

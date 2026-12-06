@@ -391,7 +391,8 @@ fn pr2_damiao_rt_post_call_getter_no_inline_tx_staging() {
     ];
     let _ = drv.write_joint_targets_bounded(&targets);
     let mut buf = vec![None; DRIVER_SHADOW_STAGING_CAP];
-    let (n, dropped) = drv.drain_shadow_observations(&mut buf);
+    let drain = drv.drain_shadow_observations(&mut buf);
+    let (n, dropped) = (drain.copied, drain.dropped);
     assert_eq!(dropped, 0);
     assert_eq!(
         n, 0,
