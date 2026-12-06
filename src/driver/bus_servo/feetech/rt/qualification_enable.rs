@@ -56,8 +56,8 @@ pub(super) struct EnableSurvey {
     pub(super) started_at: Instant,
     pending: Option<PendingRead>,
     retries: u8,
-    pub(super) total_retries: u16,
-    pub(super) release_deferrals: u16,
+    pub(super) total_retries: u8,
+    pub(super) release_deferrals: u8,
     limits: [Option<FeetechServoLimits>; MAX_DOF],
     raw: [i32; MAX_DOF],
     settings_axis: usize,
@@ -529,7 +529,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         survey: &EnableSurvey,
         now: Instant,
     ) -> FeetechEnableExpiryDiag {
-        let count = self.servo_ids.len().min(MAX_DOF);
+        let count = self.servo_ids.len().min(FEETECH_EXPIRY_MAX_AXES);
         let phase = match job.phase {
             Phase::Verify => FeetechEnableExpiryPhase::Verify,
             Phase::GoalReadback => FeetechEnableExpiryPhase::Preseed,
@@ -551,7 +551,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             .saturating_duration_since(survey.started_at)
             .as_millis()
             .min(u128::from(u16::MAX)) as u16;
-        let mut axes = [FeetechAxisExpiryProof::EMPTY; MAX_DOF];
+        let mut axes = [FeetechAxisExpiryProof::EMPTY; FEETECH_EXPIRY_MAX_AXES];
         for (axis, slot) in axes.iter_mut().enumerate().take(count) {
             let ev = self.rt.sequence.evidence(axis);
             let post_write_on = ev.state == TorqueReg::On
@@ -577,12 +577,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                         .as_millis()
                         .min(u128::from(u16::MAX)) as u16
                 });
-            *slot = FeetechAxisExpiryProof {
-                servo_id: self.servo_ids[axis],
-                reads,
-                pair_age_ms,
-                pos_age_ms,
-            };
+            *slot = FeetechAxisExpiryProof::new(self.servo_ids[axis], reads, pair_age_ms, pos_age_ms);
         }
         FeetechEnableExpiryDiag {
             phase,

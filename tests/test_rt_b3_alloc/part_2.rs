@@ -1080,12 +1080,8 @@ fn arm_driver_error_write_bounded_and_clear_fault_error_cover_all_variants_zero_
             retries: 2,
             release_deferrals: 5,
             axis_count: 6,
-            axes: [armd::driver::FeetechAxisExpiryProof {
-                servo_id: 1,
-                reads: 1,
-                pair_age_ms: Some(24),
-                pos_age_ms: Some(36),
-            }; armd::rt_core::mailbox::MAX_DOF],
+            axes: [armd::driver::FeetechAxisExpiryProof::new(1, 1, Some(24), Some(36));
+                armd::driver::FEETECH_EXPIRY_MAX_AXES],
         }),
     });
     let _ = alloc::take();

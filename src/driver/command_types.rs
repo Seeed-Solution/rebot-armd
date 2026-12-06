@@ -483,21 +483,65 @@ impl FeetechEnableExpiryPhase {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub const FEETECH_EXPIRY_MAX_AXES: usize = 6;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FeetechAxisExpiryProof {
     pub servo_id: u8,
     pub reads: u8,
-    pub pair_age_ms: Option<u16>,
-    pub pos_age_ms: Option<u16>,
+    pair_age_ms_raw: u16,
+    pos_age_ms_raw: u16,
 }
 
 impl FeetechAxisExpiryProof {
     pub const EMPTY: Self = Self {
         servo_id: 0,
         reads: 0,
-        pair_age_ms: None,
-        pos_age_ms: None,
+        pair_age_ms_raw: u16::MAX,
+        pos_age_ms_raw: u16::MAX,
     };
+
+    pub const fn new(
+        servo_id: u8,
+        reads: u8,
+        pair_age_ms: Option<u16>,
+        pos_age_ms: Option<u16>,
+    ) -> Self {
+        Self {
+            servo_id,
+            reads,
+            pair_age_ms_raw: match pair_age_ms {
+                Some(ms) if ms < u16::MAX => ms,
+                Some(_) => u16::MAX - 1,
+                None => u16::MAX,
+            },
+            pos_age_ms_raw: match pos_age_ms {
+                Some(ms) if ms < u16::MAX => ms,
+                Some(_) => u16::MAX - 1,
+                None => u16::MAX,
+            },
+        }
+    }
+
+    pub const fn pair_age_ms(self) -> Option<u16> {
+        if self.pair_age_ms_raw == u16::MAX { None } else { Some(self.pair_age_ms_raw) }
+    }
+
+    pub const fn pos_age_ms(self) -> Option<u16> {
+        if self.pos_age_ms_raw == u16::MAX { None } else { Some(self.pos_age_ms_raw) }
+    }
+}
+
+impl Serialize for FeetechAxisExpiryProof {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut s = serializer.serialize_struct("FeetechAxisExpiryProof", 4)?;
+        s.serialize_field("servo_id", &self.servo_id)?;
+        s.serialize_field("reads", &self.reads)?;
+        s.serialize_field("pair_age_ms", &self.pair_age_ms())?;
+        s.serialize_field("pos_age_ms", &self.pos_age_ms())?;
+        s.end()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -505,10 +549,10 @@ pub struct FeetechEnableExpiryDiag {
     pub phase: FeetechEnableExpiryPhase,
     pub elapsed_ms: u16,
     pub window_ms: u16,
-    pub retries: u16,
-    pub release_deferrals: u16,
+    pub retries: u8,
+    pub release_deferrals: u8,
     pub axis_count: u8,
-    pub axes: [FeetechAxisExpiryProof; crate::rt_core::mailbox::MAX_DOF],
+    pub axes: [FeetechAxisExpiryProof; FEETECH_EXPIRY_MAX_AXES],
 }
 
 impl Serialize for FeetechEnableExpiryDiag {
@@ -543,12 +587,12 @@ impl core::fmt::Display for FeetechEnableExpiryDiag {
                 f.write_str(",")?;
             }
             write!(f, "{}:{}r@", axis.servo_id, axis.reads)?;
-            match axis.pair_age_ms {
+            match axis.pair_age_ms() {
                 Some(ms) => write!(f, "{ms}")?,
                 None => f.write_str("-")?,
             }
             f.write_str("/")?;
-            match axis.pos_age_ms {
+            match axis.pos_age_ms() {
                 Some(ms) => write!(f, "{ms}ms")?,
                 None => f.write_str("-")?,
             }

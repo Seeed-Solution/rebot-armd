@@ -703,6 +703,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             && (0..self.servo_ids.len())
                 .all(|axis| self.rt_torque_verified(axis, job.target(), now));
         if confirmed || expired {
+            let was_goal_protection = self.rt_goal_protection_pending();
             self.rt_cancel_read();
             self.rt.transition = None;
             let survey = self.rt.enable_survey.take();
@@ -746,14 +747,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                         }
                     }
                 } else {
-                    if !self.servo_ids.is_empty()
-                        && matches!(
-                            job.disable,
-                            Some(DisableKind::DisableProtective {
-                                reason: DisableProtectiveReason::FeetechEnableVerification
-                            })
-                        )
-                    {
+                    if !self.servo_ids.is_empty() && was_goal_protection {
                         self.rt.goal_protection_disarm_confirmed = true;
                     }
                     self.rt

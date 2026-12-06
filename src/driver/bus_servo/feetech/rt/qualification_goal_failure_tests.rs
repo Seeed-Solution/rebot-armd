@@ -316,7 +316,7 @@ fn feetech_enable_expiry_message_includes_phase_window_axes_retries_and_deferral
         assert_eq!(diag.window_ms, 750);
         assert!(diag.elapsed_ms >= 750, "elapsed_ms={}", diag.elapsed_ms);
         assert_eq!(diag.axis_count, 6);
-        assert!(diag.axes[0].pos_age_ms.is_some(), "expected position age on axis 1");
+        assert!(diag.axes[0].pos_age_ms().is_some(), "expected position age on axis 1");
         let msg = error.to_string();
         assert!(msg.contains("phase=verify"), "expected phase=verify in: {msg}");
         assert!(msg.contains("/750ms"), "expected elapsed/750ms in: {msg}");
