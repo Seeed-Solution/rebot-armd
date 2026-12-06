@@ -1697,3 +1697,106 @@ async fn pr4a2_step2_m5_handback_receiver_drains_retained_staging_and_finishes_p
         );
     }
 }
+
+#[test]
+fn pr4a2_step2_m1_minor_push_overflow_retained_metadata_short_drain_exact_cutoff() {
+    use armd::torque::shadow::{
+        ShadowDriverObs, ShadowDriverStaging, ShadowInputKind, ShadowRuntime, ShadowStagingDrain,
+        DRIVER_SHADOW_STAGING_CAP,
+    };
+    use armd::torque::{StopKind, TorqueIntent, VendorKind};
+
+    let cfg = build_dm_config(true);
+    let clock = Arc::new(MockClock::new());
+    let (mut rt, hub) =
+        ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Damiao, true, Some(clock.clone()));
+    let t0 = clock.now();
+
+    let mut st = ShadowDriverStaging::new(true);
+    st.attach_overflow(Some(Arc::clone(rt.overflow_atomics())));
+
+    // Push DRIVER_SHADOW_STAGING_CAP + 4 records (t0 + 0..=1027 ms):
+    // 1,024 records kept (t0 + 0..=1023 ms), 4 overflowed starting at t0 + 1024 ms.
+    for ms in 0..(DRIVER_SHADOW_STAGING_CAP as u64 + 4) {
+        st.push(ShadowDriverObs::SerialTimeout {
+            device: (ms & 0xFF) as u8,
+            now: t0 + Duration::from_millis(ms),
+        });
+    }
+    assert_eq!(st.len(), DRIVER_SHADOW_STAGING_CAP);
+    assert_eq!(st.dropped(), 4);
+
+    // Short drain 1 (10 records): copies prefix, retains suffix (1,014) and overflow metadata (4).
+    let mut d1 = ShadowStagingDrain::default();
+    rt.drain_driver_staging_into_fifo(|scratch| {
+        d1 = st.drain_into(&mut scratch[..10]);
+        d1
+    });
+    assert_eq!((d1.copied, d1.remaining, d1.dropped), (10, DRIVER_SHADOW_STAGING_CAP - 10, 0));
+    assert_eq!(st.dropped(), 4, "m1: push-overflow metadata must remain retained across short drain");
+    rt.flush_and_drain_sync();
+    assert!(!hub.snapshot().ring.interval_unverifiable);
+    assert_eq!(hub.snapshot().events_processed, 10);
+
+    // Enqueue a later Stop at t0 + 5000 ms (strictly after the t0 + 1024 ms push overflow).
+    rt.enqueue_at(
+        t0 + Duration::from_millis(5000),
+        ShadowInputKind::Stop {
+            kind: StopKind::Stop,
+            live_intent: TorqueIntent::Off,
+            live_is_torqued: false,
+            live_stopped: true,
+        },
+    );
+
+    // Short drain 2 (4 records): still retains remaining suffix (1,010) and dropped == 4.
+    let mut d2 = ShadowStagingDrain::default();
+    rt.drain_driver_staging_into_fifo(|scratch| {
+        d2 = st.drain_into(&mut scratch[..4]);
+        d2
+    });
+    assert_eq!((d2.copied, d2.remaining, d2.dropped), (4, DRIVER_SHADOW_STAGING_CAP - 14, 0));
+    assert_eq!(st.dropped(), 4);
+    assert!(!hub.snapshot().ring.interval_unverifiable);
+
+    // Final drain 3 (remaining 1,010 records): remaining hits 0 -> emits dropped=4 with exact
+    // boundary AtOrAfterInstant(t0 + 1024 ms) so cutoff lands at Stop (seq 1,025).
+    let mut d3 = ShadowStagingDrain::default();
+    rt.drain_driver_staging_into_fifo(|scratch| {
+        d3 = st.drain_into(scratch);
+        d3
+    });
+    assert_eq!((d3.copied, d3.remaining, d3.dropped), (DRIVER_SHADOW_STAGING_CAP - 14, 0, 4));
+    assert_eq!(st.dropped(), 0);
+
+    // Flush in two halves so the 1,024-slot SPSC ring never overflows.
+    rt.flush_deferred_steps_bounded(512, None, || clock.now());
+    hub.drain_now();
+    rt.flush_and_drain_sync();
+
+    let snap = hub.snapshot();
+    assert!(snap.ring.interval_unverifiable, "m1: final drain must latch unverifiable: {snap:?}");
+    assert_eq!(snap.ring.ring_dropped_records, 0);
+    assert_eq!(snap.ring.staging_dropped_records, 4);
+    assert_eq!(snap.ring.short_staging_drain_dropped, 0);
+    assert_eq!(snap.ring.short_staging_drain_events, 0);
+    assert_eq!(
+        snap.ring.first_unverifiable_seq,
+        Some(DRIVER_SHADOW_STAGING_CAP as u64 + 1),
+        "m1: exact cutoff must land at later Stop (seq=1025) after all 1,024 kept records: {snap:?}"
+    );
+    assert_eq!(
+        snap.comparisons_by_kind
+            .get(armd::torque::shadow::ShadowEventKind::SerialTimeout)
+            .comparisons,
+        DRIVER_SHADOW_STAGING_CAP as u64,
+        "m1: all 1,024 kept records strictly before overflow must remain verifiable: {snap:?}"
+    );
+    assert_eq!(
+        snap.comparisons_by_kind
+            .get(armd::torque::shadow::ShadowEventKind::Stop)
+            .comparisons,
+        0,
+        "m1: Stop strictly after push overflow must NOT be credited as verifiable: {snap:?}"
+    );
+}
