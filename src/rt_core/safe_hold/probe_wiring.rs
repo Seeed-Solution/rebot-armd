@@ -170,6 +170,9 @@ pub(super) fn capture(sh: &mut ShadowRuntime, f: impl FnOnce(&mut ShadowRuntime)
 }
 
 #[cfg(not(all(feature = "rt-probe", not(target_arch = "wasm32"))))]
+pub(super) struct NoopGuard;
+
+#[cfg(not(all(feature = "rt-probe", not(target_arch = "wasm32"))))]
 pub(super) struct SafeHoldProbeState;
 
 #[cfg(not(all(feature = "rt-probe", not(target_arch = "wasm32"))))]
@@ -198,7 +201,8 @@ impl SafeHoldProbeState {
         _release_deadline: Instant,
         _now_fn: &mut dyn FnMut() -> Instant,
         _shadow: Option<&ShadowRuntime>,
-    ) {
+    ) -> NoopGuard {
+        NoopGuard
     }
 
     #[inline(always)]
