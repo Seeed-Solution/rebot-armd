@@ -269,9 +269,43 @@ impl<T: Transport> FeetechArmDriver<T> {
         Ok(true)
     }
 
+    /// Seal any pending Feetech disable shadow batch at the outer post-operation producer boundary
+    /// (strictly after live retry-wake / deadline calculation).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub(super) fn seal_pending_disable_shadow_now(&mut self) {
+        if self.pending_disable_shadow.is_some() {
+            let now = self.clock_now();
+            crate::driver::ShadowExt::seal_pending_shadow_disable_batch(self, now);
+        }
+    }
+
+    /// Execute disable writes, compute the live `TorqueProgress` outcome, and seal any pending
+    /// disable shadow batch strictly after wake calculation.
+    pub(super) fn finish_disable_writes_and_seal(
+        &mut self,
+        res: Result<(bool, u16, bool), ArmDriverError>,
+        wake_fn: impl FnOnce(&Self) -> Instant,
+    ) -> Result<TorqueProgress, ArmDriverError> {
+        let out = match res {
+            Ok((done, rx_used, exhausted)) => {
+                self.last_poll_rx = Some((rx_used, exhausted));
+                if done {
+                    Ok(TorqueProgress::Done(TorqueOutcome::Confirmed))
+                } else {
+                    Ok(TorqueProgress::Pending { wake: wake_fn(self) })
+                }
+            }
+            Err(e) => Err(e),
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        self.seal_pending_disable_shadow_now();
+        out
+    }
+
     /// Record one combined Feetech disable `WriteResult` without sampling the clock or pushing to
-    /// `shadow_staging` inside the disable/retry/watchdog window; flushed lazily on
-    /// `drain_shadow_observations` strictly after live retry-wake / watchdog outcome sealing.
+    /// `shadow_staging` inside the disable/retry/watchdog window; sealed via
+    /// `seal_pending_shadow_disable_batch` at the outer post-operation producer boundary.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn stage_feetech_disable_batch(
         &mut self,
@@ -792,8 +826,15 @@ impl<T: Transport> FeetechArmDriver<T> {
         let started_at = match kind {
             DisableKind::DisableRequested { started_at } => started_at,
             DisableKind::DisableProtective { .. } => {
-                let (_, rx_used, exhausted) =
-                    self.execute_disable_writes_budgeted(kind, client_park, Some(deadline), Some(max_rx_frames))?;
+                let res = self.execute_disable_writes_budgeted(
+                    kind,
+                    client_park,
+                    Some(deadline),
+                    Some(max_rx_frames),
+                );
+                #[cfg(not(target_arch = "wasm32"))]
+                self.seal_pending_disable_shadow_now();
+                let (_, rx_used, exhausted) = res?;
                 self.last_poll_rx = Some((rx_used, exhausted));
                 return Ok(TorqueProgress::Done(TorqueOutcome::Confirmed));
             }
@@ -806,14 +847,27 @@ impl<T: Transport> FeetechArmDriver<T> {
         // have read fresh feedback in this control release); never sleep or block waiting for K=3.
         match self.evaluate_rest_pose_gate() {
             RestPoseGateStatus::Confirmed => {
-                let (done, rx_used, exhausted) =
-                    self.execute_disable_writes_budgeted(kind, client_park, Some(deadline), Some(max_rx_frames))?;
-                self.last_poll_rx = Some((rx_used, exhausted));
-                if done {
-                    return Ok(TorqueProgress::Done(TorqueOutcome::Confirmed));
-                }
-                let wake = (self.clock_now() + EVIDENCE_PROBE_INTERVAL).min(exp);
-                return Ok(TorqueProgress::Pending { wake });
+                let res = self.execute_disable_writes_budgeted(
+                    kind,
+                    client_park,
+                    Some(deadline),
+                    Some(max_rx_frames),
+                );
+                let out = match res {
+                    Ok((done, rx_used, exhausted)) => {
+                        self.last_poll_rx = Some((rx_used, exhausted));
+                        if done {
+                            Ok(TorqueProgress::Done(TorqueOutcome::Confirmed))
+                        } else {
+                            let wake = (self.clock_now() + EVIDENCE_PROBE_INTERVAL).min(exp);
+                            Ok(TorqueProgress::Pending { wake })
+                        }
+                    }
+                    Err(e) => Err(e),
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                self.seal_pending_disable_shadow_now();
+                return out;
             }
             RestPoseGateStatus::RefusedNonRest => {
                 return Err(ArmDriverError::TorqueOffWouldDrop);
@@ -850,18 +904,30 @@ impl<T: Transport> FeetechArmDriver<T> {
         match self.evaluate_rest_pose_gate() {
             RestPoseGateStatus::Confirmed => {
                 let rem_rx = max_rx_frames.saturating_sub(poll_frames);
-                let (done, write_rx, write_exhausted) =
-                    self.execute_disable_writes_budgeted(kind, client_park, Some(deadline), Some(rem_rx))?;
-                self.last_poll_rx = Some((
-                    poll_frames.saturating_add(write_rx),
-                    poll_exhausted || write_exhausted,
-                ));
-                if done {
-                    Ok(TorqueProgress::Done(TorqueOutcome::Confirmed))
-                } else {
-                    let wake = (self.clock_now() + EVIDENCE_PROBE_INTERVAL).min(exp);
-                    Ok(TorqueProgress::Pending { wake })
-                }
+                let res = self.execute_disable_writes_budgeted(
+                    kind,
+                    client_park,
+                    Some(deadline),
+                    Some(rem_rx),
+                );
+                let out = match res {
+                    Ok((done, write_rx, write_exhausted)) => {
+                        self.last_poll_rx = Some((
+                            poll_frames.saturating_add(write_rx),
+                            poll_exhausted || write_exhausted,
+                        ));
+                        if done {
+                            Ok(TorqueProgress::Done(TorqueOutcome::Confirmed))
+                        } else {
+                            let wake = (self.clock_now() + EVIDENCE_PROBE_INTERVAL).min(exp);
+                            Ok(TorqueProgress::Pending { wake })
+                        }
+                    }
+                    Err(e) => Err(e),
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                self.seal_pending_disable_shadow_now();
+                out
             }
             RestPoseGateStatus::RefusedNonRest => {
                 self.last_poll_rx = Some((poll_frames, poll_exhausted));

@@ -719,11 +719,7 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
     pub(in crate::driver::can_servo) fn flush_pending_disable_shadow_now(&mut self) {
         if self.pending_disable_shadow.is_some() {
             let now = self.now();
-            PendingDisableShadowBatch::flush_into(
-                &mut self.pending_disable_shadow,
-                &mut self.shadow_staging,
-                now,
-            );
+            crate::driver::ShadowExt::seal_pending_shadow_disable_batch(self, now);
         }
     }
 

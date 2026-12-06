@@ -1031,15 +1031,8 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
                 return Err(ArmDriverError::TorqueOffWouldDrop);
             }
         }
-        let (done, rx_used, exhausted) =
-            self.execute_disable_writes_budgeted(kind, client_park, None, max_rx_frames)?;
-        self.last_poll_rx = Some((rx_used, exhausted));
-        if done {
-            Ok(TorqueProgress::Done(TorqueOutcome::Confirmed))
-        } else {
-            let wake = (self.clock_now() + EVIDENCE_PROBE_INTERVAL).min(exp);
-            Ok(TorqueProgress::Pending { wake })
-        }
+        let res = self.execute_disable_writes_budgeted(kind, client_park, None, max_rx_frames);
+        self.finish_disable_writes_and_seal(res, |d| (d.clock_now() + EVIDENCE_PROBE_INTERVAL).min(exp))
     }
     fn set_estop_state(&mut self, state: Arc<crate::rt_core::urgent::EstopState>) {
         self.assert_clock_matches_transport();
@@ -1091,6 +1084,8 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
                 Ok(()) => wrote_any = true,
                 Err(e @ (ArmDriverError::TorqueOffWouldDrop | ArmDriverError::DisableRequestExpired)) => {
                     if !wrote_any {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        self.seal_pending_disable_shadow_now();
                         return Err(e);
                     }
                     write_err = Some(e);
@@ -1100,6 +1095,8 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
                 }
             }
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        self.seal_pending_disable_shadow_now();
 
         if let Some(e) = write_err {
             return Err(e);
@@ -1191,25 +1188,18 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
                 }
             }
         }
-        let (done, rx_used, exhausted) = self.execute_disable_writes_budgeted(
+        let res = self.execute_disable_writes_budgeted(
             kind,
             None,
             self.tx_release_deadline,
             Some(max_rx_frames),
-        )?;
-        self.last_poll_rx = Some((rx_used, exhausted));
-        if done {
-            Ok(TorqueProgress::Done(TorqueOutcome::Confirmed))
-        } else {
-            let wake = match kind {
-                DisableKind::DisableRequested { started_at } => {
-                    let exp = started_at + STOPPED_DISABLE_REQUEST_LIFETIME;
-                    (self.clock_now() + EVIDENCE_PROBE_INTERVAL).min(exp)
-                }
-                DisableKind::DisableProtective { .. } => self.clock_now(),
-            };
-            Ok(TorqueProgress::Pending { wake })
-        }
+        );
+        self.finish_disable_writes_and_seal(res, |d| match kind {
+            DisableKind::DisableRequested { started_at } => {
+                (d.clock_now() + EVIDENCE_PROBE_INTERVAL).min(started_at + STOPPED_DISABLE_REQUEST_LIFETIME)
+            }
+            DisableKind::DisableProtective { .. } => d.clock_now(),
+        })
     }
 
     fn write_estop_hold(&mut self, targets: &[JointTarget]) -> Result<(), ArmDriverError> {

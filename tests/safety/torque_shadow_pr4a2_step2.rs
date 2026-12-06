@@ -103,13 +103,16 @@ fn pr4a2_step2_partial_drain_ring_cursor_seal_hook_and_drivers() {
         let clock = Arc::new(MockClock::new());
         let mut fdrv = FeetechArmDriver::new(DummySer(clock.clone()), vec![1, 2]);
         fdrv.set_shadow_enabled(true);
+        let before_op = clock.now();
         let _ = fdrv.begin_disable_torque(DisableKind::DisableProtective {
             reason: DisableProtectiveReason::ProcessExit,
         });
+        let after_op = clock.now();
         assert!(fdrv.staged_shadow_len() >= 1);
-        let seal_ts = clock.now() + Duration::from_millis(77);
-        fdrv.seal_pending_shadow_disable_batch(seal_ts);
-        // Advance clock AFTER sealing so drain must preserve `seal_ts`, not read later `clock_now()`.
+        // Calling seal again after producer-boundary sealing is an idempotent no-op.
+        let later_seal_ts = clock.now() + Duration::from_millis(77);
+        fdrv.seal_pending_shadow_disable_batch(later_seal_ts);
+        // Advance clock AFTER sealing so drain must preserve the producer-boundary timestamp.
         clock.advance(Duration::from_millis(500));
         let mut one = [None; 1];
         let mut found_sealed_ts = false;
@@ -123,8 +126,10 @@ fn pr4a2_step2_partial_drain_ring_cursor_seal_hook_and_drivers() {
                     ..
                 }) = one[0].take()
                 {
-                    assert_eq!(write_done, seal_ts, "sealed batch must use producer-boundary captured_at");
-                    assert_eq!(now, seal_ts);
+                    assert!(
+                        write_done >= before_op && write_done <= after_op && now == write_done,
+                        "sealed batch must keep producer-boundary timestamp ({before_op:?}..={after_op:?}), got {write_done:?}/{now:?}"
+                    );
                     found_sealed_ts = true;
                 }
             }
@@ -1309,6 +1314,104 @@ fn pr4a2_step2_m3_n1_oldest_record_age_steady_1in_1out_and_deferred_loss_counted
             snap.ring.staging_dropped_records,
             1 + 1 + 5,
             "M3: discard report must include pending(1) + tap(1) + unresolved/deferred(5) = 7: {snap:?}"
+        );
+    }
+}
+
+#[test]
+fn pr4a2_step2_m4_producer_boundary_seals_disable_batch_timestamp_on_delayed_drain() {
+    use armd::driver::{
+        ArmDriver, DisableKind, DisableProtectiveReason, FeetechArmDriver, ShadowExt,
+    };
+    use armd::torque::shadow::{ShadowDriverObs, DRIVER_SHADOW_STAGING_CAP};
+    use armd::torque::WriteKind;
+    use armd::transport::{DriverClock, MockClock, Transport, TransportError};
+
+    // 1. Feetech: delayed drain (10 s after begin_disable_torque) must observe producer-boundary
+    //    timestamp WITHOUT manually invoking `seal_pending_shadow_disable_batch`.
+    {
+        struct DelayedSer(Arc<MockClock>);
+        impl Transport for DelayedSer {
+            fn write(&mut self, d: &[u8]) -> Result<usize, TransportError> { Ok(d.len()) }
+            fn write_all(&mut self, _: &[u8]) -> Result<(), TransportError> { Ok(()) }
+            fn read(&mut self, _: &mut [u8]) -> Result<usize, TransportError> {
+                self.0.advance(Duration::from_millis(50));
+                Err(TransportError::Timeout)
+            }
+            fn flush(&mut self) -> Result<(), TransportError> { Ok(()) }
+            fn clock(&self) -> Option<Arc<dyn DriverClock>> { Some(self.0.clone() as Arc<dyn DriverClock>) }
+        }
+        let clock = Arc::new(MockClock::new());
+        let mut fdrv = FeetechArmDriver::new(DelayedSer(clock.clone()), vec![1, 2]);
+        fdrv.set_shadow_enabled(true);
+
+        let before_op = clock.now();
+        let _ = fdrv.begin_disable_torque(DisableKind::DisableProtective {
+            reason: DisableProtectiveReason::ProcessExit,
+        });
+        let after_op = clock.now();
+
+        // Delay drain by 10 seconds — sealed batch must retain producer-boundary timestamp!
+        clock.advance(Duration::from_secs(10));
+        let delayed_drain_time = clock.now();
+        let mut buf = vec![None; DRIVER_SHADOW_STAGING_CAP];
+        let drain = fdrv.drain_shadow_observations(&mut buf);
+        let ts = buf[..drain.copied]
+            .iter()
+            .flatten()
+            .find_map(|o| match o {
+                ShadowDriverObs::WriteResult {
+                    kind: WriteKind::DisableProtective,
+                    write_done,
+                    now,
+                    ..
+                } => Some((*write_done, *now)),
+                _ => None,
+            })
+            .expect("expected Feetech DisableProtective WriteResult");
+        assert!(
+            ts.0 >= before_op && ts.0 <= after_op && ts.1 <= after_op,
+            "M4: Feetech disable batch must be sealed at producer boundary (<= {after_op:?}), got {ts:?} (delayed drain was {delayed_drain_time:?})"
+        );
+    }
+
+    // 2. Damiao: delayed drain (10 s after begin_disable_torque) must also observe producer-boundary
+    //    timestamp sealed through `seal_pending_shadow_disable_batch`.
+    {
+        let clock = Arc::new(MockClock::new());
+        let bus = FakeCan::new(clock.clone());
+        let cfg = build_dm_config(true);
+        let mut ddrv = build_dm_driver(bus.clone(), &cfg);
+        ddrv.set_shadow_enabled(true);
+        let mut init_buf = vec![None; DRIVER_SHADOW_STAGING_CAP];
+        let _ = ddrv.drain_shadow_observations(&mut init_buf);
+
+        let before_op = clock.now();
+        let _ = ddrv.begin_disable_torque(DisableKind::DisableProtective {
+            reason: DisableProtectiveReason::ProcessExit,
+        });
+        let after_op = clock.now();
+
+        clock.advance(Duration::from_secs(10));
+        let delayed_drain_time = clock.now();
+        let mut buf = vec![None; DRIVER_SHADOW_STAGING_CAP];
+        let drain = ddrv.drain_shadow_observations(&mut buf);
+        let ts = buf[..drain.copied]
+            .iter()
+            .flatten()
+            .find_map(|o| match o {
+                ShadowDriverObs::WriteResult {
+                    kind: WriteKind::DisableProtective,
+                    write_done,
+                    now,
+                    ..
+                } => Some((*write_done, *now)),
+                _ => None,
+            })
+            .expect("expected Damiao DisableProtective WriteResult");
+        assert!(
+            ts.0 >= before_op && ts.0 <= after_op && ts.1 <= after_op,
+            "M4: Damiao disable batch must be sealed at producer boundary (<= {after_op:?}), got {ts:?} (delayed drain was {delayed_drain_time:?})"
         );
     }
 }
