@@ -711,7 +711,15 @@ impl<T: Transport> FeetechArmDriver<T> {
                 if now >= job.expires && matches!(job.phase, Phase::Preseed) {
                     self.feetech_limits.fill(None);
                     self.feetech_limits_verified_for_goals = false;
-                    self.rt.finished = Some(Err(ArmDriverError::FeetechPositionOutsideLimits(survey.expired(job.mask as u8))));
+                    let refusal = survey.expired(job.mask as u8);
+                    let expiry_diag = self.build_enable_expiry_diag(job, survey, now);
+                    self.rt.finished = Some(Err(ArmDriverError::FeetechEnableSurveyExpired(
+                        FeetechEnableSurveyExpiredInfo {
+                            unreadable_mask: refusal.unreadable_mask,
+                            setting_mismatch: refusal.setting_mismatch,
+                            expiry_diag,
+                        },
+                    )));
                     return;
                 }
             }

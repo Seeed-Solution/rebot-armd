@@ -81,6 +81,7 @@ impl SupervisorInner {
         // Clear any stale typed enable witness before recording this failure.
         self.measured_hold.pending_motor_no_reply = None;
         self.measured_hold.pending_feetech_limit_refusal = None;
+        self.measured_hold.pending_feetech_survey_expired = None;
         self.measured_hold.pending_feetech_goal_mismatch = None;
         self.measured_hold.pending_ctrl_mode_mismatch = None;
         #[cfg(not(target_arch = "wasm32"))]
@@ -218,6 +219,9 @@ impl SupervisorInner {
         if let Some(info) = self.measured_hold.pending_feetech_limit_refusal.take() {
             return Some(crate::rt_core::enable_witness::EnableWitness::FeetechLimits(info));
         }
+        if let Some(info) = self.measured_hold.pending_feetech_survey_expired.take() {
+            return Some(crate::rt_core::enable_witness::EnableWitness::FeetechSurveyExpired(info));
+        }
         if let Some(mask) = self.measured_hold.pending_motor_no_reply.take() {
             return Some(crate::rt_core::enable_witness::EnableWitness::MotorNoReply(mask));
         }
@@ -275,8 +279,10 @@ impl SupervisorInner {
         error: &crate::driver::ArmDriverError,
         reducer: EnableReducer,
     ) -> Option<EnableStepOutcome> {
-        let crate::driver::ArmDriverError::FeetechPositionOutsideLimits(info) = error else {
-            return None;
+        let (limit_refusal, survey_expired) = match error {
+            crate::driver::ArmDriverError::FeetechPositionOutsideLimits(info) => (Some(*info), None),
+            crate::driver::ArmDriverError::FeetechEnableSurveyExpired(info) => (None, Some(*info)),
+            _ => return None,
         };
         if self.current_stop_gen() != reducer.start_stop_gen
             || self.urgent_stop_unapplied()
@@ -293,7 +299,8 @@ impl SupervisorInner {
         }
         (self.enable_lifecycle, self.torque_intent) = reducer.before_enable;
         if reducer.origin == EnableOrigin::BrokerTransition {
-            self.measured_hold.pending_feetech_limit_refusal = Some(*info);
+            self.measured_hold.pending_feetech_limit_refusal = limit_refusal;
+            self.measured_hold.pending_feetech_survey_expired = survey_expired;
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.torque_shadow.enqueue(

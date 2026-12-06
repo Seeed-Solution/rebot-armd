@@ -602,6 +602,30 @@ impl core::fmt::Display for FeetechEnableExpiryDiag {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct FeetechEnableSurveyExpiredInfo {
+    pub unreadable_mask: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub setting_mismatch: Option<crate::model::FeetechSettingMismatch>,
+    pub expiry_diag: FeetechEnableExpiryDiag,
+}
+
+impl FeetechEnableSurveyExpiredInfo {
+    pub const fn as_limit_refusal(&self) -> crate::model::FeetechLimitRefusal {
+        crate::model::FeetechLimitRefusal {
+            joints: [None; crate::rt_core::ids::MAX_DOF],
+            unreadable_mask: self.unreadable_mask,
+            setting_mismatch: self.setting_mismatch,
+        }
+    }
+}
+
+impl core::fmt::Display for FeetechEnableSurveyExpiredInfo {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{} {}", self.as_limit_refusal(), self.expiry_diag)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct FeetechGoalMismatchInfo {
     pub servo_id: u8,
     pub register: &'static str,
@@ -639,6 +663,9 @@ pub enum ArmDriverError {
 
     #[error("{0}")]
     FeetechPositionOutsideLimits(crate::model::FeetechLimitRefusal),
+
+    #[error("{0}")]
+    FeetechEnableSurveyExpired(FeetechEnableSurveyExpiredInfo),
 
     #[error("{0}")]
     FeetechGoalMismatch(FeetechGoalMismatchInfo),

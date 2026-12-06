@@ -325,3 +325,87 @@ fn feetech_enable_expiry_message_includes_phase_window_axes_retries_and_deferral
         assert!(msg.contains("axes=1:") && msg.contains(",6:"), "expected per-axis proof in: {msg}");
     }
 }
+
+#[test]
+fn feetech_enable_survey_expiry_includes_bounded_diag_and_keeps_prewrite_semantics() {
+    let mut driver = qualified([2114; 6], [0; 6]);
+    probe(&mut driver);
+    driver.line.transport_mut().drop_read_once = Some((1, feetech::REG_MIN_ANGLE_LIMIT_L));
+    let _ = release(&mut driver, 1, true);
+    // Tiny release budget forces a release deferral during Phase::Preseed survey.
+    let _ = release_with_budget(&mut driver, 2, false, Duration::from_micros(1));
+    // Run enough releases for the dropped settings read to trigger a retry while still in survey.
+    let mut seq = 3;
+    for _ in 0..3 {
+        let _ = release(&mut driver, seq, false);
+        seq += 1;
+    }
+    assert!(
+        driver.transport().writes.is_empty(),
+        "preseed must not have been written before survey expiry"
+    );
+    assert_eq!(driver.transport().torque, [0; 6]);
+
+    driver
+        .line
+        .transport_mut()
+        .clock
+        .advance(QUALIFICATION_ENABLE_WINDOW);
+
+    let error = (seq..seq + 8)
+        .find_map(|s| release(&mut driver, s, false).err())
+        .expect("expected survey expiry error");
+
+    // Pre-preseed expiry must keep protection behaviour unchanged: zero writes, torque stays off.
+    assert!(
+        driver.transport().writes.is_empty(),
+        "survey expiry must not dispatch preseed or protective disable writes"
+    );
+    assert_eq!(driver.transport().torque, [0; 6]);
+
+    let ArmDriverError::FeetechEnableSurveyExpired(info) = &error else {
+        panic!("expected FeetechEnableSurveyExpired, got {error:?}");
+    };
+    assert_ne!(info.unreadable_mask, 0);
+    assert_eq!(info.expiry_diag.phase, FeetechEnableExpiryPhase::Survey);
+    assert_eq!(info.expiry_diag.window_ms, 750);
+    assert!(info.expiry_diag.elapsed_ms >= 750);
+    assert!(info.expiry_diag.retries >= 1);
+    assert!(info.expiry_diag.release_deferrals >= 1);
+    assert_eq!(info.expiry_diag.axis_count, 6);
+
+    let msg = error.to_string();
+    assert!(
+        msg.starts_with(crate::model::FEETECH_POSITION_OUTSIDE_LIMITS),
+        "survey expiry must keep FEETECH_POSITION_OUTSIDE_LIMITS error prefix: {msg}"
+    );
+    assert!(
+        msg.contains("phase=survey"),
+        "expected phase=survey in survey expiry diagnostic: {msg}"
+    );
+    assert!(
+        msg.contains("/750ms"),
+        "expected elapsed/750ms in survey expiry diagnostic: {msg}"
+    );
+    assert!(
+        msg.contains("retries=") && !msg.contains("retries=0"),
+        "expected retries>=1 in survey expiry diagnostic: {msg}"
+    );
+    assert!(
+        msg.contains("defers=") && !msg.contains("defers=0"),
+        "expected defers>=1 in survey expiry diagnostic: {msg}"
+    );
+    assert!(
+        msg.contains("axes=1:") && msg.contains(",6:"),
+        "expected per-axis proof in survey expiry diagnostic: {msg}"
+    );
+
+    let mut bounded =
+        crate::safety::BoundedText::<{ crate::safety::SAFETY_LOG_TEXT_CAPACITY }>::empty();
+    error.write_bounded(&mut bounded);
+    assert!(
+        bounded.as_str().contains("phase=survey") && bounded.as_str().contains("axes=1:"),
+        "bounded survey expiry text must preserve diagnostic: {}",
+        bounded.as_str()
+    );
+}
