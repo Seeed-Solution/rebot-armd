@@ -569,8 +569,8 @@ fn pr4a2_step2_n1_o1_cap_discard_age_and_count_survives_remount_and_freezes_curs
         assert!(!completed);
         assert!(rt.has_pending_insertion());
 
-        // Advance 128 releases of backlog age (start at release 1 -> release 129 has age 128).
-        for _ in 0..=SHADOW_BACKLOG_MAX_AGE_RELEASES {
+        // Advance 128 releases of backlog age (record captured at epoch 0 -> epoch 128 has age 128).
+        for _ in 0..SHADOW_BACKLOG_MAX_AGE_RELEASES {
             rt.note_release_boundary(drv.staged_shadow_len());
         }
         assert_eq!(rt.backlog_age_releases(), SHADOW_BACKLOG_MAX_AGE_RELEASES);
@@ -1128,6 +1128,187 @@ fn pr4a2_step2_m2_loss_boundaries_wait_for_both_lanes_and_budget_scan() {
                 .get(armd::torque::shadow::ShadowEventKind::SerialTimeout)
                 .comparisons,
             9
+        );
+    }
+}
+
+#[test]
+fn pr4a2_step2_m3_n1_oldest_record_age_steady_1in_1out_and_deferred_loss_counted() {
+    use armd::driver::{ArmDriver, ShadowExt};
+    use armd::torque::shadow::{
+        ShadowDriverObs, ShadowInputKind, ShadowRuntime, ShadowStagingDrain,
+        SHADOW_BACKLOG_MAX_AGE_RELEASES,
+    };
+    use armd::torque::shadow_dispatch::DispatchAttribution;
+    use armd::torque::shadow_tap::ORDER_RANK_NORMAL;
+    use armd::torque::VendorKind;
+
+    let cfg = build_dm_config(true);
+    let clock = Arc::new(MockClock::new());
+    let t0 = clock.now();
+
+    // Part A: Steady 1-in / 1-out for 200 releases (queue NEVER empties, always 1 remaining).
+    // Oldest remaining record is always <= 1 release old -> MUST NOT trigger N1 cap discard!
+    {
+        let (mut rt, hub) =
+            ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Feetech, true, Some(clock.clone()));
+        rt.note_release_boundary(0);
+        rt.test_push_tap_record(
+            t0,
+            ORDER_RANK_NORMAL,
+            1,
+            ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout { device: 0, now: t0 }),
+            DispatchAttribution::PerAxis,
+        );
+        // Admit record 0 (1 unit) without reducing -> pending_len == 1.
+        let p0 = rt.service_backlog_slot(None, 1, None, || clock.now());
+        assert_eq!(p0.tap_records_admitted, 1);
+        assert_eq!(p0.records_reduced, 0);
+        assert_eq!(rt.pending_len(), 1);
+
+        for rel in 1..=200u64 {
+            rt.note_release_boundary(0);
+            rt.test_push_tap_record(
+                t0 + Duration::from_millis(rel),
+                ORDER_RANK_NORMAL,
+                rel + 1,
+                ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+                    device: (rel & 0xFF) as u8,
+                    now: t0 + Duration::from_millis(rel),
+                }),
+                DispatchAttribution::PerAxis,
+            );
+            // 2 units: 1 unit admits new record (tail fast path), 1 unit reduces the older record -> pending_len stays 1!
+            let p = rt.service_backlog_slot(None, 2, None, || clock.now());
+            assert!(
+                !p.cap_discarded && !rt.is_session_discarded(),
+                "M3: steady 1-in/1-out must NOT discard at release {rel} (age={})",
+                rt.backlog_age_releases()
+            );
+            assert_eq!(p.tap_records_admitted, 1);
+            assert_eq!(p.records_reduced, 1);
+            assert_eq!(rt.pending_len(), 1);
+            assert!(
+                rt.backlog_age_releases() <= 1,
+                "M3: oldest remaining record age at release {rel} must be <= 1, got {}",
+                rt.backlog_age_releases()
+            );
+        }
+        hub.drain_now();
+        let snap = hub.snapshot();
+        assert!(!snap.ring.interval_unverifiable);
+        assert_eq!(snap.events_processed, 200);
+    }
+
+    // Part B: A truly stalled record from release 1 stays in pending while newer earlier-keyed
+    // records flow 1-in/1-out ahead of it -> MUST trigger N1 discard at age == 128!
+    {
+        let (mut rt, _hub) =
+            ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Feetech, true, Some(clock.clone()));
+        rt.note_release_boundary(0);
+        rt.enqueue_at(
+            t0 + Duration::from_millis(10_000),
+            ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+                device: 99,
+                now: t0 + Duration::from_millis(10_000),
+            }),
+        );
+        let mut discarded_at = None;
+        for rel in 1..=(SHADOW_BACKLOG_MAX_AGE_RELEASES + 4) {
+            rt.note_release_boundary(0);
+            let p = rt.service_backlog_slot(None, 0, None, || clock.now());
+            if p.cap_discarded {
+                discarded_at = Some(rel);
+                break;
+            }
+            // Enqueue & immediately reduce a newer record at earlier timestamp so queue stays active
+            // while the release-1 record at t0+10_000ms remains stalled at the tail.
+            rt.enqueue_at(
+                t0 + Duration::from_millis(rel),
+                ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+                    device: 1,
+                    now: t0 + Duration::from_millis(rel),
+                }),
+            );
+            let pr = rt.service_backlog_slot(None, 1, None, || clock.now());
+            assert_eq!(pr.records_reduced, 1);
+            assert_eq!(rt.pending_len(), 1);
+        }
+        assert_eq!(
+            discarded_at,
+            Some(SHADOW_BACKLOG_MAX_AGE_RELEASES),
+            "M3: stalled release-1 record must trigger N1 discard at exact age 128"
+        );
+    }
+
+    // Part C: Unresolved/deferred loss relinquished by driver MUST be included in N1 discard count.
+    {
+        struct RelinquishLossDrv {
+            dropped: u64,
+        }
+        impl ArmDriver for RelinquishLossDrv {
+            fn read_joint_states(&mut self) -> Result<Vec<armd::model::JointState>, armd::driver::ArmDriverError> { Ok(vec![]) }
+            fn write_joint_targets(&mut self, _: &[armd::driver::JointTarget]) -> Result<(), armd::driver::ArmDriverError> { Ok(()) }
+            fn set_torque(&mut self, _: bool) -> Result<(), armd::driver::ArmDriverError> { Ok(()) }
+            fn is_enabled(&self) -> bool { false }
+            fn shadow_ext(&self) -> Option<&dyn ShadowExt> { Some(self) }
+            fn shadow_ext_mut(&mut self) -> Option<&mut dyn ShadowExt> { Some(self) }
+        }
+        impl ShadowExt for RelinquishLossDrv {
+            fn drain_shadow_observations(
+                &mut self,
+                _: &mut [Option<ShadowDriverObs>],
+            ) -> ShadowStagingDrain {
+                let d = std::mem::replace(&mut self.dropped, 0);
+                ShadowStagingDrain { copied: 0, remaining: 0, dropped: d }
+            }
+            fn has_staged_shadow_work(&self) -> bool {
+                self.dropped > 0
+            }
+        }
+
+        let (mut rt, hub) =
+            ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Damiao, true, Some(clock.clone()));
+        rt.note_release_boundary(0);
+        // 1 pending record + 1 waiting tap record + 5 relinquished driver-dropped records.
+        rt.enqueue_at(
+            t0 + Duration::from_millis(10),
+            ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+                device: 0,
+                now: t0 + Duration::from_millis(10),
+            }),
+        );
+        rt.test_push_tap_record(
+            t0 + Duration::from_millis(20),
+            ORDER_RANK_NORMAL,
+            2,
+            ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+                device: 1,
+                now: t0 + Duration::from_millis(20),
+            }),
+            DispatchAttribution::PerAxis,
+        );
+        let mut drv = RelinquishLossDrv { dropped: 5 };
+        // 1 unit consumes driver's dropped=5 into unresolved_losses (driver now has 0).
+        let p1 = rt.service_backlog_slot(Some(&mut drv as &mut dyn ArmDriver), 1, None, || clock.now());
+        assert_eq!(p1.units_used, 1);
+        assert_eq!(drv.dropped, 0);
+        assert!(rt.has_unresolved_loss());
+
+        // Age 128 releases and trigger N1 cap discard on a zero-unit release.
+        for _ in 0..SHADOW_BACKLOG_MAX_AGE_RELEASES {
+            rt.note_release_boundary(0);
+        }
+        let pd = rt.service_backlog_slot(Some(&mut drv as &mut dyn ArmDriver), 0, None, || clock.now());
+        assert!(pd.cap_discarded);
+        hub.drain_now();
+        let snap = hub.snapshot();
+        assert!(snap.ring.interval_unverifiable);
+        assert_eq!(snap.ring.staging_overflow_events, 1, "M3: single discard report");
+        assert_eq!(
+            snap.ring.staging_dropped_records,
+            1 + 1 + 5,
+            "M3: discard report must include pending(1) + tap(1) + unresolved/deferred(5) = 7: {snap:?}"
         );
     }
 }

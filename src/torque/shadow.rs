@@ -678,6 +678,7 @@ pub struct ShadowInput {
     pub order_seq: u64,
     pub kind: ShadowInputKind,
     pub attribution: super::shadow_dispatch::DispatchAttribution,
+    pub(super) captured_release: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -891,6 +892,7 @@ pub(super) struct ShadowRuntimeInner {
     pub(super) pending_inputs: Box<[Option<ShadowInput>]>,
     driver_scratch: Box<[Option<ShadowDriverObs>]>,
     pub(super) tap_buf: super::shadow_tap::ReleaseTapBuffer,
+    pub(super) backlog_ages: super::shadow_backlog::BacklogAgeTrackers,
     ring_tx: ExclusiveProducer<ShadowRecord>,
     retired_tail: Option<RetiredTailMeta>,
     next_retired: *mut ShadowRuntimeInner,
@@ -1072,6 +1074,7 @@ impl ShadowRuntime {
             pending_inputs: vec![None; OWNER_PENDING_INPUTS_CAP].into_boxed_slice(),
             driver_scratch: vec![None; DRIVER_SHADOW_STAGING_CAP].into_boxed_slice(),
             tap_buf: super::shadow_tap::ReleaseTapBuffer::new(),
+            backlog_ages: super::shadow_backlog::BacklogAgeTrackers::default(),
             ring_tx: ExclusiveProducer::new(tx),
             retired_tail: None,
             next_retired: std::ptr::null_mut(),
@@ -1214,6 +1217,7 @@ impl ShadowRuntime {
                 *slot = None;
             }
             inner.tap_buf.reset_driver_cursors();
+            inner.backlog_ages.clear();
             inner.ring_tx = ExclusiveProducer::new(tx);
         } else {
             self.inner = Some(Box::new(ShadowRuntimeInner {
@@ -1221,6 +1225,7 @@ impl ShadowRuntime {
                 pending_inputs: vec![None; OWNER_PENDING_INPUTS_CAP].into_boxed_slice(),
                 driver_scratch: vec![None; DRIVER_SHADOW_STAGING_CAP].into_boxed_slice(),
                 tap_buf: super::shadow_tap::ReleaseTapBuffer::new(),
+                backlog_ages: super::shadow_backlog::BacklogAgeTrackers::default(),
                 ring_tx: ExclusiveProducer::new(tx),
                 retired_tail: None,
                 next_retired: std::ptr::null_mut(),
@@ -1448,11 +1453,15 @@ impl ShadowRuntime {
             if stop_at.is_some_and(|dl| now_fn() > dl) {
                 break;
             }
+            let cur = self.backlog.current_release_epoch;
             let input = self.inner.as_mut().and_then(|inner| {
                 let cap = inner.pending_inputs.len();
                 let item = inner.pending_inputs[self.pending_head].take();
                 self.pending_head = (self.pending_head + 1) % cap;
                 self.pending_len -= 1;
+                if let Some(ref it) = item {
+                    inner.backlog_ages.pending.remove_at(it.captured_release, cur);
+                }
                 item
             });
             if let Some(input) = input {

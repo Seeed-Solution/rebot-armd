@@ -89,6 +89,7 @@ struct PendingInsertion {
     order_seq: u64,
     kind: ShadowInputKind,
     attribution: DispatchAttribution,
+    captured_release: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -188,6 +189,165 @@ impl UnresolvedLossQueue {
         self.len -= 1;
         item
     }
+
+    #[inline]
+    pub(super) fn total_dropped(&self) -> u64 {
+        let mut sum = 0u64;
+        for slot in self.slots.iter().take(self.len).flatten() {
+            sum = sum.saturating_add(slot.dropped);
+        }
+        sum
+    }
+
+    #[inline]
+    pub(super) fn earliest_fallback_seq(&self) -> Option<u64> {
+        let mut min_seq: Option<u64> = None;
+        for slot in self.slots.iter().take(self.len).flatten() {
+            if let Some(s) = slot.fallback_seq {
+                min_seq = Some(min_seq.map_or(s, |p| p.min(s)));
+            }
+        }
+        min_seq
+    }
+}
+
+/// Fixed-size O(1) oldest-remaining-record epoch tracker (zero heap allocation, bounded ring).
+///
+/// Tracks per-release live record counts across a 256-release window (`> 128`-release N1 cap),
+/// advancing `oldest` strictly when all records from `oldest` have been popped/reduced so steady
+/// 1-in/1-out flows never accumulate spurious age while a stalled record ages accurately.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct EpochAgeTracker {
+    counts: [u16; 256],
+    oldest: Option<u64>,
+    total: usize,
+}
+
+impl Default for EpochAgeTracker {
+    fn default() -> Self {
+        Self {
+            counts: [0; 256],
+            oldest: None,
+            total: 0,
+        }
+    }
+}
+
+impl EpochAgeTracker {
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        if self.total > 0 || self.oldest.is_some() {
+            self.counts = [0; 256];
+            self.oldest = None;
+            self.total = 0;
+        }
+    }
+
+    #[inline]
+    fn bucket_for(&self, epoch: u64) -> usize {
+        if let Some(o) = self.oldest {
+            if epoch.saturating_sub(o) >= 255 {
+                return (o.wrapping_add(255) as usize) & 255;
+            }
+        }
+        (epoch as usize) & 255
+    }
+
+    #[inline]
+    pub(super) fn push_n(&mut self, epoch: u64, n: usize) {
+        if n == 0 {
+            return;
+        }
+        let add = n.min(u16::MAX as usize) as u16;
+        let idx = self.bucket_for(epoch);
+        self.counts[idx] = self.counts[idx].saturating_add(add);
+        self.total = self.total.saturating_add(n);
+        self.oldest = Some(self.oldest.map_or(epoch, |o| o.min(epoch)));
+    }
+
+    #[inline]
+    pub(super) fn remove_at(&mut self, epoch: u64, current_epoch: u64) {
+        if self.total == 0 {
+            self.oldest = None;
+            return;
+        }
+        let idx = self.bucket_for(epoch);
+        self.counts[idx] = self.counts[idx].saturating_sub(1);
+        self.total -= 1;
+        if self.total == 0 {
+            self.counts[idx] = 0;
+            self.oldest = None;
+            return;
+        }
+        if let Some(o) = self.oldest {
+            if self.counts[(o as usize) & 255] == 0 {
+                let limit = current_epoch.min(o.saturating_add(255));
+                let mut cur = o.saturating_add(1);
+                while cur <= limit {
+                    if self.counts[(cur as usize) & 255] > 0 {
+                        self.oldest = Some(cur);
+                        return;
+                    }
+                    cur = cur.saturating_add(1);
+                }
+                self.oldest = Some(current_epoch);
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn pop_oldest(&mut self, current_epoch: u64) -> Option<u64> {
+        let o = self.oldest?;
+        self.remove_at(o, current_epoch);
+        Some(o)
+    }
+
+    #[inline]
+    pub(super) fn sync_fifo_len(&mut self, actual_len: usize, current_epoch: u64) {
+        if actual_len == 0 {
+            self.clear();
+        } else if actual_len > self.total {
+            self.push_n(current_epoch, actual_len - self.total);
+        } else if actual_len < self.total {
+            let drop_n = self.total - actual_len;
+            for _ in 0..drop_n {
+                if self.pop_oldest(current_epoch).is_none() {
+                    break;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn oldest(&self) -> Option<u64> {
+        self.oldest
+    }
+}
+
+/// Per-lane oldest-remaining-record epoch trackers stored inside `Box<ShadowRuntimeInner>` so
+/// disabled runtimes allocate zero bytes.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct BacklogAgeTrackers {
+    pub(super) pending: EpochAgeTracker,
+    pub(super) tap: EpochAgeTracker,
+    pub(super) driver: EpochAgeTracker,
+}
+
+impl BacklogAgeTrackers {
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.pending.clear();
+        self.tap.clear();
+        self.driver.clear();
+    }
+
+    #[inline]
+    pub(super) fn oldest_across_lanes(&self) -> Option<u64> {
+        [self.pending.oldest(), self.tap.oldest(), self.driver.oldest()]
+            .into_iter()
+            .flatten()
+            .min()
+    }
 }
 
 /// Inline resumable-backlog state carried by [`ShadowRuntime`] (fixed-size, zero heap alloc).
@@ -197,8 +357,7 @@ pub(super) struct ShadowBacklogState {
     pub(super) unresolved_losses: UnresolvedLossQueue,
     staging_max_kept_key: Option<(Instant, u8, u64)>,
     tap_max_kept_key: Option<(Instant, u8, u64)>,
-    current_release_epoch: u64,
-    oldest_outstanding_release: Option<u64>,
+    pub(super) current_release_epoch: u64,
     pub(super) session_discarded: bool,
 }
 
@@ -228,7 +387,6 @@ impl ShadowBacklogState {
         self.unresolved_losses.clear();
         self.staging_max_kept_key = None;
         self.tap_max_kept_key = None;
-        self.oldest_outstanding_release = None;
     }
 
     #[inline]
@@ -237,7 +395,6 @@ impl ShadowBacklogState {
         self.unresolved_losses.clear();
         self.staging_max_kept_key = None;
         self.tap_max_kept_key = None;
-        self.oldest_outstanding_release = None;
     }
 }
 
@@ -254,29 +411,29 @@ impl ShadowRuntime {
         self.backlog.session_discarded
     }
 
-    /// Advance the release counter used to track backlog age for the 128-release N1 cap.
+    /// Advance the release counter used to track oldest-remaining-record age for the 128-release N1 cap.
     #[inline]
     pub fn note_release_boundary(&mut self, driver_staged_len: usize) {
         if !self.is_enabled() {
             return;
         }
         self.backlog.current_release_epoch = self.backlog.current_release_epoch.saturating_add(1);
-        let outstanding = self.outstanding_backlog_len(driver_staged_len);
-        if outstanding > 0 {
-            if self.backlog.oldest_outstanding_release.is_none() {
-                self.backlog.oldest_outstanding_release = Some(self.backlog.current_release_epoch);
-            }
-        } else if !self.backlog.has_pending_insertion() {
-            self.backlog.oldest_outstanding_release = None;
+        let cur = self.backlog.current_release_epoch;
+        if let Some(ref mut inner) = self.inner {
+            let tap_len = inner.tap_buf.len();
+            inner.backlog_ages.tap.sync_fifo_len(tap_len, cur);
+            inner.backlog_ages.driver.sync_fifo_len(driver_staged_len, cur);
         }
     }
 
-    /// Current release age of the oldest outstanding backlog record (`0` when empty).
+    /// Current release age of the oldest remaining record across all lanes (`0` when empty).
     #[inline]
     pub fn backlog_age_releases(&self) -> u64 {
-        self.backlog
-            .oldest_outstanding_release
-            .map_or(0, |start| self.backlog.current_release_epoch.saturating_sub(start))
+        let oldest = self
+            .inner
+            .as_ref()
+            .and_then(|i| i.backlog_ages.oldest_across_lanes());
+        oldest.map_or(0, |start| self.backlog.current_release_epoch.saturating_sub(start))
     }
 
     /// Total outstanding records across `(pending_inputs + tap_buf + driver_staged_len)` in O(1).
@@ -355,6 +512,7 @@ impl ShadowRuntime {
                     order_seq: ins.order_seq,
                     kind: ins.kind,
                     attribution: ins.attribution,
+                    captured_release: ins.captured_release,
                 });
             }
         }
@@ -515,6 +673,27 @@ impl ShadowRuntime {
         kind: ShadowInputKind,
         attribution: DispatchAttribution,
     ) -> bool {
+        let cur = self.backlog.current_release_epoch;
+        self.admit_ordered_input_incremental_at_release(
+            edge_instant,
+            order_rank,
+            order_seq,
+            kind,
+            attribution,
+            cur,
+        )
+    }
+
+    #[inline]
+    fn admit_ordered_input_incremental_at_release(
+        &mut self,
+        edge_instant: Instant,
+        order_rank: u8,
+        order_seq: u64,
+        kind: ShadowInputKind,
+        attribution: DispatchAttribution,
+        captured_release: u64,
+    ) -> bool {
         debug_assert!(
             !self.backlog.has_pending_insertion(),
             "caller must finish or step active PendingInsertion before admitting another record"
@@ -529,6 +708,7 @@ impl ShadowRuntime {
             self.overflow.record_staging_loss(seq, 1);
             return true;
         }
+        inner.backlog_ages.pending.push_n(captured_release, 1);
         let new_key = (edge_instant, order_rank, order_seq);
         if self.pending_len == 0 {
             let idx = self.pending_head % cap;
@@ -539,6 +719,7 @@ impl ShadowRuntime {
                 order_seq,
                 kind,
                 attribution,
+                captured_release,
             });
             self.pending_len = 1;
             return true;
@@ -554,6 +735,7 @@ impl ShadowRuntime {
                 order_seq,
                 kind,
                 attribution,
+                captured_release,
             });
             self.pending_len += 1;
             return true;
@@ -569,6 +751,7 @@ impl ShadowRuntime {
             order_seq,
             kind,
             attribution,
+            captured_release,
         });
         false
     }
@@ -620,6 +803,7 @@ impl ShadowRuntime {
                     order_seq: ins.order_seq,
                     kind: ins.kind,
                     attribution: ins.attribution,
+                    captured_release: ins.captured_release,
                 });
                 self.queue_tap_loss_if_empty();
                 true
@@ -689,11 +873,15 @@ impl ShadowRuntime {
             inner.tap_buf.sort_in_place();
         }
         let mut _count = 0usize;
+        let cur = self.backlog.current_release_epoch;
         while let Some(rec) = self
             .inner
             .as_mut()
             .and_then(|inner| inner.tap_buf.pop_front())
         {
+            if let Some(ref mut inner) = self.inner {
+                let _ = inner.backlog_ages.tap.pop_oldest(cur);
+            }
             let key = (rec.timestamp, rec.order_rank, rec.source_seq);
             self.backlog.tap_max_kept_key = Some(
                 self.backlog
@@ -743,17 +931,24 @@ impl ShadowRuntime {
         } else {
             None
         };
-        let cutoff_seq = earliest_pending_seq.unwrap_or_else(|| self.alloc_seq());
+        let earliest_unresolved_seq = self.backlog.unresolved_losses.earliest_fallback_seq();
+        let unresolved_dropped = self.backlog.unresolved_losses.total_dropped();
+        let cutoff_seq = match (earliest_pending_seq, earliest_unresolved_seq) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => self.alloc_seq(),
+        };
 
         let pending_discarded = self.pending_len as u64;
         self.pending_head = 0;
         self.pending_len = 0;
         self.backlog.clear_active_metadata();
 
-        let (tap_discarded, tap_already_dropped) = self
-            .inner
-            .as_mut()
-            .map_or((0, 0), |i| i.tap_buf.discard_pending_keep_cursors());
+        let (tap_discarded, tap_already_dropped) = self.inner.as_mut().map_or((0, 0), |i| {
+            i.backlog_ages.clear();
+            i.tap_buf.discard_pending_keep_cursors()
+        });
 
         let (drv_discarded, drv_already_dropped) = if let Some(d) = drv {
             let counts = d.shadow_mut().discard_shadow_observations();
@@ -772,6 +967,7 @@ impl ShadowRuntime {
             .saturating_add(tap_already_dropped)
             .saturating_add(drv_discarded)
             .saturating_add(drv_already_dropped)
+            .saturating_add(unresolved_dropped)
             .max(1);
         self.overflow.record_staging_loss(cutoff_seq, total_dropped);
         self.backlog.session_discarded = true;
@@ -787,13 +983,14 @@ impl ShadowRuntime {
         let driver_staged = drv
             .as_deref()
             .map_or(0, |d| d.shadow().staged_shadow_len());
+        let cur = self.backlog.current_release_epoch;
+        if let Some(ref mut inner) = self.inner {
+            let tap_len = inner.tap_buf.len();
+            inner.backlog_ages.tap.sync_fifo_len(tap_len, cur);
+            inner.backlog_ages.driver.sync_fifo_len(driver_staged, cur);
+        }
         let outstanding = self.outstanding_backlog_len(driver_staged);
-        if outstanding > 0 {
-            if self.backlog.oldest_outstanding_release.is_none() {
-                self.backlog.oldest_outstanding_release = Some(self.backlog.current_release_epoch);
-            }
-        } else if !self.backlog.has_pending_insertion() {
-            self.backlog.oldest_outstanding_release = None;
+        if outstanding == 0 && !self.backlog.has_pending_insertion() {
             return false;
         }
         let age = self.backlog_age_releases();
@@ -887,12 +1084,19 @@ impl ShadowRuntime {
                         } else {
                             DispatchAttribution::PerAxis
                         };
-                        let completed = self.admit_ordered_input_incremental(
+                        let cur = self.backlog.current_release_epoch;
+                        let cap_rel = self
+                            .inner
+                            .as_mut()
+                            .and_then(|i| i.backlog_ages.driver.pop_oldest(cur))
+                            .unwrap_or(cur);
+                        let completed = self.admit_ordered_input_incremental_at_release(
                             edge_ts,
                             ORDER_RANK_NORMAL,
                             order_seq,
                             ShadowInputKind::DriverObs(obs),
                             attr,
+                            cap_rel,
                         );
                         progress.driver_records_admitted += 1;
                         if completed {
@@ -926,18 +1130,25 @@ impl ShadowRuntime {
                     .as_mut()
                     .and_then(|inner| inner.tap_buf.pop_front());
                 if let Some(rec) = popped {
+                    let cur = self.backlog.current_release_epoch;
+                    let cap_rel = self
+                        .inner
+                        .as_mut()
+                        .and_then(|i| i.backlog_ages.tap.pop_oldest(cur))
+                        .unwrap_or(cur);
                     let key = (rec.timestamp, rec.order_rank, rec.source_seq);
                     self.backlog.tap_max_kept_key = Some(
                         self.backlog
                             .tap_max_kept_key
                             .map_or(key, |prev| prev.max(key)),
                     );
-                    let completed = self.admit_ordered_input_incremental(
+                    let completed = self.admit_ordered_input_incremental_at_release(
                         rec.timestamp,
                         rec.order_rank,
                         rec.source_seq,
                         rec.kind,
                         rec.attribution,
+                        cap_rel,
                     );
                     progress.tap_records_admitted += 1;
                     if completed {
@@ -962,21 +1173,17 @@ impl ShadowRuntime {
             // Priority 5: Reduce strictly once both lanes are empty, no insertion is active, and
             // all queued loss boundaries have been resolved (N4 + M2).
             if !self.can_reduce_pending(drv.as_deref()) || self.pending_len == 0 {
-                if self.pending_len == 0
-                    && !self.backlog.has_pending_insertion()
-                    && drv
-                        .as_deref()
-                        .is_none_or(|d| !d.shadow().has_staged_shadow_work())
-                {
-                    self.backlog.oldest_outstanding_release = None;
-                }
                 break;
             }
+            let cur = self.backlog.current_release_epoch;
             let input = self.inner.as_mut().and_then(|inner| {
                 let cap = inner.pending_inputs.len();
                 let item = inner.pending_inputs[self.pending_head].take();
                 self.pending_head = (self.pending_head + 1) % cap;
                 self.pending_len -= 1;
+                if let Some(ref it) = item {
+                    inner.backlog_ages.pending.remove_at(it.captured_release, cur);
+                }
                 item
             });
             if let Some(input) = input {
@@ -984,9 +1191,6 @@ impl ShadowRuntime {
                 progress.records_reduced += 1;
             }
             progress.units_used += 1;
-            if self.pending_len == 0 {
-                self.backlog.oldest_outstanding_release = None;
-            }
         }
 
         if progress.units_used >= max_units && !progress.stopped_by_deadline {
