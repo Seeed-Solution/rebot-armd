@@ -465,6 +465,9 @@ impl ShadowRuntime {
             return;
         }
         let _probe_tap_t0 = crate::rt_core::probe::phase_start!();
+        if let Some(ref mut inner) = self.inner {
+            inner.tap_buf.sort_in_place();
+        }
         let mut _count = 0usize;
         while let Some(rec) = self
             .inner

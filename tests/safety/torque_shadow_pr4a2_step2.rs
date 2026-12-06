@@ -842,3 +842,81 @@ fn pr4a2_step2_partial_drain_push_overflow_and_tap_overflow_loss_boundaries() {
         assert_eq!(DRIVER_SHADOW_STAGING_CAP, 1024);
     }
 }
+
+#[test]
+fn pr4a2_step2_m1_sync_tap_admission_sorts_before_capacity_overflow() {
+    use armd::torque::shadow::{
+        ShadowDriverObs, ShadowInputKind, ShadowRuntime, OWNER_PENDING_INPUTS_CAP,
+    };
+    use armd::torque::shadow_dispatch::DispatchAttribution;
+    use armd::torque::shadow_tap::ORDER_RANK_NORMAL;
+    use armd::torque::VendorKind;
+
+    let cfg = build_dm_config(true);
+    let clock = Arc::new(MockClock::new());
+    let (mut rt, hub) =
+        ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Feetech, true, Some(clock.clone()));
+    let t0 = clock.now();
+
+    // Fill 1,023 pending records strictly earlier than t20 (t0 + 1..=1023 ms), leaving 1 slot free.
+    for ms in 1..(OWNER_PENDING_INPUTS_CAP as u64) {
+        rt.enqueue_at(
+            t0 + Duration::from_millis(ms),
+            ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+                device: 0,
+                now: t0 + Duration::from_millis(ms),
+            }),
+        );
+    }
+    assert_eq!(rt.pending_len(), OWNER_PENDING_INPUTS_CAP - 1);
+
+    // Stage taps in reverse timestamp order: t30 first, then earlier t20.
+    rt.test_push_tap_record(
+        t0 + Duration::from_millis(3000),
+        ORDER_RANK_NORMAL,
+        1,
+        ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+            device: 30,
+            now: t0 + Duration::from_millis(3000),
+        }),
+        DispatchAttribution::PerAxis,
+    );
+    rt.test_push_tap_record(
+        t0 + Duration::from_millis(2000),
+        ORDER_RANK_NORMAL,
+        2,
+        ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+            device: 20,
+            now: t0 + Duration::from_millis(2000),
+        }),
+        DispatchAttribution::PerAxis,
+    );
+
+    // Synchronous commit must sort tap_buf before admitting so earlier t20 survives at slot 1,024
+    // (seq 1,024) and later t30 overflows at seq 1,025 (matching v1.6.6 survivor semantics).
+    rt.commit_release_tap_buffer();
+    let pending = rt.test_peek_pending_with_attribution();
+    assert_eq!(pending.len(), OWNER_PENDING_INPUTS_CAP);
+    let survivor = pending.last().expect("slot 1024 populated");
+    assert_eq!(survivor.0, OWNER_PENDING_INPUTS_CAP as u64);
+    assert!(
+        matches!(
+            survivor.4,
+            ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout { device: 20, .. })
+        ),
+        "M1: earlier t20 (device=20) must survive at slot 1024, got {:?}",
+        survivor.4
+    );
+
+    // Flush in two halves so SPSC ring (1024) never overflows.
+    rt.flush_deferred_steps_bounded(512, None, || clock.now());
+    hub.drain_now();
+    rt.flush_and_drain_sync();
+    let snap = hub.snapshot();
+    assert!(snap.ring.interval_unverifiable);
+    assert_eq!(snap.ring.staging_dropped_records, 1);
+    assert_eq!(
+        snap.ring.first_unverifiable_seq,
+        Some(OWNER_PENDING_INPUTS_CAP as u64 + 1)
+    );
+}

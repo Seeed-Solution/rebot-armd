@@ -384,16 +384,12 @@ impl ReleaseTapBuffer {
         self.sort_and_drain_records_with_loss(emit).0
     }
 
-    /// Sort staged records in-place and drain them, returning
-    /// `(dropped_count, prefix_dropped, first_suffix_drop_key)`.
-    pub(super) fn sort_and_drain_records_with_loss(
-        &mut self,
-        mut emit: impl FnMut(OrderedTapRecord),
-    ) -> (u64, bool, Option<(Instant, u8, u64)>) {
+    /// Sort staged records in-place over ring offsets by `(timestamp, order_rank, source_seq)`
+    /// (O(n) when already ordered, zero heap allocation, zero stack staging buffer, stable).
+    pub(super) fn sort_in_place(&mut self) {
         let n = self.len;
         let cap = self.buf.len();
         let head = self.head;
-        // In-place insertion sort over ring offsets: O(n) when already ordered, 0 alloc, stable.
         for i in 1..n {
             let key = self.buf[(head + i) % cap].expect("populated tap slot");
             let key_ord = (key.timestamp, key.order_rank, key.source_seq);
@@ -408,6 +404,18 @@ impl ReleaseTapBuffer {
             }
             self.buf[(head + j) % cap] = Some(key);
         }
+    }
+
+    /// Sort staged records in-place and drain them, returning
+    /// `(dropped_count, prefix_dropped, first_suffix_drop_key)`.
+    pub(super) fn sort_and_drain_records_with_loss(
+        &mut self,
+        mut emit: impl FnMut(OrderedTapRecord),
+    ) -> (u64, bool, Option<(Instant, u8, u64)>) {
+        self.sort_in_place();
+        let n = self.len;
+        let cap = self.buf.len();
+        let head = self.head;
         for i in 0..n {
             if let Some(rec) = self.buf[(head + i) % cap].take() {
                 emit(rec);
