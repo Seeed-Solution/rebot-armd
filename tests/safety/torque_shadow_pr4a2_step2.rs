@@ -920,3 +920,214 @@ fn pr4a2_step2_m1_sync_tap_admission_sorts_before_capacity_overflow() {
         Some(OWNER_PENDING_INPUTS_CAP as u64 + 1)
     );
 }
+
+#[test]
+fn pr4a2_step2_m2_loss_boundaries_wait_for_both_lanes_and_budget_scan() {
+    use armd::driver::{ArmDriver, ShadowExt};
+    use armd::torque::shadow::{
+        ShadowDriverObs, ShadowInputKind, ShadowRuntime, ShadowStagingDrain,
+    };
+    use armd::torque::shadow_dispatch::DispatchAttribution;
+    use armd::torque::shadow_tap::ORDER_RANK_NORMAL;
+    use armd::torque::{StopKind, TorqueIntent, VendorKind};
+    use std::cell::Cell;
+    use std::sync::atomic::Ordering;
+
+    struct LossOnceDrv {
+        obs: Option<ShadowDriverObs>,
+        dropped: u64,
+        loss_ts: Instant,
+        ov: Arc<armd::torque::shadow::ShadowOverflowAtomics>,
+    }
+    impl ArmDriver for LossOnceDrv {
+        fn read_joint_states(&mut self) -> Result<Vec<armd::model::JointState>, armd::driver::ArmDriverError> { Ok(vec![]) }
+        fn write_joint_targets(&mut self, _: &[armd::driver::JointTarget]) -> Result<(), armd::driver::ArmDriverError> { Ok(()) }
+        fn set_torque(&mut self, _: bool) -> Result<(), armd::driver::ArmDriverError> { Ok(()) }
+        fn is_enabled(&self) -> bool { false }
+        fn shadow_ext(&self) -> Option<&dyn ShadowExt> { Some(self) }
+        fn shadow_ext_mut(&mut self) -> Option<&mut dyn ShadowExt> { Some(self) }
+    }
+    impl ShadowExt for LossOnceDrv {
+        fn drain_shadow_observations(
+            &mut self,
+            out: &mut [Option<ShadowDriverObs>],
+        ) -> ShadowStagingDrain {
+            let mut copied = 0;
+            if let (Some(slot), Some(item)) = (out.first_mut(), self.obs.take()) {
+                *slot = Some(item);
+                copied = 1;
+            }
+            let remaining = usize::from(self.obs.is_some());
+            let dropped = if remaining == 0 {
+                let d = std::mem::replace(&mut self.dropped, 0);
+                if d > 0 {
+                    self.ov.test_note_drain_loss_instant(self.loss_ts);
+                }
+                d
+            } else {
+                0
+            };
+            ShadowStagingDrain { copied, remaining, dropped }
+        }
+        fn staged_shadow_len(&self) -> usize {
+            usize::from(self.obs.is_some())
+        }
+        fn has_staged_shadow_work(&self) -> bool {
+            self.obs.is_some() || self.dropped > 0
+        }
+    }
+
+    let cfg = build_dm_config(true);
+    let clock = Arc::new(MockClock::new());
+    let t0 = clock.now();
+
+    // Part A: Pending [t10, t40], driver loss at t20, waiting tap at t15.
+    // Driver loss MUST stay unresolved until tap t15 has merged, so t15 gets seq 2 (verifiable)
+    // and t40 gets seq 3 == first_unverifiable_seq!
+    {
+        let (mut rt, hub) =
+            ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Damiao, true, Some(clock.clone()));
+        rt.enqueue_at(
+            t0 + Duration::from_millis(10),
+            ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+                device: 10,
+                now: t0 + Duration::from_millis(10),
+            }),
+        );
+        rt.enqueue_at(
+            t0 + Duration::from_millis(40),
+            ShadowInputKind::Stop {
+                kind: StopKind::Stop,
+                live_intent: TorqueIntent::Off,
+                live_is_torqued: false,
+                live_stopped: true,
+            },
+        );
+        // Waiting tap at t15 (strictly before driver loss at t20).
+        rt.test_push_tap_record(
+            t0 + Duration::from_millis(15),
+            ORDER_RANK_NORMAL,
+            99,
+            ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+                device: 15,
+                now: t0 + Duration::from_millis(15),
+            }),
+            DispatchAttribution::PerAxis,
+        );
+        // Driver reports loss at t20 (no kept record, dropped=2).
+        let mut drv = LossOnceDrv {
+            obs: None,
+            dropped: 2,
+            loss_ts: t0 + Duration::from_millis(20),
+            ov: Arc::clone(rt.overflow_atomics()),
+        };
+
+        // 1 unit drains driver loss while tap t15 is STILL waiting -> loss MUST NOT publish yet!
+        let p1 = rt.service_backlog_slot(Some(&mut drv as &mut dyn ArmDriver), 1, None, || clock.now());
+        assert_eq!(p1.units_used, 1);
+        assert_eq!(p1.records_reduced, 0);
+        assert_eq!(
+            rt.overflow_atomics().first_staging_loss_seq.load(Ordering::Acquire),
+            u64::MAX,
+            "M2: driver loss must stay unresolved while tap lane still has t15 waiting"
+        );
+
+        // Drive remaining merge, budgeted resolution, and reduction in small 1-unit slots.
+        for _ in 0..32 {
+            let _ = rt.service_backlog_slot(Some(&mut drv as &mut dyn ArmDriver), 1, None, || clock.now());
+            if rt.pending_len() == 0 && !rt.has_pending_steps() {
+                break;
+            }
+        }
+        hub.drain_now();
+        let snap = hub.snapshot();
+        assert!(snap.ring.interval_unverifiable);
+        assert_eq!(
+            snap.ring.first_unverifiable_seq,
+            Some(3),
+            "M2: t10 (seq 1) and t15 (seq 2) precede loss t20; cutoff must be t40 (seq 3): {snap:?}"
+        );
+        assert_eq!(
+            snap.comparisons_by_kind
+                .get(armd::torque::shadow::ShadowEventKind::SerialTimeout)
+                .comparisons,
+            2,
+            "M2: both t10 and waiting tap t15 must remain verifiable: {snap:?}"
+        );
+        assert_eq!(
+            snap.comparisons_by_kind
+                .get(armd::torque::shadow::ShadowEventKind::Stop)
+                .comparisons,
+            0,
+            "M2: t40 Stop after loss t20 must NOT be compared as verifiable: {snap:?}"
+        );
+    }
+
+    // Part B: Resolution scans 1 pending slot per unit and respects both unit budget and clock gate
+    // (no whole-ring scan inside a single unit).
+    {
+        let (mut rt, hub) =
+            ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Damiao, true, Some(clock.clone()));
+        for ms in 1..=12u64 {
+            rt.enqueue_at(
+                t0 + Duration::from_millis(ms),
+                ShadowInputKind::DriverObs(ShadowDriverObs::SerialTimeout {
+                    device: ms as u8,
+                    now: t0 + Duration::from_millis(ms),
+                }),
+            );
+        }
+        let mut drv = LossOnceDrv {
+            obs: None,
+            dropped: 1,
+            loss_ts: t0 + Duration::from_millis(10),
+            ov: Arc::clone(rt.overflow_atomics()),
+        };
+        // Unit 1: ingest driver loss into unresolved queue (0 scans yet).
+        // Units 2..=4: scan only 3 pending slots (offsets 0, 1, 2 -> t1, t2, t3 < t10) -> must pause
+        // by budget with cutoff STILL unpublished and 0 records reduced!
+        let p_budget = rt.service_backlog_slot(Some(&mut drv as &mut dyn ArmDriver), 4, None, || clock.now());
+        assert_eq!(p_budget.units_used, 4);
+        assert!(p_budget.stopped_by_budget);
+        assert_eq!(p_budget.records_reduced, 0);
+        assert_eq!(
+            rt.overflow_atomics().first_staging_loss_seq.load(Ordering::Acquire),
+            u64::MAX,
+            "M2: budgeted scan must not scan the whole ring in 4 units when loss is at slot 10"
+        );
+
+        // Next slot: deadline expires after 2 clock checks -> must pause mid-scan with stopped_by_deadline!
+        let calls = Cell::new(0usize);
+        let p_dl = rt.service_backlog_slot(
+            Some(&mut drv as &mut dyn ArmDriver),
+            64,
+            Some(t0 + Duration::from_millis(5)),
+            || {
+                let c = calls.get();
+                calls.set(c + 1);
+                if c < 2 { t0 } else { t0 + Duration::from_millis(10) }
+            },
+        );
+        assert_eq!(p_dl.units_used, 2);
+        assert!(p_dl.stopped_by_deadline);
+        assert_eq!(p_dl.records_reduced, 0);
+        assert_eq!(
+            rt.overflow_atomics().first_staging_loss_seq.load(Ordering::Acquire),
+            u64::MAX,
+            "M2: deadline must pause mid-scan before reaching slot 10"
+        );
+
+        // Complete scan & reduction: cutoff lands cleanly at seq 10 (t10).
+        let p_done = rt.service_backlog_slot(Some(&mut drv as &mut dyn ArmDriver), 64, None, || clock.now());
+        assert_eq!(p_done.records_reduced, 12);
+        hub.drain_now();
+        let snap = hub.snapshot();
+        assert_eq!(snap.ring.first_unverifiable_seq, Some(10));
+        assert_eq!(
+            snap.comparisons_by_kind
+                .get(armd::torque::shadow::ShadowEventKind::SerialTimeout)
+                .comparisons,
+            9
+        );
+    }
+}

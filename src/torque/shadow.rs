@@ -872,7 +872,7 @@ pub(super) struct RetiredTailMeta {
     vendor: VendorKind,
     clock_origin: Instant,
     clock_last_now_us: u64,
-    next_input_seq: u64,
+    pub(super) next_input_seq: u64,
     next_order_seq: u64,
     next_live_op_id: u64,
     last_release_hold_mask: ChannelMask,
@@ -881,6 +881,7 @@ pub(super) struct RetiredTailMeta {
     park_binding: ParkBinding,
     pending_head: usize,
     pending_len: usize,
+    unresolved_losses: super::shadow_backlog::UnresolvedLossQueue,
     driver_staging_undrained: u64,
     driver_staging_dropped: u64,
 }
@@ -909,7 +910,7 @@ pub struct ShadowRuntime {
     owner: ShadowOwner,
     vendor: VendorKind,
     clock: ShadowClock,
-    next_input_seq: u64,
+    pub(super) next_input_seq: u64,
     pub(super) next_order_seq: u64,
     next_live_op_id: u64,
     last_release_hold_mask: ChannelMask,
@@ -941,6 +942,7 @@ impl Drop for ShadowRuntime {
             let driver_staging_dropped =
                 self.overflow.staging_live_dropped.swap(0, Ordering::AcqRel);
             if self.pending_len > 0
+                || self.has_unresolved_loss()
                 || boxed.tap_buf.has_pending_or_dropped()
                 || driver_staging_undrained > 0
                 || driver_staging_dropped > 0
@@ -959,6 +961,7 @@ impl Drop for ShadowRuntime {
                     park_binding: self.park_binding,
                     pending_head: self.pending_head,
                     pending_len: self.pending_len,
+                    unresolved_losses: self.backlog.unresolved_losses,
                     driver_staging_undrained,
                     driver_staging_dropped,
                 });
@@ -1417,7 +1420,7 @@ impl ShadowRuntime {
 
     #[inline]
     pub fn has_pending_steps(&self) -> bool {
-        self.is_enabled() && (self.pending_len > 0 || self.has_pending_insertion() || self.inner.as_ref().is_some_and(|i| i.tap_buf.has_pending_or_dropped()))
+        self.is_enabled() && (self.pending_len > 0 || self.has_pending_insertion() || self.has_unresolved_loss() || self.inner.as_ref().is_some_and(|i| i.tap_buf.has_pending_or_dropped()))
     }
 
     pub fn flush_deferred_steps_bounded(
@@ -1470,6 +1473,7 @@ impl ShadowRuntime {
         }
         self.finish_pending_insertion();
         self.commit_release_tap_buffer();
+        self.resolve_all_unresolved_losses();
         let n = self.pending_len;
         if n > 0 {
             self.flush_deferred_steps_bounded(n, None, Instant::now);
@@ -4396,7 +4400,7 @@ impl ShadowHubCore {
                     park_binding: meta.park_binding,
                     pending_head: meta.pending_head,
                     pending_len: meta.pending_len,
-                    backlog: super::shadow_backlog::ShadowBacklogState::default(),
+                    backlog: super::shadow_backlog::ShadowBacklogState::from_retired(meta.unresolved_losses),
                     inner: Some(node),
                     overflow: Arc::clone(&self.overflow),
                     hub: None,

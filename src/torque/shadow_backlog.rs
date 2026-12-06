@@ -22,6 +22,7 @@
 //!   freezes all four `seen_*_seq` history cursors, and disables further shadow capture/reduction
 //!   for the rest of the session.
 
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use crate::driver::ArmDriver;
@@ -91,16 +92,109 @@ struct PendingInsertion {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct DeferredStagingLoss {
-    dropped: u64,
-    boundary: LossBoundary,
+pub(super) struct UnresolvedLoss {
+    pub(super) dropped: u64,
+    pub(super) boundary: LossBoundary,
+    pub(super) scan_offset: usize,
+    pub(super) fallback_seq: Option<u64>,
+}
+
+/// Fixed-capacity zero-allocation queue of unresolved lane loss boundaries waiting for both
+/// driver staging and tap lanes to finish merging before budgeted cutoff resolution (M2).
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct UnresolvedLossQueue {
+    slots: [Option<UnresolvedLoss>; 4],
+    len: usize,
+}
+
+#[inline]
+fn merge_loss_boundaries(a: LossBoundary, b: LossBoundary) -> LossBoundary {
+    match (a, b) {
+        (LossBoundary::ConservativeEarliestPending, _)
+        | (_, LossBoundary::ConservativeEarliestPending) => {
+            LossBoundary::ConservativeEarliestPending
+        }
+        (LossBoundary::AtOrAfterInstant(t1), LossBoundary::AtOrAfterInstant(t2)) => {
+            LossBoundary::AtOrAfterInstant(t1.min(t2))
+        }
+        (LossBoundary::AtOrAfterKey(k1), LossBoundary::AtOrAfterKey(k2)) => {
+            LossBoundary::AtOrAfterKey(k1.min(k2))
+        }
+        (LossBoundary::AfterKey(k1), LossBoundary::AfterKey(k2)) => {
+            LossBoundary::AfterKey(k1.min(k2))
+        }
+        (LossBoundary::AtFallbackSeq, other) | (other, LossBoundary::AtFallbackSeq) => other,
+        _ => LossBoundary::ConservativeEarliestPending,
+    }
+}
+
+impl UnresolvedLossQueue {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.slots = [None; 4];
+        self.len = 0;
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, dropped: u64, boundary: LossBoundary) {
+        if dropped == 0 {
+            return;
+        }
+        if self.len < self.slots.len() {
+            self.slots[self.len] = Some(UnresolvedLoss {
+                dropped,
+                boundary,
+                scan_offset: 0,
+                fallback_seq: None,
+            });
+            self.len += 1;
+        } else if let Some(last) = self.slots[self.len - 1].as_mut() {
+            last.dropped = last.dropped.saturating_add(dropped);
+            last.boundary = merge_loss_boundaries(last.boundary, boundary);
+            last.scan_offset = 0;
+        }
+    }
+
+    #[inline]
+    pub(super) fn reset_scan_cursor(&mut self) {
+        if let Some(head) = self.slots[0].as_mut() {
+            head.scan_offset = 0;
+        }
+    }
+
+    #[inline]
+    fn front_mut(&mut self) -> Option<&mut UnresolvedLoss> {
+        if self.len == 0 {
+            None
+        } else {
+            self.slots[0].as_mut()
+        }
+    }
+
+    #[inline]
+    fn pop_front(&mut self) -> Option<UnresolvedLoss> {
+        if self.len == 0 {
+            return None;
+        }
+        let item = self.slots[0].take();
+        for i in 1..self.len {
+            self.slots[i - 1] = self.slots[i].take();
+        }
+        self.len -= 1;
+        item
+    }
 }
 
 /// Inline resumable-backlog state carried by [`ShadowRuntime`] (fixed-size, zero heap alloc).
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct ShadowBacklogState {
     pending_insertion: Option<PendingInsertion>,
-    deferred_staging_loss: Option<DeferredStagingLoss>,
+    pub(super) unresolved_losses: UnresolvedLossQueue,
     staging_max_kept_key: Option<(Instant, u8, u64)>,
     tap_max_kept_key: Option<(Instant, u8, u64)>,
     current_release_epoch: u64,
@@ -110,15 +204,28 @@ pub(super) struct ShadowBacklogState {
 
 impl ShadowBacklogState {
     #[inline]
+    pub(super) fn from_retired(unresolved_losses: UnresolvedLossQueue) -> Self {
+        Self {
+            unresolved_losses,
+            ..Default::default()
+        }
+    }
+
+    #[inline]
     pub(super) fn has_pending_insertion(&self) -> bool {
         self.pending_insertion.is_some()
+    }
+
+    #[inline]
+    pub(super) fn has_unresolved_loss(&self) -> bool {
+        !self.unresolved_losses.is_empty()
     }
 
     /// Reset transient backlog cursors on driver remount while preserving `session_discarded`.
     #[inline]
     pub(super) fn reset_for_remount(&mut self) {
         self.pending_insertion = None;
-        self.deferred_staging_loss = None;
+        self.unresolved_losses.clear();
         self.staging_max_kept_key = None;
         self.tap_max_kept_key = None;
         self.oldest_outstanding_release = None;
@@ -127,7 +234,7 @@ impl ShadowBacklogState {
     #[inline]
     fn clear_active_metadata(&mut self) {
         self.pending_insertion = None;
-        self.deferred_staging_loss = None;
+        self.unresolved_losses.clear();
         self.staging_max_kept_key = None;
         self.tap_max_kept_key = None;
         self.oldest_outstanding_release = None;
@@ -180,12 +287,19 @@ impl ShadowRuntime {
             .saturating_add(driver_staged_len)
     }
 
-    /// N4 predicate: reduction may start or continue strictly when driver staging and tap lanes
-    /// are both empty and no insertion is in progress.
+    /// True while one or more lane loss boundaries are waiting to be resolved against `pending_inputs`.
+    #[inline]
+    pub fn has_unresolved_loss(&self) -> bool {
+        self.backlog.has_unresolved_loss()
+    }
+
+    /// N4 + M2 predicate: reduction may start or continue strictly when driver staging and tap lanes
+    /// are both empty, no insertion is in progress, and no unresolved loss boundary remains.
     #[inline]
     pub fn can_reduce_pending(&self, drv: Option<&(dyn ArmDriver + '_)>) -> bool {
         self.is_enabled()
             && !self.backlog.has_pending_insertion()
+            && !self.backlog.has_unresolved_loss()
             && self
                 .inner
                 .as_ref()
@@ -244,19 +358,11 @@ impl ShadowRuntime {
                 });
             }
         }
-        self.flush_deferred_lane_losses_after_insertion();
+        self.queue_tap_loss_if_empty();
     }
 
     #[inline]
-    fn flush_deferred_lane_losses_after_insertion(&mut self) {
-        if let Some(loss) = self.backlog.deferred_staging_loss.take() {
-            self.record_external_staging_loss_at(loss.dropped, loss.boundary);
-        }
-        self.finalize_tap_loss_if_empty();
-    }
-
-    #[inline]
-    fn finalize_tap_loss_if_empty(&mut self) {
+    fn queue_tap_loss_if_empty(&mut self) {
         let loss = self
             .inner
             .as_mut()
@@ -273,9 +379,122 @@ impl ShadowRuntime {
                     LossBoundary::AfterKey,
                 )
             };
-            self.record_external_staging_loss_at(dropped, boundary);
+            self.backlog.unresolved_losses.push(dropped, boundary);
         } else if self.inner.as_ref().is_some_and(|i| i.tap_buf.is_empty()) {
             self.backlog.tap_max_kept_key = None;
+        }
+    }
+
+    /// Resolve one unit of the head [`UnresolvedLoss`] against `pending_inputs` (1 slot per unit,
+    /// clock-checked by caller before every unit; never scans the whole ring in one unit).
+    /// Returns `true` when the head loss entry was resolved and published.
+    fn step_unresolved_loss_unit(&mut self) -> bool {
+        if !self.is_enabled() {
+            self.backlog.unresolved_losses.clear();
+            return true;
+        }
+        let Some(head) = self.backlog.unresolved_losses.front_mut() else {
+            return true;
+        };
+        let dropped = head.dropped;
+        let boundary = head.boundary;
+        let scan_offset = head.scan_offset;
+        let fallback_opt = head.fallback_seq;
+
+        let fallback = match fallback_opt {
+            Some(s) => s,
+            None => {
+                let first_lost = self.alloc_seq();
+                self.next_input_seq = self
+                    .next_input_seq
+                    .saturating_add(dropped.saturating_sub(1));
+                self.overflow
+                    .last_allocated_seq
+                    .fetch_max(self.next_input_seq.saturating_sub(1), Ordering::Release);
+                if let Some(h) = self.backlog.unresolved_losses.front_mut() {
+                    h.fallback_seq = Some(first_lost);
+                }
+                first_lost
+            }
+        };
+
+        let pending_len = self.pending_len;
+        if pending_len == 0 {
+            self.overflow.record_staging_loss(fallback, dropped);
+            let _ = self.backlog.unresolved_losses.pop_front();
+            return true;
+        }
+        match boundary {
+            LossBoundary::AtFallbackSeq => {
+                self.overflow.record_staging_loss(fallback, dropped);
+                let _ = self.backlog.unresolved_losses.pop_front();
+                true
+            }
+            LossBoundary::ConservativeEarliestPending => {
+                let cutoff = self
+                    .inner
+                    .as_ref()
+                    .and_then(|i| i.pending_inputs[self.pending_head])
+                    .map_or(fallback, |item| item.seq.min(fallback));
+                self.overflow.record_staging_loss(cutoff, dropped);
+                let _ = self.backlog.unresolved_losses.pop_front();
+                true
+            }
+            LossBoundary::AtOrAfterInstant(_)
+            | LossBoundary::AtOrAfterKey(_)
+            | LossBoundary::AfterKey(_) => {
+                if scan_offset >= pending_len {
+                    self.overflow.record_staging_loss(fallback, dropped);
+                    let _ = self.backlog.unresolved_losses.pop_front();
+                    return true;
+                }
+                let matched_seq = self.inner.as_ref().and_then(|inner| {
+                    let cap = inner.pending_inputs.len();
+                    let idx = (self.pending_head + scan_offset) % cap;
+                    inner.pending_inputs[idx].and_then(|item| {
+                        let hit = match boundary {
+                            LossBoundary::AtOrAfterInstant(ts) => item.edge_instant >= ts,
+                            LossBoundary::AtOrAfterKey(k) => {
+                                (item.edge_instant, item.order_rank, item.order_seq) >= k
+                            }
+                            LossBoundary::AfterKey(k) => {
+                                (item.edge_instant, item.order_rank, item.order_seq) > k
+                            }
+                            _ => false,
+                        };
+                        hit.then_some(item.seq.min(fallback))
+                    })
+                });
+                if let Some(cutoff) = matched_seq {
+                    self.overflow.record_staging_loss(cutoff, dropped);
+                    let _ = self.backlog.unresolved_losses.pop_front();
+                    true
+                } else {
+                    let next_off = scan_offset + 1;
+                    if next_off >= pending_len {
+                        self.overflow.record_staging_loss(fallback, dropped);
+                        let _ = self.backlog.unresolved_losses.pop_front();
+                        true
+                    } else {
+                        if let Some(h) = self.backlog.unresolved_losses.front_mut() {
+                            h.scan_offset = next_off;
+                        }
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    /// Resolve all queued [`UnresolvedLoss`] entries synchronously (used by unbounded lifecycle
+    /// flushes strictly AFTER `finish_pending_insertion` and `commit_release_tap_buffer`).
+    pub(super) fn resolve_all_unresolved_losses(&mut self) {
+        if !self.is_enabled() {
+            return;
+        }
+        self.finish_pending_insertion();
+        while !self.backlog.unresolved_losses.is_empty() {
+            let _ = self.step_unresolved_loss_unit();
         }
     }
 
@@ -300,6 +519,7 @@ impl ShadowRuntime {
             !self.backlog.has_pending_insertion(),
             "caller must finish or step active PendingInsertion before admitting another record"
         );
+        self.backlog.unresolved_losses.reset_scan_cursor();
         let seq = self.alloc_seq();
         let Some(ref mut inner) = self.inner else {
             return true;
@@ -401,7 +621,7 @@ impl ShadowRuntime {
                     kind: ins.kind,
                     attribution: ins.attribution,
                 });
-                self.flush_deferred_lane_losses_after_insertion();
+                self.queue_tap_loss_if_empty();
                 true
             }
         }
@@ -489,7 +709,8 @@ impl ShadowRuntime {
             );
             _count += 1;
         }
-        self.finalize_tap_loss_if_empty();
+        self.queue_tap_loss_if_empty();
+        self.resolve_all_unresolved_losses();
         crate::rt_core::probe::mark!(tap_commit, _probe_tap_t0, _count);
     }
 
@@ -639,7 +860,6 @@ impl ShadowRuntime {
                 self.overflow.reset_drain_loss_boundary();
                 let mut one = [None; 1];
                 let drain = d.shadow_mut().drain_shadow_observations(&mut one);
-                let mut completed = true;
                 if drain.copied == 1 {
                     if let Some(obs) = one[0].take() {
                         debug_assert!(
@@ -667,7 +887,7 @@ impl ShadowRuntime {
                         } else {
                             DispatchAttribution::PerAxis
                         };
-                        completed = self.admit_ordered_input_incremental(
+                        let completed = self.admit_ordered_input_incremental(
                             edge_ts,
                             ORDER_RANK_NORMAL,
                             order_seq,
@@ -687,14 +907,8 @@ impl ShadowRuntime {
                         let boundary = ov_boundary.unwrap_or_else(|| {
                             max_kept_key.map_or(LossBoundary::AtFallbackSeq, LossBoundary::AfterKey)
                         });
-                        if completed {
-                            self.record_external_staging_loss_at(drain.dropped, boundary);
-                        } else {
-                            self.backlog.deferred_staging_loss = Some(DeferredStagingLoss {
-                                dropped: drain.dropped,
-                                boundary,
-                            });
-                        }
+                        // M2: keep loss unresolved until both driver staging and tap lanes merge.
+                        self.backlog.unresolved_losses.push(drain.dropped, boundary);
                     }
                 }
                 progress.units_used += 1;
@@ -728,16 +942,25 @@ impl ShadowRuntime {
                     progress.tap_records_admitted += 1;
                     if completed {
                         progress.insertions_completed += 1;
-                        self.finalize_tap_loss_if_empty();
+                        self.queue_tap_loss_if_empty();
                     }
                 } else {
-                    self.finalize_tap_loss_if_empty();
+                    self.queue_tap_loss_if_empty();
                 }
                 progress.units_used += 1;
                 continue;
             }
 
-            // Priority 4: Reduce strictly once both lanes are empty and no insertion is active (N4).
+            // Priority 4 (M2): Both lanes are empty and no insertion is active — resolve queued
+            // loss boundaries 1 pending slot per unit (clock-checked before every unit).
+            if self.backlog.has_unresolved_loss() {
+                let _ = self.step_unresolved_loss_unit();
+                progress.units_used += 1;
+                continue;
+            }
+
+            // Priority 5: Reduce strictly once both lanes are empty, no insertion is active, and
+            // all queued loss boundaries have been resolved (N4 + M2).
             if !self.can_reduce_pending(drv.as_deref()) || self.pending_len == 0 {
                 if self.pending_len == 0
                     && !self.backlog.has_pending_insertion()
@@ -769,6 +992,7 @@ impl ShadowRuntime {
         if progress.units_used >= max_units && !progress.stopped_by_deadline {
             let still_has_work = self.pending_len > 0
                 || self.backlog.has_pending_insertion()
+                || self.backlog.has_unresolved_loss()
                 || self
                     .inner
                     .as_ref()

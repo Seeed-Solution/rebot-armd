@@ -167,6 +167,12 @@ impl ShadowOverflowAtomics {
         self.pending_loss_min_ns.fetch_min(delta, Ordering::AcqRel);
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    pub fn test_note_drain_loss_instant(&self, ts: Instant) {
+        self.note_drain_loss_instant(ts);
+    }
+
     #[inline]
     pub(super) fn note_drain_loss_unknown_order(&self) {
         self.pending_loss_unknown_order.store(true, Ordering::Release);
