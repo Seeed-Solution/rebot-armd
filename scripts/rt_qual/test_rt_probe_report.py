@@ -36,13 +36,30 @@ def _make_record(
     overrun_skipped: int = 0,
     next_wake_skipped: int = 0,
     repeated_hold: bool = False,
+    skip_reason_bits: int = 0,
+    slot_done_offset_ns: int | None = None,
+    shadow_capture_ns: int = 0,
+    shadow_capture_calls: int = 0,
+    shadow_capture_items: int = 0,
+    shadow_fifo_depth: int = 0,
+    shadow_tap_depth: int = 0,
+    shadow_tap_dropped_total: int = 0,
+    shadow_staging_overflow_events_total: int = 0,
+    shadow_staging_dropped_total: int = 0,
+    shadow_driver_staging_dropped_total: int = 0,
+    shadow_ring_overflow_events_total: int = 0,
+    shadow_interval_unverifiable: bool = False,
+    shadow_loss_records_delta: int = 0,
+    shadow_loss_events_delta: int = 0,
 ) -> dict:
+    eff_skip_bits = skip_reason_bits | (rep.SKIP_FEETECH_SHUTDOWN_PROOF if feetech_shutdown_proof else 0)
+    eff_slot_done = slot_offset_ns if slot_done_offset_ns is None else slot_done_offset_ns
     return {
         "session_id": session_id,
         "release_seq": seq,
         "period_ns": period_ns,
         "event_class": event_class,
-        "skip_reason_bits": rep.SKIP_FEETECH_SHUTDOWN_PROOF if feetech_shutdown_proof else 0,
+        "skip_reason_bits": eff_skip_bits,
         "tx_flags": tx_flags,
         "repeated_hold": repeated_hold,
         "feetech_shutdown_proof": feetech_shutdown_proof,
@@ -56,7 +73,7 @@ def _make_record(
         "t_driver_tail_enter_ns": 0,
         "t_driver_tail_done_ns": 0,
         "t_slot_enter_ns": wake_ns + slot_offset_ns,
-        "t_slot_done_ns": wake_ns + slot_offset_ns,
+        "t_slot_done_ns": wake_ns + eff_slot_done,
         "t_release_end_ns": wake_ns + end_offset_ns,
         "t_next_planned_ns": wake_ns + next_planned_offset_ns,
         "t_next_wake_ns": (wake_ns + next_wake_offset_ns) if next_wake_offset_ns else 0,
@@ -76,6 +93,19 @@ def _make_record(
         "shadow_reducer_items": reducer_items,
         "shadow_reducer_max_item_ns": reducer_max_item_ns,
         "shadow_total_cpu_ns": reducer_ns,
+        "shadow_capture_ns": shadow_capture_ns,
+        "shadow_capture_calls": shadow_capture_calls,
+        "shadow_capture_items": shadow_capture_items,
+        "shadow_fifo_depth": shadow_fifo_depth,
+        "shadow_tap_depth": shadow_tap_depth,
+        "shadow_tap_dropped_total": shadow_tap_dropped_total,
+        "shadow_staging_overflow_events_total": shadow_staging_overflow_events_total,
+        "shadow_staging_dropped_total": shadow_staging_dropped_total,
+        "shadow_driver_staging_dropped_total": shadow_driver_staging_dropped_total,
+        "shadow_ring_overflow_events_total": shadow_ring_overflow_events_total,
+        "shadow_interval_unverifiable": shadow_interval_unverifiable,
+        "shadow_loss_records_delta": shadow_loss_records_delta,
+        "shadow_loss_events_delta": shadow_loss_events_delta,
     }
 
 
@@ -419,11 +449,215 @@ def test_qualification_gate_zeros_budget_on_every_invalid_condition() -> None:
             assert out["candidate_budgets"]["stop"]["max_atomic_unit_us"] is None
 
 
+def test_shadow_capture_steady_hold_throughput_and_estop_overflow_baseline() -> None:
+    """PR4a-2 step 1: per-class shadow_capture, steady-hold slack/throughput, and E-stop overflow baseline."""
+    recs = [
+        _make_record(
+            1,
+            "periodic",
+            shadow_ran=True,
+            slot_offset_ns=4_000_000,
+            slot_done_offset_ns=4_500_000,
+            end_offset_ns=5_000_000,
+            reducer_items=10,
+            reducer_ns=400_000,
+            reducer_max_item_ns=80_000,
+            shadow_capture_ns=15_000,
+            shadow_capture_calls=2,
+            shadow_capture_items=6,
+        ),
+        _make_record(
+            2,
+            "stop",
+            urgent_offset_ns=100_000,
+            tx_offset_ns=1_000_000,
+            slot_offset_ns=5_000_000,
+            end_offset_ns=6_000_000,
+            shadow_capture_ns=22_000,
+            shadow_capture_calls=3,
+            shadow_capture_items=7,
+        ),
+        _make_record(
+            3,
+            "stop_lease_loss",
+            urgent_offset_ns=100_000,
+            tx_offset_ns=1_200_000,
+            slot_offset_ns=5_200_000,
+            end_offset_ns=6_200_000,
+            shadow_capture_ns=30_000,
+            shadow_capture_calls=3,
+            shadow_capture_items=8,
+        ),
+        _make_record(
+            4,
+            "estop",
+            urgent_offset_ns=100_000,
+            tx_offset_ns=1_100_000,
+            slot_offset_ns=5_100_000,
+            end_offset_ns=6_100_000,
+            skip_reason_bits=rep.SKIP_ESTOP_LATCHED,
+            shadow_capture_ns=28_000,
+            shadow_capture_calls=2,
+            shadow_capture_items=6,
+            shadow_fifo_depth=12,
+            shadow_tap_depth=64,
+        ),
+        _make_record(
+            5,
+            "estop_hold",
+            repeated_hold=True,
+            skip_reason_bits=rep.SKIP_ESTOP_LATCHED,
+            slot_offset_ns=3_000_000,
+            end_offset_ns=3_500_000,
+            shadow_capture_ns=18_000,
+            shadow_capture_calls=2,
+            shadow_capture_items=6,
+            shadow_fifo_depth=13,
+            shadow_tap_depth=64,
+            shadow_tap_dropped_total=6,
+            shadow_loss_records_delta=6,
+            shadow_loss_events_delta=1,
+        ),
+        _make_record(
+            6,
+            "estop_hold",
+            repeated_hold=True,
+            skip_reason_bits=rep.SKIP_ESTOP_LATCHED,
+            slot_offset_ns=3_000_000,
+            end_offset_ns=3_600_000,
+            shadow_capture_ns=24_000,
+            shadow_capture_calls=2,
+            shadow_capture_items=6,
+            shadow_fifo_depth=1024,
+            shadow_tap_depth=64,
+            shadow_tap_dropped_total=12,
+            shadow_staging_overflow_events_total=1,
+            shadow_staging_dropped_total=1,
+            shadow_interval_unverifiable=True,
+            shadow_loss_records_delta=7,
+            shadow_loss_events_delta=2,
+        ),
+        _make_record(
+            7,
+            "safe_hold",
+            slot_offset_ns=4_000_000,
+            slot_done_offset_ns=4_400_000,
+            end_offset_ns=5_000_000,
+            shadow_ran=True,
+            reducer_items=8,
+            reducer_ns=320_000,
+            reducer_max_item_ns=70_000,
+            shadow_capture_ns=40_000,
+            shadow_capture_calls=4,
+            shadow_capture_items=8,
+        ),
+        _make_record(
+            8,
+            "safe_hold_hold",
+            repeated_hold=True,
+            slot_offset_ns=4_000_000,
+            slot_done_offset_ns=4_500_000,
+            end_offset_ns=5_500_000,
+            shadow_ran=True,
+            reducer_items=12,
+            reducer_ns=420_000,
+            reducer_max_item_ns=60_000,
+            shadow_capture_ns=12_000,
+            shadow_capture_calls=3,
+            shadow_capture_items=5,
+        ),
+        _make_record(
+            9,
+            "safe_hold_post_exit",
+            repeated_hold=True,
+            slot_offset_ns=4_000_000,
+            slot_done_offset_ns=4_250_000,
+            end_offset_ns=5_250_000,
+            shadow_ran=True,
+            reducer_items=10,
+            reducer_ns=200_000,
+            reducer_max_item_ns=50_000,
+            shadow_capture_ns=10_000,
+            shadow_capture_calls=3,
+            shadow_capture_items=4,
+        ),
+    ]
+    meta = {"type": "meta", "enabled": True, "session_id": 1, "drops": 0, "store_evicted": 0}
+    boundary = [
+        {
+            "run_id": "step1-dry",
+            "load_tag": "vision",
+            "session_id": 1,
+            "block_id": 0,
+            "probe_enabled": True,
+            "expected_on_blocks": [0],
+            "seq_start": 1,
+            "seq_end": 9,
+        }
+    ]
+    out = rep.analyze_runs(
+        [("dry-run.jsonl", meta, boundary, recs)],
+        required_loads=("vision",),
+        min_stops=1,
+    )
+    assert out["valid"] is True, out
+
+    # Per-class shadow_capture summaries
+    assert out["classes"]["periodic"]["shadow_capture_us"]["p50"] == 15.0
+    assert out["classes"]["stop"]["shadow_capture_us"]["max"] == 22.0
+    assert out["classes"]["stop_lease_loss"]["shadow_capture_us"]["max"] == 30.0
+    assert out["classes"]["estop"]["shadow_capture_us"]["max"] == 28.0
+    assert out["classes"]["estop_hold"]["shadow_capture_us"] == {
+        "count": 2,
+        "p50": 18.0,
+        "p95": 24.0,
+        "p99": 24.0,
+        "max": 24.0,
+    }
+    assert out["classes"]["safe_hold"]["shadow_capture_us"]["max"] == 40.0
+    assert out["classes"]["safe_hold_hold"]["shadow_capture_us"]["max"] == 12.0
+    assert out["classes"]["safe_hold_post_exit"]["shadow_capture_us"]["max"] == 10.0
+
+    # Steady-hold slack & shadow-work throughput
+    sh_main = out["steady_hold"]["safe_hold_hold"]
+    assert sh_main["count"] == 1
+    assert sh_main["slack_us"]["min"] == 14500.0
+    assert sh_main["shadow_throughput"]["shadow_ran_count"] == 1
+    assert sh_main["shadow_throughput"]["reducer_items_total"] == 12
+    assert sh_main["shadow_throughput"]["slot_wall_us"]["p50"] == 500.0
+    assert sh_main["shadow_throughput"]["aggregate_items_per_ms"] == 24.0
+
+    sh_post = out["steady_hold"]["safe_hold_post_exit"]
+    assert sh_post["count"] == 1
+    assert sh_post["slack_us"]["min"] == 14750.0
+    assert sh_post["shadow_throughput"]["aggregate_items_per_ms"] == 40.0
+
+    # E-stop latched overflow baseline (includes seq 4 estop with SKIP_ESTOP_LATCHED + seq 5..6 estop_hold)
+    eb = out["estop_latched_overflow_baseline"]
+    assert eb["estop_latched_releases"] == 3
+    assert eb["releases_with_loss"] == 2
+    assert eb["loss_records_delta_total"] == 13
+    assert eb["loss_events_delta_total"] == 3
+    assert eb["max_fifo_depth"] == 1024
+    assert eb["max_tap_depth"] == 64
+    assert eb["max_tap_dropped_total"] == 12
+    assert eb["max_staging_dropped_total"] == 1
+    assert eb["interval_unverifiable_observed"] is True
+    assert eb["evidence_lost_while_estop_latched"] is True
+
+    text = rep.format_text(out)
+    assert "Shadow Capture Cost per Event Class (us):" in text
+    assert "Steady-Hold Slack & Shadow Throughput:" in text
+    assert "E-stop Latched Overflow Baseline (1.6.6):" in text
+    assert "safe_hold_post_exit" in text
+
+
 def run_all() -> None:
     test_r2_counterexample_single_stop_arbitrary_tag_and_seq_gap_is_invalid()
     test_qualified_matrix_default_300_stops_and_budget_formula()
     test_qualification_gate_zeros_budget_on_every_invalid_condition()
-    print("rt_probe_report.py unit tests PASSED (3/3)")
+    test_shadow_capture_steady_hold_throughput_and_estop_overflow_baseline()
+    print("rt_probe_report.py unit tests PASSED (4/4)")
 
 
 if __name__ == "__main__":

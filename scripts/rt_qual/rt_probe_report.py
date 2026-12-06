@@ -37,6 +37,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+SKIP_ESTOP_LATCHED = 1 << 8
 SKIP_FEETECH_SHUTDOWN_PROOF = 1 << 12
 TX_MISSING = 1 << 1
 TX_REFUSED = 1 << 2
@@ -47,7 +48,8 @@ DEFAULT_REQUIRED_LOADS = ("vision", "vision+policy_shadow")
 DEFAULT_MIN_STOPS = 300
 STOP_CLASSES = ("stop", "stop_lease_loss", "estop", "urgent", "safe_hold")
 URGENT_ACCEPT_REQUIRED_CLASSES = frozenset(("stop", "stop_lease_loss", "estop"))
-HOLD_CLASSES = ("stop_hold", "stop_lease_loss_hold", "estop_hold", "safe_hold_hold")
+HOLD_CLASSES = ("stop_hold", "stop_lease_loss_hold", "estop_hold", "safe_hold_hold", "safe_hold_post_exit")
+STEADY_HOLD_CLASSES = ("estop_hold", "safe_hold_hold", "safe_hold_post_exit")
 ALL_CLASSES = ("periodic",) + STOP_CLASSES + HOLD_CLASSES
 
 
@@ -299,6 +301,7 @@ def analyze_runs(
     stops_by_load: dict[str, int] = defaultdict(int)
 
     by_class: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    estop_latched_recs: list[dict[str, Any]] = []
     per_run_d_slack_min_ns: dict[str, list[int]] = defaultdict(list)
 
     # Shadow cost accumulators across normal releases
@@ -412,6 +415,9 @@ def analyze_runs(
 
             ev_class = str(rec.get("event_class") or "periodic")
             by_class[ev_class].append(rec)
+            skip_bits = int(rec.get("skip_reason_bits") or 0)
+            if ev_class == "estop_hold" or (skip_bits & SKIP_ESTOP_LATCHED) != 0:
+                estop_latched_recs.append(rec)
             if ev_class == "stop" and load_tag is not None:
                 stops_by_load[load_tag] += 1
 
@@ -504,6 +510,58 @@ def analyze_runs(
     class_reports: dict[str, Any] = {}
     budgets: dict[str, Any] = {}
 
+    def _overflow_summary(recs_list: list[dict[str, Any]]) -> dict[str, Any]:
+        releases_with_loss = 0
+        loss_records_delta_total = 0
+        loss_events_delta_total = 0
+        max_fifo_depth = 0
+        max_tap_depth = 0
+        max_tap_dropped_total = 0
+        max_staging_overflow_events_total = 0
+        max_staging_dropped_total = 0
+        max_driver_staging_dropped_total = 0
+        max_ring_overflow_events_total = 0
+        interval_unverifiable_observed = False
+
+        for r in recs_list:
+            ld_rec = int(r.get("shadow_loss_records_delta") or 0)
+            ld_ev = int(r.get("shadow_loss_events_delta") or 0)
+            if ld_rec > 0 or ld_ev > 0:
+                releases_with_loss += 1
+            loss_records_delta_total += ld_rec
+            loss_events_delta_total += ld_ev
+            max_fifo_depth = max(max_fifo_depth, int(r.get("shadow_fifo_depth") or 0))
+            max_tap_depth = max(max_tap_depth, int(r.get("shadow_tap_depth") or 0))
+            max_tap_dropped_total = max(max_tap_dropped_total, int(r.get("shadow_tap_dropped_total") or 0))
+            max_staging_overflow_events_total = max(
+                max_staging_overflow_events_total, int(r.get("shadow_staging_overflow_events_total") or 0)
+            )
+            max_staging_dropped_total = max(
+                max_staging_dropped_total, int(r.get("shadow_staging_dropped_total") or 0)
+            )
+            max_driver_staging_dropped_total = max(
+                max_driver_staging_dropped_total, int(r.get("shadow_driver_staging_dropped_total") or 0)
+            )
+            max_ring_overflow_events_total = max(
+                max_ring_overflow_events_total, int(r.get("shadow_ring_overflow_events_total") or 0)
+            )
+            if r.get("shadow_interval_unverifiable"):
+                interval_unverifiable_observed = True
+
+        return {
+            "releases_with_loss": releases_with_loss,
+            "loss_records_delta_total": loss_records_delta_total,
+            "loss_events_delta_total": loss_events_delta_total,
+            "max_fifo_depth": max_fifo_depth,
+            "max_tap_depth": max_tap_depth,
+            "max_tap_dropped_total": max_tap_dropped_total,
+            "max_staging_overflow_events_total": max_staging_overflow_events_total,
+            "max_staging_dropped_total": max_staging_dropped_total,
+            "max_driver_staging_dropped_total": max_driver_staging_dropped_total,
+            "max_ring_overflow_events_total": max_ring_overflow_events_total,
+            "interval_unverifiable_observed": interval_unverifiable_observed,
+        }
+
     for ev_class in ALL_CLASSES:
         recs = by_class.get(ev_class, [])
         urgent_to_tx_us: list[float] = []
@@ -512,6 +570,21 @@ def analyze_runs(
         signed_slack_us: list[float] = []
         d_slack_us: list[float] = []
         next_wake_late_us: list[float] = []
+        capture_us: list[float] = []
+        capture_per_item_us: list[float] = []
+        capture_calls_total = 0
+        capture_items_total = 0
+        cls_shadow_ran_count = 0
+        cls_reducer_items_total = 0
+        cls_reducer_items_per_tick: list[float] = []
+        cls_slot_wall_us: list[float] = []
+        cls_slot_wall_ns_total = 0
+        cls_reducer_wall_us: list[float] = []
+        cls_reducer_cpu_us: list[float] = []
+        cls_reducer_max_item_us: list[float] = []
+        cls_items_per_ms: list[float] = []
+        cls_q_before: list[float] = []
+        cls_q_after: list[float] = []
         repeated_hold_count = 0
         tx_missing_count = 0
         tx_refused_count = 0
@@ -530,6 +603,7 @@ def analyze_runs(
             t_urg = int(r.get("t_urgent_accepted_ns") or 0)
             t_tx = int(r.get("t_last_tx_done_ns") or 0)
             t_slot = int(r.get("t_slot_enter_ns") or 0)
+            t_slot_done = int(r.get("t_slot_done_ns") or 0)
             t_end = int(r.get("t_release_end_ns") or 0)
             t_next = int(r.get("t_next_planned_ns") or 0)
             t_nwake = int(r.get("t_next_wake_ns") or 0)
@@ -549,6 +623,43 @@ def analyze_runs(
                 next_wake_late_us.append(max(0, t_nwake - t_next) / 1000.0)
             skipped_after_total += int(r.get("overrun_skipped") or 0) + int(r.get("next_wake_skipped") or 0)
 
+            cap_ns = int(r.get("shadow_capture_ns") or 0)
+            cap_calls = int(r.get("shadow_capture_calls") or 0)
+            cap_items = int(r.get("shadow_capture_items") or 0)
+            capture_calls_total += cap_calls
+            capture_items_total += cap_items
+            if cap_calls > 0 or cap_ns > 0:
+                capture_us.append(cap_ns / 1000.0)
+                if cap_items > 0:
+                    capture_per_item_us.append((cap_ns / cap_items) / 1000.0)
+
+            cls_q_before.append(float(int(r.get("shadow_queue_depth_before") or 0)))
+            cls_q_after.append(float(int(r.get("shadow_queue_depth_after") or 0)))
+            if r.get("shadow_ran"):
+                cls_shadow_ran_count += 1
+                rd_n = int(r.get("shadow_reducer_items") or 0)
+                rd_ns = int(r.get("shadow_reducer_ns") or 0)
+                rd_cpu = int(r.get("shadow_reducer_cpu_ns") or 0)
+                rd_max = int(r.get("shadow_reducer_max_item_ns") or 0)
+                cls_reducer_items_total += rd_n
+                cls_reducer_items_per_tick.append(float(rd_n))
+                cls_reducer_wall_us.append(rd_ns / 1000.0)
+                cls_reducer_cpu_us.append(rd_cpu / 1000.0)
+                if rd_max > 0:
+                    cls_reducer_max_item_us.append(rd_max / 1000.0)
+                slot_wall_ns = (t_slot_done - t_slot) if (t_slot > 0 and t_slot_done >= t_slot) else 0
+                if slot_wall_ns > 0:
+                    cls_slot_wall_us.append(slot_wall_ns / 1000.0)
+                    cls_slot_wall_ns_total += slot_wall_ns
+                    if rd_n > 0:
+                        cls_items_per_ms.append(rd_n / (slot_wall_ns / 1_000_000.0))
+
+        agg_items_per_ms = (
+            round(cls_reducer_items_total / (cls_slot_wall_ns_total / 1_000_000.0), 3)
+            if (cls_slot_wall_ns_total > 0 and cls_reducer_items_total > 0)
+            else None
+        )
+
         class_reports[ev_class] = {
             "count": len(recs),
             "sufficient_p99_samples": len(recs) >= min_stops,
@@ -562,6 +673,24 @@ def analyze_runs(
             "slack_us": slack_summary(signed_slack_us),
             "d_minus_end_us": slack_summary(d_slack_us),
             "next_wake_lateness_us": latency_summary(next_wake_late_us),
+            "shadow_capture_us": latency_summary(capture_us),
+            "shadow_capture_calls_total": capture_calls_total,
+            "shadow_capture_items_total": capture_items_total,
+            "shadow_capture_per_item_us": latency_summary(capture_per_item_us),
+            "shadow_throughput": {
+                "shadow_ran_count": cls_shadow_ran_count,
+                "reducer_items_total": cls_reducer_items_total,
+                "reducer_items_per_tick": latency_summary(cls_reducer_items_per_tick),
+                "slot_wall_us": latency_summary(cls_slot_wall_us),
+                "reducer_wall_us": latency_summary(cls_reducer_wall_us),
+                "reducer_cpu_us": latency_summary(cls_reducer_cpu_us),
+                "reducer_max_item_us": latency_summary(cls_reducer_max_item_us),
+                "items_per_ms": latency_summary(cls_items_per_ms),
+                "aggregate_items_per_ms": agg_items_per_ms,
+                "queue_depth_before": latency_summary(cls_q_before),
+                "queue_depth_after": latency_summary(cls_q_after),
+            },
+            "shadow_overflow": _overflow_summary(recs),
         }
 
         if ev_class in STOP_CLASSES:
@@ -597,6 +726,28 @@ def analyze_runs(
                 "budget_units": int(units),
             }
 
+    steady_hold: dict[str, Any] = {
+        cls: {
+            "count": class_reports[cls]["count"],
+            "slack_us": class_reports[cls]["slack_us"],
+            "d_minus_end_us": class_reports[cls]["d_minus_end_us"],
+            "shadow_capture_us": class_reports[cls]["shadow_capture_us"],
+            "shadow_throughput": class_reports[cls]["shadow_throughput"],
+            "shadow_overflow": class_reports[cls]["shadow_overflow"],
+        }
+        for cls in STEADY_HOLD_CLASSES
+    }
+    estop_ov = _overflow_summary(estop_latched_recs)
+    estop_latched_overflow_baseline = {
+        "estop_latched_releases": len(estop_latched_recs),
+        **estop_ov,
+        "evidence_lost_while_estop_latched": bool(
+            estop_ov["loss_records_delta_total"] > 0
+            or estop_ov["loss_events_delta_total"] > 0
+            or estop_ov["max_tap_dropped_total"] > 0
+        ),
+    }
+
     reducer_max_item_us = [v / 1000.0 for v in reducer_max_item_ns_values]
     return {
         "valid": valid,
@@ -620,6 +771,8 @@ def analyze_runs(
         "overrun_skips_total": overrun_skips_total,
         "next_wake_skips_total": next_wake_skips_total,
         "classes": class_reports,
+        "steady_hold": steady_hold,
+        "estop_latched_overflow_baseline": estop_latched_overflow_baseline,
         "shadow_costs_us": {
             "normal_shadow_releases": shadow_runs,
             "staging_drain_total": latency_summary(staging_total_us),
@@ -672,6 +825,50 @@ def format_text(report: dict[str, Any]) -> str:
     for key in ("staging_drain_per_item", "tap_commit_per_item", "latch_scan_per_item", "reducer_per_item", "reducer_max_item", "combined_per_item"):
         s = sc[key]
         lines.append(f"  {key:24s} n={s['count']:5d} p50={s['p50']} p95={s['p95']} p99={s['p99']} max={s['max']}")
+    lines.append("")
+    lines.append("Shadow Capture Cost per Event Class (us):")
+    for cls in ALL_CLASSES:
+        c = report["classes"][cls]
+        if c["count"] == 0:
+            continue
+        cap = c["shadow_capture_us"]
+        lines.append(
+            f"  {cls:20s} n={cap['count']:5d}/{c['count']:5d} calls={c['shadow_capture_calls_total']:6d} "
+            f"items={c['shadow_capture_items_total']:6d} | "
+            f"p50={cap['p50']} p99={cap['p99']} max={cap['max']}"
+        )
+    lines.append("")
+    lines.append("Steady-Hold Slack & Shadow Throughput:")
+    for cls in STEADY_HOLD_CLASSES:
+        sh = report["steady_hold"][cls]
+        if sh["count"] == 0:
+            continue
+        slk = sh["slack_us"]
+        dslk = sh["d_minus_end_us"]
+        tp = sh["shadow_throughput"]
+        ov = sh["shadow_overflow"]
+        ipt = tp["reducer_items_per_tick"]
+        sw = tp["slot_wall_us"]
+        lines.append(
+            f"  {cls:20s} n={sh['count']:5d} shadow_ran={tp['shadow_ran_count']:5d} | "
+            f"slack min={slk['min']} p50={slk['p50']} D-end min={dslk['min']} | "
+            f"items/tick p50={ipt['p50']} p99={ipt['p99']} max={ipt['max']} "
+            f"slot_us p50={sw['p50']} p99={sw['p99']} max={sw['max']} "
+            f"agg_items/ms={tp['aggregate_items_per_ms']} | "
+            f"loss_recs={ov['loss_records_delta_total']} loss_ev={ov['loss_events_delta_total']}"
+        )
+    eb = report["estop_latched_overflow_baseline"]
+    lines.append("")
+    lines.append(
+        "E-stop Latched Overflow Baseline (1.6.6): "
+        f"n={eb['estop_latched_releases']} evidence_lost={eb['evidence_lost_while_estop_latched']} "
+        f"releases_with_loss={eb['releases_with_loss']} loss_recs={eb['loss_records_delta_total']} "
+        f"loss_ev={eb['loss_events_delta_total']} max_fifo={eb['max_fifo_depth']} "
+        f"max_tap={eb['max_tap_depth']} max_tap_drop={eb['max_tap_dropped_total']} "
+        f"max_staging_drop={eb['max_staging_dropped_total']} "
+        f"max_drv_drop={eb['max_driver_staging_dropped_total']} "
+        f"unverifiable={eb['interval_unverifiable_observed']}"
+    )
     lines.append("")
     lines.append("Candidate Budgets (D = min(next_planned, wake + 20ms)):")
     for cls in STOP_CLASSES:
