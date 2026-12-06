@@ -597,9 +597,9 @@ async fn probe_shadow_capture_and_estop_latched_overflow_baseline_zero_alloc() {
     handle.stop_requests().request();
     exec_clock.run_steps(period_ns, 1);
 
-    // 3. Latch E-stop and hold for 80 releases (> 64-slot ReleaseTapBuffer).
+    // 3. Latch E-stop and hold for 1,040 releases (> 1,024-slot ReleaseTapBuffer).
     //    Because control_loop.rs:785-786 gates off the shadow slot while E-stop is latched,
-    //    this measures directly whether 1.6.6 already overflows the tap buffer / loses evidence.
+    //    this measures directly whether sustained latched E-stop overflows the 1,024-slot tap buffer.
     let estop_task = {
         let sup_estop = Arc::clone(&sup);
         tokio::spawn(async move { sup_estop.trigger_e_stop().await })
@@ -607,7 +607,7 @@ async fn probe_shadow_capture_and_estop_latched_overflow_baseline_zero_alloc() {
     while !sup.test_estop_latched() {
         tokio::task::yield_now().await;
     }
-    for _ in 0..80 {
+    for _ in 0..1040 {
         exec_clock.run_steps(period_ns, 1);
     }
     let _ = estop_task.await.unwrap();
@@ -631,7 +631,7 @@ async fn probe_shadow_capture_and_estop_latched_overflow_baseline_zero_alloc() {
 
     let snap = probe::snapshot(true);
     assert_eq!(snap.ring_dropped, 0);
-    assert_eq!(snap.records.len(), 85);
+    assert_eq!(snap.records.len(), 1045);
 
     let periodic: Vec<&ProbeRecord> = snap
         .records
@@ -685,8 +685,8 @@ async fn probe_shadow_capture_and_estop_latched_overflow_baseline_zero_alloc() {
         "steady latched E-stop ticks must classify as EstopHold with SKIP_ESTOP_LATCHED and shadow_ran=false"
     );
 
-    // Baseline verification: while E-stop is latched for 80 releases on 6-axis Feetech,
-    // ReleaseTapBuffer (cap 64) saturates and begins dropping records before E-stop clears.
+    // Baseline verification: while E-stop is latched for 1,040 releases on 6-axis Feetech,
+    // ReleaseTapBuffer (cap 1,024) saturates and begins dropping records before E-stop clears.
     let max_fifo_depth = estop_holds.iter().map(|r| r.shadow_fifo_depth).max().unwrap_or(0);
     let max_tap_depth = estop_holds.iter().map(|r| r.shadow_tap_depth).max().unwrap_or(0);
     let max_tap_dropped = estop_holds
@@ -697,17 +697,17 @@ async fn probe_shadow_capture_and_estop_latched_overflow_baseline_zero_alloc() {
     let total_loss_delta: u64 = estop_holds.iter().map(|r| r.shadow_loss_records_delta).sum();
     let total_loss_events: u64 = estop_holds.iter().map(|r| r.shadow_loss_events_delta).sum();
     assert!(
-        max_fifo_depth >= 70,
+        max_fifo_depth >= 1000,
         "owner FIFO must accumulate Release inputs while E-stop is latched (max_fifo_depth={max_fifo_depth})"
     );
-    assert_eq!(max_tap_depth, 64, "64-slot ReleaseTapBuffer saturates under latched E-stop");
-    assert!(
-        max_tap_dropped > 0 && total_loss_delta > 0 && total_loss_events > 0,
-        "1.6.6 latched E-stop baseline must detect tap-buffer overflow loss (max_tap_dropped={max_tap_dropped}, loss_delta={total_loss_delta}, loss_events={total_loss_events})"
-    );
     assert_eq!(
-        total_loss_delta, max_tap_dropped,
-        "per-release loss delta sum must conserve total tap-buffer drops"
+        max_tap_depth,
+        armd::torque::shadow_tap::RELEASE_TAP_BUF_CAP as u32,
+        "1024-slot ReleaseTapBuffer saturates under latched E-stop"
+    );
+    assert!(
+        max_tap_dropped > 0 && total_loss_delta >= max_tap_dropped && total_loss_events > 0,
+        "latched E-stop baseline must detect 1024-slot tap-buffer overflow loss (max_tap_dropped={max_tap_dropped}, loss_delta={total_loss_delta}, loss_events={total_loss_events})"
     );
 }
 

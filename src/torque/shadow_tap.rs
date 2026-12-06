@@ -103,7 +103,7 @@ pub mod shadow_work_counters {
 use crate::driver::{ArmDriver, ArmDriverError, TorqueProgress};
 use crate::model::JointState;
 use crate::torque::shadow::{
-    EvidenceProvenance, RxStampKind, ShadowDriverObs, ShadowInput, ShadowInputKind,
+    EvidenceProvenance, RxStampKind, ShadowDriverObs, ShadowInputKind,
 };
 use crate::torque::shadow_dispatch::{
     plan_enable_progress_tap, plan_staged_driver_early_error, DispatchAttribution, ProgressTapPhase,
@@ -118,8 +118,8 @@ fn bump_order_seq(counter: &mut u64) -> u64 {
     s
 }
 
-/// Fixed-size per-release record buffer capacity (zero RT heap allocation).
-pub const RELEASE_TAP_BUF_CAP: usize = 64;
+/// Fixed-size preallocated tap lane capacity (zero RT heap allocation; 1,024 slots <= 192 KiB).
+pub const RELEASE_TAP_BUF_CAP: usize = 1024;
 
 /// Ordering tie-break rank at equal timestamps: replies / writes / normal events sort first.
 pub const ORDER_RANK_NORMAL: u8 = 0;
@@ -137,10 +137,11 @@ pub struct OrderedTapRecord {
     pub attribution: DispatchAttribution,
 }
 
-/// Fixed-size per-release record buffer owned by `ShadowRuntimeInner` (preallocated once at
-/// shadow enable; zero RT heap allocations).
+/// Preallocated 1,024-slot tap ring owned by `ShadowRuntimeInner` (allocated once at shadow
+/// enable; zero RT heap allocations, locks, or frees).
 pub struct ReleaseTapBuffer {
-    buf: [Option<OrderedTapRecord>; RELEASE_TAP_BUF_CAP],
+    buf: Box<[Option<OrderedTapRecord>]>,
+    head: usize,
     len: usize,
     dropped: u64,
     /// True when any circular driver-history getter (`quarantines`, `missing_rx`, `rx_rejects`,
@@ -163,7 +164,8 @@ pub struct ReleaseTapBuffer {
 impl ReleaseTapBuffer {
     pub fn new() -> Self {
         Self {
-            buf: [None; RELEASE_TAP_BUF_CAP],
+            buf: vec![None; RELEASE_TAP_BUF_CAP].into_boxed_slice(),
+            head: 0,
             len: 0,
             dropped: 0,
             prefix_dropped: false,
@@ -182,6 +184,11 @@ impl ReleaseTapBuffer {
     }
 
     #[inline]
+    pub fn allocated_capacity(&self) -> usize {
+        self.buf.len()
+    }
+
+    #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
@@ -196,6 +203,69 @@ impl ReleaseTapBuffer {
         self.len > 0 || self.dropped > 0
     }
 
+    /// Pop one staged tap record from the ring head in FIFO arrival order (O(1), zero alloc).
+    #[inline]
+    pub(super) fn pop_front(&mut self) -> Option<OrderedTapRecord> {
+        if self.len == 0 {
+            return None;
+        }
+        let cap = self.buf.len();
+        let rec = self.buf[self.head].take();
+        self.len -= 1;
+        self.head = if self.len == 0 {
+            0
+        } else {
+            (self.head + 1) % cap
+        };
+        rec
+    }
+
+    /// Consume accumulated tap overflow/prefix loss metadata strictly when no records remain.
+    #[inline]
+    pub(super) fn take_loss_if_empty(&mut self) -> Option<(u64, bool, Option<(Instant, u8, u64)>)> {
+        if self.len > 0 || self.dropped == 0 {
+            return None;
+        }
+        let dropped = std::mem::replace(&mut self.dropped, 0);
+        let prefix_dropped = std::mem::replace(&mut self.prefix_dropped, false);
+        let first_suffix_drop_key = self.first_suffix_drop_key.take();
+        Some((dropped, prefix_dropped, first_suffix_drop_key))
+    }
+
+    /// N1 O(1) cap discard: reset ring cursors and drop counters without walking slots, while
+    /// leaving all four `seen_*_seq` history cursors frozen at their current values.
+    #[inline]
+    pub(super) fn discard_pending_keep_cursors(&mut self) -> (u64, u64) {
+        let pending = self.len as u64;
+        let dropped = self.dropped;
+        self.head = 0;
+        self.len = 0;
+        self.dropped = 0;
+        self.prefix_dropped = false;
+        self.first_suffix_drop_key = None;
+        (pending, dropped)
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[inline]
+    pub(super) fn seen_history_seqs(&self) -> (u64, u64, u64, u64) {
+        (
+            self.seen_quarantine_seq,
+            self.seen_missing_rx_seq,
+            self.seen_disable_dispatch_seq,
+            self.seen_rx_reject_seq,
+        )
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[inline]
+    pub(super) fn set_seen_history_seqs(&mut self, q: u64, m: u64, d: u64, r: u64) {
+        self.seen_quarantine_seq = q;
+        self.seen_missing_rx_seq = m;
+        self.seen_disable_dispatch_seq = d;
+        self.seen_rx_reject_seq = r;
+    }
+
     #[inline]
     pub fn reset_driver_cursors(&mut self) {
         self.last_axis_feedback_at = [None; MAX_CHANNELS];
@@ -206,11 +276,12 @@ impl ReleaseTapBuffer {
         self.enable_tap_state = super::shadow_dispatch::EnableTapState::default();
         self.last_inhibit_mask = 0;
         self.last_isolated_mask = 0;
+        self.head = 0;
         self.len = 0;
         self.dropped = 0;
         self.prefix_dropped = false;
         self.first_suffix_drop_key = None;
-        self.buf = [None; RELEASE_TAP_BUF_CAP];
+        self.buf.fill(None);
     }
 
     #[inline]
@@ -261,8 +332,10 @@ impl ReleaseTapBuffer {
         kind: ShadowInputKind,
         attribution: DispatchAttribution,
     ) {
-        if self.len < RELEASE_TAP_BUF_CAP {
-            self.buf[self.len] = Some(OrderedTapRecord {
+        let cap = self.buf.len();
+        if self.len < cap {
+            let idx = (self.head + self.len) % cap;
+            self.buf[idx] = Some(OrderedTapRecord {
                 timestamp,
                 order_rank,
                 source_seq,
@@ -318,26 +391,29 @@ impl ReleaseTapBuffer {
         mut emit: impl FnMut(OrderedTapRecord),
     ) -> (u64, bool, Option<(Instant, u8, u64)>) {
         let n = self.len;
-        // Insertion sort on <= 64 items: O(n) when already ordered, 0 allocations, stable.
+        let cap = self.buf.len();
+        let head = self.head;
+        // In-place insertion sort over ring offsets: O(n) when already ordered, 0 alloc, stable.
         for i in 1..n {
-            let key = self.buf[i].expect("populated tap slot");
+            let key = self.buf[(head + i) % cap].expect("populated tap slot");
             let key_ord = (key.timestamp, key.order_rank, key.source_seq);
             let mut j = i;
             while j > 0 {
-                let prev = self.buf[j - 1].expect("populated tap slot");
+                let prev = self.buf[(head + j - 1) % cap].expect("populated tap slot");
                 if (prev.timestamp, prev.order_rank, prev.source_seq) <= key_ord {
                     break;
                 }
-                self.buf[j] = Some(prev);
+                self.buf[(head + j) % cap] = Some(prev);
                 j -= 1;
             }
-            self.buf[j] = Some(key);
+            self.buf[(head + j) % cap] = Some(key);
         }
-        for slot in self.buf.iter_mut().take(n) {
-            if let Some(rec) = slot.take() {
+        for i in 0..n {
+            if let Some(rec) = self.buf[(head + i) % cap].take() {
                 emit(rec);
             }
         }
+        self.head = 0;
         self.len = 0;
         let dropped = std::mem::replace(&mut self.dropped, 0);
         let prefix_dropped = std::mem::replace(&mut self.prefix_dropped, false);
@@ -1024,128 +1100,6 @@ impl crate::torque::shadow::ShadowRuntime {
     #[inline]
     pub(super) fn alloc_order_seq(&mut self) -> u64 {
         bump_order_seq(&mut self.next_order_seq)
-    }
-
-    /// Insert an input into `pending_inputs` in unified `(edge_instant, order_rank, order_seq)`
-    /// order while preserving strictly monotonic `ShadowInput.seq` across ring slots (zero alloc,
-    /// O(1) when already ordered).
-    #[inline]
-    pub(super) fn insert_ordered_input(
-        &mut self,
-        edge_instant: Instant,
-        order_rank: u8,
-        order_seq: u64,
-        kind: ShadowInputKind,
-    ) {
-        self.insert_ordered_input_attributed(
-            edge_instant,
-            order_rank,
-            order_seq,
-            kind,
-            DispatchAttribution::PerAxis,
-        );
-    }
-
-    #[inline]
-    pub(super) fn insert_ordered_input_attributed(
-        &mut self,
-        edge_instant: Instant,
-        order_rank: u8,
-        order_seq: u64,
-        kind: ShadowInputKind,
-        attribution: DispatchAttribution,
-    ) {
-        let seq = self.alloc_seq();
-        let Some(ref mut inner) = self.inner else {
-            return;
-        };
-        let cap = inner.pending_inputs.len();
-        if self.pending_len >= cap {
-            self.overflow.record_staging_loss(seq, 1);
-            return;
-        }
-        let new_key = (edge_instant, order_rank, order_seq);
-        let mut pos = self.pending_len;
-        self.pending_len += 1;
-        let mut carry_seq = seq;
-        while pos > 0 {
-            let prev_idx = (self.pending_head + pos - 1) % cap;
-            let prev = inner.pending_inputs[prev_idx].expect("populated pending slot");
-            if (prev.edge_instant, prev.order_rank, prev.order_seq) <= new_key {
-                break;
-            }
-            let cur_idx = (self.pending_head + pos) % cap;
-            let prev_seq = prev.seq;
-            inner.pending_inputs[cur_idx] = Some(ShadowInput {
-                seq: carry_seq,
-                ..prev
-            });
-            carry_seq = prev_seq;
-            pos -= 1;
-        }
-        let ins_idx = (self.pending_head + pos) % cap;
-        inner.pending_inputs[ins_idx] = Some(ShadowInput {
-            seq: carry_seq,
-            edge_instant,
-            order_rank,
-            order_seq,
-            kind,
-            attribution,
-        });
-    }
-
-    /// Sort and merge the fixed-size per-release tap buffer into `pending_inputs` in exact
-    /// unified `(timestamp, order_rank, order_seq)` order alongside immediate FIFO inputs
-    /// (such as `Stop`), forwarding any overflow to the existing loss cutoff.
-    pub fn commit_release_tap_buffer(&mut self) {
-        if !self.is_enabled() {
-            return;
-        }
-        let has_any = self
-            .inner
-            .as_ref()
-            .is_some_and(|i| i.tap_buf.has_pending_or_dropped());
-        if !has_any {
-            return;
-        }
-        let _probe_tap_t0 = crate::rt_core::probe::phase_start!();
-        let mut staged = [None; RELEASE_TAP_BUF_CAP];
-        let mut count = 0usize;
-        let (dropped, prefix_dropped, first_suffix_drop_key) =
-            self.inner.as_mut().map_or((0, false, None), |inner| {
-                inner.tap_buf.sort_and_drain_records_with_loss(|rec| {
-                    staged[count] = Some(rec);
-                    count += 1;
-                })
-            });
-        let mut max_kept_key: Option<(Instant, u8, u64)> = None;
-        for slot in staged.iter_mut().take(count) {
-            if let Some(rec) = slot.take() {
-                let key = (rec.timestamp, rec.order_rank, rec.source_seq);
-                max_kept_key = Some(max_kept_key.map_or(key, |prev| prev.max(key)));
-                self.insert_ordered_input_attributed(
-                    rec.timestamp,
-                    rec.order_rank,
-                    rec.source_seq,
-                    rec.kind,
-                    rec.attribution,
-                );
-            }
-        }
-        if dropped > 0 {
-            let boundary = if prefix_dropped {
-                super::shadow_staging::LossBoundary::ConservativeEarliestPending
-            } else if let Some(k) = first_suffix_drop_key {
-                super::shadow_staging::LossBoundary::AtOrAfterKey(k)
-            } else {
-                max_kept_key.map_or(
-                    super::shadow_staging::LossBoundary::ConservativeEarliestPending,
-                    super::shadow_staging::LossBoundary::AfterKey,
-                )
-            };
-            self.record_external_staging_loss_at(dropped, boundary);
-        }
-        crate::rt_core::probe::mark!(tap_commit, _probe_tap_t0, count);
     }
 
     /// Post-call executor tap after a driver feedback read (`read_joint_states_budgeted`).

@@ -402,6 +402,10 @@ pub enum ShadowDriverObs {
     },
 }
 
+pub use super::shadow_backlog::{
+    BacklogSlotProgress, MAX_TAP_SLOT_BYTES, SHADOW_BACKLOG_MAX_AGE_RELEASES,
+    SHADOW_BACKLOG_MAX_OUTSTANDING_RECORDS,
+};
 pub use super::shadow_staging::{
     ShadowBbCompact, ShadowDriverStaging, ShadowOverflowAtomics, ShadowStagingDrain,
 };
@@ -808,18 +812,18 @@ pub enum ShadowInputKind {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct EnableBinding {
-    active: bool,
-    live_op_id: u64,
+pub(super) struct EnableBinding {
+    pub(super) active: bool,
+    pub(super) live_op_id: u64,
     attempt_id: u64,
     generation: u64,
     channels: ChannelMask,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct DisableBinding {
-    active: bool,
-    live_op_id: u64,
+pub(super) struct DisableBinding {
+    pub(super) active: bool,
+    pub(super) live_op_id: u64,
     tx_id: u64,
     dispatch_id: u64,
     generation: u64,
@@ -827,10 +831,10 @@ struct DisableBinding {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct ParkBinding {
-    active: bool,
+pub(super) struct ParkBinding {
+    pub(super) active: bool,
     is_tier1_panic: bool,
-    park_id: Option<u64>,
+    pub(super) park_id: Option<u64>,
     generation: u64,
 }
 
@@ -909,11 +913,12 @@ pub struct ShadowRuntime {
     pub(super) next_order_seq: u64,
     next_live_op_id: u64,
     last_release_hold_mask: ChannelMask,
-    enable_binding: EnableBinding,
-    disable_binding: DisableBinding,
-    park_binding: ParkBinding,
+    pub(super) enable_binding: EnableBinding,
+    pub(super) disable_binding: DisableBinding,
+    pub(super) park_binding: ParkBinding,
     pub(super) pending_head: usize,
     pub(super) pending_len: usize,
+    pub(super) backlog: super::shadow_backlog::ShadowBacklogState,
     pub(super) inner: Option<Box<ShadowRuntimeInner>>,
     pub(super) overflow: Arc<ShadowOverflowAtomics>,
     /// Retained handle to the paired off-thread hub (used by direct `SupervisorInner` tests and
@@ -929,6 +934,7 @@ pub struct ShadowRuntime {
 
 impl Drop for ShadowRuntime {
     fn drop(&mut self) {
+        self.finish_pending_insertion();
         if let Some(mut boxed) = self.inner.take() {
             let driver_staging_undrained =
                 self.overflow.staging_live_undrained.swap(0, Ordering::AcqRel);
@@ -981,6 +987,7 @@ impl ShadowRuntime {
             park_binding: ParkBinding::default(),
             pending_head: 0,
             pending_len: 0,
+            backlog: super::shadow_backlog::ShadowBacklogState::default(),
             inner: None,
             overflow: Arc::new(ShadowOverflowAtomics::new()),
             hub: None,
@@ -997,7 +1004,8 @@ impl ShadowRuntime {
             enabled: false, owner: ShadowOwner::Legacy, vendor, clock: ShadowClock::new(driver_clock),
             next_input_seq: 1, next_order_seq: 1, next_live_op_id: 1, last_release_hold_mask: ChannelMask::EMPTY,
             enable_binding: EnableBinding::default(), disable_binding: DisableBinding::default(),
-            park_binding: ParkBinding::default(), pending_head: 0, pending_len: 0, inner: None,
+            park_binding: ParkBinding::default(), pending_head: 0, pending_len: 0,
+            backlog: super::shadow_backlog::ShadowBacklogState::default(), inner: None,
             overflow, hub: Some(Arc::clone(&hub)), deferred_mit_off_mask: ChannelMask::EMPTY,
             tap_tracker: ShadowTapTracker::default(), injected_fault: ShadowFaultInjection::None,
         };
@@ -1079,6 +1087,7 @@ impl ShadowRuntime {
             park_binding: ParkBinding::default(),
             pending_head: 0,
             pending_len: 0,
+            backlog: super::shadow_backlog::ShadowBacklogState::default(),
             inner: Some(inner),
             overflow,
             hub: Some(Arc::clone(&hub)),
@@ -1158,7 +1167,7 @@ impl ShadowRuntime {
         self.vendor = vendor;
         let consumer_clock = driver_clock.clone();
         self.clock = ShadowClock::new(driver_clock);
-        if !self.enabled {
+        if !self.is_enabled() {
             return;
         }
         // Flush any already-queued pre-remount records cleanly before switching driver topology.
@@ -1188,6 +1197,7 @@ impl ShadowRuntime {
         );
         self.pending_head = 0;
         self.pending_len = 0;
+        self.backlog.reset_for_remount();
         self.enable_binding = EnableBinding::default();
         self.disable_binding = DisableBinding::default();
         self.park_binding = ParkBinding::default();
@@ -1225,7 +1235,7 @@ impl ShadowRuntime {
     /// abandoned timed-out driver call), latching session `interval_unverifiable` immediately.
     #[inline]
     pub fn record_external_staging_loss(&mut self, dropped: u64) {
-        if !self.enabled || dropped == 0 {
+        if !self.is_enabled() || dropped == 0 {
             return;
         }
         let first_lost = self.alloc_seq();
@@ -1240,7 +1250,7 @@ impl ShadowRuntime {
 
     #[inline]
     pub fn is_enabled(&self) -> bool {
-        self.enabled
+        self.enabled && !self.backlog.session_discarded
     }
 
     #[inline]
@@ -1295,7 +1305,7 @@ impl ShadowRuntime {
 
     #[inline]
     pub fn enqueue(&mut self, kind: ShadowInputKind) {
-        if !self.enabled {
+        if !self.is_enabled() {
             return;
         }
         let edge_instant = self.clock.now_instant();
@@ -1304,7 +1314,7 @@ impl ShadowRuntime {
 
     #[inline]
     pub fn enqueue_at(&mut self, edge_instant: Instant, kind: ShadowInputKind) {
-        if !self.enabled {
+        if !self.is_enabled() {
             return;
         }
         if matches!(kind, ShadowInputKind::EnableStart { .. } | ShadowInputKind::EnableCancelledPreTx { .. }) {
@@ -1317,7 +1327,7 @@ impl ShadowRuntime {
     /// Copy an already-computed `Option<RestPoseGateStatus>` into shadow by value (0 clock reads).
     #[inline]
     pub fn observe_rest_pose_gate(&mut self, at: Instant, status: Option<crate::driver::RestPoseGateStatus>) {
-        if !self.enabled {
+        if !self.is_enabled() {
             return;
         }
         self.enqueue_at(at, ShadowInputKind::RestEnvelopeUpdate { verdict: super::pr3_model::RestEnvelopeVerdict::from_rest_pose_gate(status) });
@@ -1329,7 +1339,7 @@ impl ShadowRuntime {
         &mut self,
         drain_fn: impl FnOnce(&mut [Option<ShadowDriverObs>]) -> ShadowStagingDrain,
     ) {
-        if !self.enabled { return; }
+        if !self.is_enabled() { return; }
         let mut writes = 0usize;
         self.drain_driver_staging_into_fifo_inner(drain_fn, super::shadow_dispatch::DispatchAttribution::PerAxis, true, &mut writes);
     }
@@ -1341,7 +1351,7 @@ impl ShadowRuntime {
 
     #[inline]
     pub(super) fn drain_from_driver_counting_writes(&mut self, drv: &mut dyn crate::driver::ArmDriver) -> usize {
-        if !self.enabled { return 0; }
+        if !self.is_enabled() { return 0; }
         let attr = drv.shadow().enable_dispatch_attribution();
         let stages_own = drv.shadow().stages_own_write_results();
         let mut writes = 0usize;
@@ -1351,7 +1361,8 @@ impl ShadowRuntime {
 
     #[inline]
     pub(super) fn record_external_staging_loss_at(&mut self, dropped: u64, boundary: super::shadow_staging::LossBoundary) {
-        if !self.enabled || dropped == 0 { return; }
+        if !self.is_enabled() || dropped == 0 { return; }
+        if self.has_pending_insertion() { self.finish_pending_insertion(); }
         let first_lost = self.alloc_seq();
         self.next_input_seq = self.next_input_seq.saturating_add(dropped.saturating_sub(1));
         self.overflow.last_allocated_seq.fetch_max(self.next_input_seq.saturating_sub(1), Ordering::Release);
@@ -1369,6 +1380,7 @@ impl ShadowRuntime {
         stages_own_writes: bool,
         write_count: &mut usize,
     ) {
+        self.finish_pending_insertion();
         let Some(ref mut inner) = self.inner else { return; };
         let _probe_drain_t0 = crate::rt_core::probe::phase_start!();
         self.overflow.reset_drain_loss_boundary();
@@ -1405,7 +1417,7 @@ impl ShadowRuntime {
 
     #[inline]
     pub fn has_pending_steps(&self) -> bool {
-        self.enabled && (self.pending_len > 0 || self.inner.as_ref().is_some_and(|i| i.tap_buf.has_pending_or_dropped()))
+        self.is_enabled() && (self.pending_len > 0 || self.has_pending_insertion() || self.inner.as_ref().is_some_and(|i| i.tap_buf.has_pending_or_dropped()))
     }
 
     pub fn flush_deferred_steps_bounded(
@@ -1414,7 +1426,7 @@ impl ShadowRuntime {
         stop_at: Option<Instant>,
         mut now_fn: impl FnMut() -> Instant,
     ) -> usize {
-        if !self.enabled || max_inputs == 0 || self.inner.is_none() {
+        if !self.is_enabled() || max_inputs == 0 || self.inner.is_none() || self.has_pending_insertion() {
             return 0;
         }
         let has_tap = self.inner.as_ref().is_some_and(|i| i.tap_buf.has_pending_or_dropped());
@@ -1424,7 +1436,7 @@ impl ShadowRuntime {
             }
             self.commit_release_tap_buffer();
         }
-        if self.pending_len == 0 {
+        if self.pending_len == 0 || !self.can_reduce_pending(None) {
             return 0;
         }
         let mut processed = 0usize;
@@ -1453,6 +1465,10 @@ impl ShadowRuntime {
 
     /// Unbounded outer post-write flush (legacy owner, handback, teardown, tests).
     pub fn flush_deferred_steps(&mut self) {
+        if !self.is_enabled() {
+            return;
+        }
+        self.finish_pending_insertion();
         self.commit_release_tap_buffer();
         let n = self.pending_len;
         if n > 0 {
@@ -1679,7 +1695,7 @@ impl ShadowRuntime {
     }
 
     #[inline(never)]
-    fn process_one_input(&mut self, input: ShadowInput) {
+    pub(super) fn process_one_input(&mut self, input: ShadowInput) {
         let seq = input.seq;
 
         match input.kind {
@@ -2958,7 +2974,7 @@ impl ShadowRuntime {
 }
 
 #[inline]
-fn driver_obs_edge_instant(obs: &ShadowDriverObs) -> Instant {
+pub(super) fn driver_obs_edge_instant(obs: &ShadowDriverObs) -> Instant {
     match *obs {
         ShadowDriverObs::CausalSample { decode_now, .. } => decode_now,
         ShadowDriverObs::WriteResult { now, .. } => now,
@@ -4380,6 +4396,7 @@ impl ShadowHubCore {
                     park_binding: meta.park_binding,
                     pending_head: meta.pending_head,
                     pending_len: meta.pending_len,
+                    backlog: super::shadow_backlog::ShadowBacklogState::default(),
                     inner: Some(node),
                     overflow: Arc::clone(&self.overflow),
                     hub: None,
