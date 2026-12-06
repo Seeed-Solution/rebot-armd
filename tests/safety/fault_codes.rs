@@ -121,3 +121,87 @@ fn j7_feedback_stale_and_recoverable_other_agree_in_both_arrival_orders() {
         }
     }
 }
+
+#[tokio::test]
+async fn observation_faults_exposes_all_latched_codes_primary_first_and_keeps_clear_gate() {
+    use armd::safety::{ClearContext, ClearRefusal, FaultDetail, FaultKind};
+
+    let supervisor = sim();
+    let healthy = supervisor.tick(0.02).await;
+    let healthy_json = serde_json::to_value(&healthy).unwrap();
+    assert_eq!(healthy_json["faults"], serde_json::json!([]));
+
+    // Device incident B: ENABLE_FAILED latched first, then WATCHDOG_TIMEOUT latches under it.
+    {
+        let mut inner = supervisor.inner().write().await;
+        inner.safety.latch(
+            FaultKind::Other,
+            FaultDetail::formatted(FaultCode::EnableFailed, |b| b.push_str("enable proof expired")),
+        );
+        inner.safety.latch(FaultKind::WatchdogTimeout, FaultDetail::WatchdogTimeout);
+    }
+    let obs = supervisor.tick(0.02).await;
+    assert_eq!(
+        obs.faults.as_slice(),
+        &[FaultCode::EnableFailed, FaultCode::WatchdogTimeout]
+    );
+    let json = serde_json::to_value(&obs).unwrap();
+    assert_eq!(json["fault"]["code"], "ENABLE_FAILED");
+    assert_eq!(
+        json["faults"],
+        serde_json::json!(["ENABLE_FAILED", "WATCHDOG_TIMEOUT"])
+    );
+
+    // Clear gate stays unchanged: active lease with stale heartbeat still refuses clear.
+    {
+        let inner = supervisor.inner().read().await;
+        let stale_hb = ClearContext {
+            has_active_lease: true,
+            lease_heartbeat_fresh: false,
+            ..ClearContext::all_conditions_met()
+        };
+        assert_eq!(
+            inner.safety.clear_check(&stale_hb),
+            Err(ClearRefusal::WatchdogHeartbeatRequired)
+        );
+    }
+
+    // Reverse arrival order + higher-severity ThermalTrip: primary is always first.
+    {
+        let mut inner = supervisor.inner().write().await;
+        inner.safety.clear_fault().unwrap();
+        inner.safety.latch(FaultKind::WatchdogTimeout, FaultDetail::WatchdogTimeout);
+        inner.safety.latch(
+            FaultKind::Other,
+            FaultDetail::formatted(FaultCode::EnableFailed, |b| b.push_str("enable failed")),
+        );
+        inner.safety.latch(
+            FaultKind::ThermalTrip,
+            FaultDetail::ThermalTrip { joint_idx: 0, temperature: 82.0, limit: 70.0 },
+        );
+    }
+    let obs = supervisor.tick(0.02).await;
+    assert_eq!(
+        obs.faults.as_slice(),
+        &[FaultCode::ThermalTrip, FaultCode::EnableFailed, FaultCode::WatchdogTimeout]
+    );
+    let json = serde_json::to_value(&obs).unwrap();
+    assert_eq!(json["fault"]["code"], "THERMAL_TRIP");
+    assert_eq!(
+        json["faults"],
+        serde_json::json!(["THERMAL_TRIP", "ENABLE_FAILED", "WATCHDOG_TIMEOUT"])
+    );
+
+    // Clear resets both `fault` and `faults`.
+    supervisor.clear_fault().await.unwrap();
+    let cleared = supervisor.tick(0.02).await;
+    assert!(cleared.faults.is_empty());
+    let mut cleared_json = serde_json::to_value(&cleared).unwrap();
+    assert!(cleared_json["fault"].is_null());
+    assert_eq!(cleared_json["faults"], serde_json::json!([]));
+
+    // Additive backwards compatibility: deserializing an older observation without `faults` defaults to empty.
+    cleared_json.as_object_mut().unwrap().remove("faults");
+    let roundtrip: armd::ArmObservation = serde_json::from_value(cleared_json).unwrap();
+    assert!(roundtrip.faults.is_empty());
+}

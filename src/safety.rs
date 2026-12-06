@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use crate::model::JointLimit;
 
+mod latched_codes;
 mod motion_validation;
+pub use latched_codes::FaultCodeList;
 
 /// Stop policy strategy
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
