@@ -890,7 +890,7 @@ pub(super) struct RetiredTailMeta {
 pub(super) struct ShadowRuntimeInner {
     state: Box<TorqueState>,
     pub(super) pending_inputs: Box<[Option<ShadowInput>]>,
-    driver_scratch: Box<[Option<ShadowDriverObs>]>,
+    pub(super) driver_scratch: Box<[Option<ShadowDriverObs>]>,
     pub(super) tap_buf: super::shadow_tap::ReleaseTapBuffer,
     pub(super) backlog_ages: super::shadow_backlog::BacklogAgeTrackers,
     ring_tx: ExclusiveProducer<ShadowRecord>,
@@ -1339,140 +1339,6 @@ impl ShadowRuntime {
             return;
         }
         self.enqueue_at(at, ShadowInputKind::RestEnvelopeUpdate { verdict: super::pr3_model::RestEnvelopeVerdict::from_rest_pose_gate(status) });
-    }
-
-    /// Copy staged observations out of a driver into `pending_inputs` in arrival order.
-    #[inline]
-    pub fn drain_driver_staging_into_fifo(
-        &mut self,
-        drain_fn: impl FnOnce(&mut [Option<ShadowDriverObs>]) -> ShadowStagingDrain,
-    ) {
-        if !self.is_enabled() { return; }
-        let mut writes = 0usize;
-        self.drain_driver_staging_into_fifo_inner(drain_fn, super::shadow_dispatch::DispatchAttribution::PerAxis, true, &mut writes);
-    }
-
-    #[inline]
-    pub fn drain_from_driver(&mut self, drv: &mut dyn crate::driver::ArmDriver) {
-        let _ = self.drain_from_driver_counting_writes(drv);
-    }
-
-    #[inline]
-    pub(super) fn drain_from_driver_counting_writes(&mut self, drv: &mut dyn crate::driver::ArmDriver) -> usize {
-        if !self.is_enabled() { return 0; }
-        let attr = drv.shadow().enable_dispatch_attribution();
-        let stages_own = drv.shadow().stages_own_write_results();
-        let mut writes = 0usize;
-        self.drain_driver_staging_into_fifo_inner(|buf| drv.shadow_mut().drain_shadow_observations(buf), attr, stages_own, &mut writes);
-        writes
-    }
-
-    #[inline]
-    pub(super) fn record_external_staging_loss_at(&mut self, dropped: u64, boundary: super::shadow_staging::LossBoundary) {
-        if !self.is_enabled() || dropped == 0 { return; }
-        if self.has_pending_insertion() { self.finish_pending_insertion(); }
-        let first_lost = self.alloc_seq();
-        self.next_input_seq = self.next_input_seq.saturating_add(dropped.saturating_sub(1));
-        self.overflow.last_allocated_seq.fetch_max(self.next_input_seq.saturating_sub(1), Ordering::Release);
-        let cutoff = self.inner.as_ref().map_or(first_lost, |inner| {
-            super::shadow_staging::loss_cutoff_seq(&inner.pending_inputs, self.pending_head, self.pending_len, boundary, first_lost)
-        });
-        self.overflow.record_staging_loss(cutoff, dropped);
-    }
-
-    #[inline]
-    fn drain_driver_staging_into_fifo_inner(
-        &mut self,
-        drain_fn: impl FnOnce(&mut [Option<ShadowDriverObs>]) -> ShadowStagingDrain,
-        write_attr: super::shadow_dispatch::DispatchAttribution,
-        stages_own_writes: bool,
-        write_count: &mut usize,
-    ) {
-        self.finish_pending_insertion();
-        let Some(ref mut inner) = self.inner else { return; };
-        let _probe_drain_t0 = crate::rt_core::probe::phase_start!();
-        self.overflow.reset_drain_loss_boundary();
-        let drain = drain_fn(&mut inner.driver_scratch);
-        let count = drain.copied;
-        let driver_dropped = drain.dropped;
-        let mut max_kept_key: Option<(Instant, u8, u64)> = None;
-        for i in 0..count {
-            let obs = self.inner.as_mut().and_then(|inner| inner.driver_scratch[i].take());
-            if let Some(obs) = obs {
-                debug_assert!(stages_own_writes || !matches!(obs, ShadowDriverObs::WriteResult { kind: WriteKind::Enable, .. }), "non-staging driver must not stage WriteKind::Enable");
-                let is_write = matches!(obs, ShadowDriverObs::WriteResult { .. });
-                if is_write { *write_count += 1; }
-                let edge_ts = driver_obs_edge_instant(&obs);
-                let order_seq = self.alloc_order_seq();
-                let key = (edge_ts, super::shadow_tap::ORDER_RANK_NORMAL, order_seq);
-                max_kept_key = Some(max_kept_key.map_or(key, |prev| prev.max(key)));
-                let attr = if is_write { write_attr } else { super::shadow_dispatch::DispatchAttribution::PerAxis };
-                self.insert_ordered_input_attributed(edge_ts, super::shadow_tap::ORDER_RANK_NORMAL, order_seq, ShadowInputKind::DriverObs(obs), attr);
-            }
-        }
-        let ov_boundary = self.overflow.take_drain_loss_boundary();
-        crate::rt_core::probe::mark!(staging_drain, _probe_drain_t0, count);
-        if drain.remaining == 0 && driver_dropped > 0 {
-            let boundary = ov_boundary.unwrap_or_else(|| max_kept_key.map_or(super::shadow_staging::LossBoundary::AtFallbackSeq, super::shadow_staging::LossBoundary::AfterKey));
-            self.record_external_staging_loss_at(driver_dropped, boundary);
-        }
-    }
-
-    #[inline]
-    pub fn pending_len(&self) -> usize {
-        self.pending_len + self.inner.as_ref().map_or(0, |i| i.tap_buf.len())
-    }
-
-    #[inline]
-    pub fn has_pending_steps(&self) -> bool {
-        self.is_enabled() && (self.pending_len > 0 || self.has_pending_insertion() || self.has_unresolved_loss() || self.inner.as_ref().is_some_and(|i| i.tap_buf.has_pending_or_dropped()))
-    }
-
-    pub fn flush_deferred_steps_bounded(
-        &mut self,
-        max_inputs: usize,
-        stop_at: Option<Instant>,
-        mut now_fn: impl FnMut() -> Instant,
-    ) -> usize {
-        if !self.is_enabled() || max_inputs == 0 || self.inner.is_none() || self.has_pending_insertion() {
-            return 0;
-        }
-        let has_tap = self.inner.as_ref().is_some_and(|i| i.tap_buf.has_pending_or_dropped());
-        if has_tap {
-            if stop_at.is_some_and(|dl| now_fn() > dl) {
-                return 0;
-            }
-            self.commit_release_tap_buffer();
-        }
-        if self.pending_len == 0 || !self.can_reduce_pending(None) {
-            return 0;
-        }
-        let mut processed = 0usize;
-        crate::rt_core::probe::mark!(reducer_begin);
-        while processed < max_inputs && self.pending_len > 0 {
-            if stop_at.is_some_and(|dl| now_fn() > dl) {
-                break;
-            }
-            let cur = self.backlog.current_release_epoch;
-            let input = self.inner.as_mut().and_then(|inner| {
-                let cap = inner.pending_inputs.len();
-                let item = inner.pending_inputs[self.pending_head].take();
-                self.pending_head = (self.pending_head + 1) % cap;
-                self.pending_len -= 1;
-                if let Some(ref it) = item {
-                    inner.backlog_ages.pending.remove_at(it.captured_release, cur);
-                }
-                item
-            });
-            if let Some(input) = input {
-                let _probe_item_t0 = crate::rt_core::probe::phase_start!();
-                self.process_one_input(input);
-                crate::rt_core::probe::mark!(reducer_item_done, _probe_item_t0);
-                processed += 1;
-            }
-        }
-        crate::rt_core::probe::mark!(reducer_end, processed);
-        processed
     }
 
     /// Unbounded outer post-write flush (legacy owner, handback, teardown, tests).
