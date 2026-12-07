@@ -361,6 +361,14 @@ impl ArmSupervisor {
         }
     }
 
+    pub fn shutdown_needs_process_exit(&self) -> bool {
+        match self.active_writer_endpoint() {
+            WriterEndpoint::DetachedSafeHold { safe_hold, .. } => !safe_hold.released_at_rest(),
+            WriterEndpoint::Transferring => true,
+            WriterEndpoint::Executor(_) | WriterEndpoint::Legacy { .. } => false,
+        }
+    }
+
     /// Deliberate process-exit protective disable routed through the authoritative active writer
     /// endpoint (`Executor`, `Legacy`, or `DetachedSafeHold`) under ONE absolute `deadline` (B3/B4/B11).
     /// Waits across `WriterEndpoint::Transferring` and re-resolves if the Legacy shell was detached

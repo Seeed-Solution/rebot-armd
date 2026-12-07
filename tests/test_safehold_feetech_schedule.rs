@@ -644,3 +644,88 @@ async fn scheduled_feetech_safe_hold_release_refuses_off_rest_and_stale_with_zer
     ctrl.request_process_exit_disable(deadline);
     let _ = ctrl.wait_process_exit_until(deadline);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detached_safe_hold_released_at_rest_does_not_need_process_exit() {
+    let cfg = so_arm101_config();
+    let servo_cfg = cfg.feetech.clone().unwrap();
+    let wire = Arc::new(Mutex::new(BusWire::new_at_rest(&cfg)));
+    let driver = FeetechArmDriver::new(
+        ScriptedBus { wire: wire.clone() },
+        (FIRST_ID..FIRST_ID + AXES as u8).collect(),
+    )
+    .with_config(servo_cfg)
+    .with_calibrated(true)
+    .with_gripper_index(cfg.gripper_index())
+    .with_tx_echo(Some(true));
+
+    let sup = Arc::new(
+        ArmSupervisor::new_with_feetech_qualification(cfg, false)
+            .with_driver(Box::new(driver)),
+    );
+    sup.set_lease_enabled(false).await;
+    sup.enable_torque(sup.capture_admission_stamp())
+        .await
+        .expect("legacy TorqueOn");
+
+    let mut exec_cfg = ExecutorConfig::for_tests(RELEASE_PERIOD);
+    exec_cfg.panic_policy = PanicPolicy::StopExecutor;
+    let res = sup
+        .start_executor_with_hooks(
+            exec_cfg,
+            PersistTestHooks {
+                panic_in_startup_setup: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(res.is_err(), "startup setup panic must fail start_executor");
+    assert!(matches!(
+        sup.active_writer_endpoint(),
+        armd::supervisor::WriterEndpoint::DetachedSafeHold { .. }
+    ));
+
+    let ctrl = sup.active_safe_hold_control();
+    until("detached SAFE-HOLD ticks", || {
+        sup.is_detached_safe_hold_active() && ctrl.ticks() >= 2
+    })
+    .await;
+    assert!(
+        sup.shutdown_needs_process_exit(),
+        "active DetachedSafeHold before release must require ProcessExit"
+    );
+
+    wait_release_available(&sup).await;
+    let auth = armd::auth::OperatorAuth::enforced("123456", 60);
+    let (token, _) = auth.unlock("123456").unwrap();
+    let router = armd::api::create_router_with_auth(sup.clone(), auth);
+    let req = Request::post("/api/v1/safety/safe_hold_release")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(3), router.oneshot(req))
+        .await
+        .expect("safe_hold_release timed out")
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        sup.wait_for_safe_hold_release_close(),
+    )
+    .await
+    .expect("SAFE-HOLD writer did not close after release");
+
+    assert!(matches!(
+        sup.active_writer_endpoint(),
+        armd::supervisor::WriterEndpoint::DetachedSafeHold { .. }
+    ));
+    assert!(
+        !sup.shutdown_needs_process_exit(),
+        "DetachedSafeHold released at rest must not require ProcessExit"
+    );
+    assert!(
+        !ctrl.process_exit_requested(),
+        "process_exit_requested must remain false after clean SAFE-HOLD release"
+    );
+}
