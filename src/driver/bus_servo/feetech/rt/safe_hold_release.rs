@@ -89,28 +89,34 @@ impl<T: Transport> FeetechArmDriver<T> {
         if now >= request_expires {
             return Err(ArmDriverError::DisableRequestExpired);
         }
-        let rest_expiry = match self.rest_gate_result() {
-            (RestPoseGateStatus::Confirmed, _, Some(expiry)) => expiry,
-            (RestPoseGateStatus::RefusedNonRest, violation, _) => {
-                self.rt.last_rest_refusal_violation = violation;
-                return Err(ArmDriverError::TorqueOffWouldDrop);
-            }
-            _ => return Ok(TorqueProgress::Pending { wake: now }),
-        };
-        let write_deadline = deadline.min(request_expires).min(rest_expiry);
-        if now >= write_deadline {
-            return Ok(TorqueProgress::Pending { wake: now });
-        }
-
-        let (packet, len) = disable_packet(&self.servo_ids, mask);
         let tx = if self.rt.schedule.enabled() {
             let Some(slot) = self.rt.schedule.claim(now, Lane::Transition) else {
                 return Ok(TorqueProgress::Pending { wake: now });
             };
-            let write_deadline = write_deadline.min(slot.cutoff);
+            let rest_cutoff = deadline.min(request_expires).min(slot.cutoff);
+            if matches!(
+                self.evaluate_rest_pose_gate(),
+                RestPoseGateStatus::PendingDrainOrWindow | RestPoseGateStatus::StaleOrMissing
+            ) {
+                let rest_fence = TxFence {
+                    authority_deadline: Some(rest_cutoff),
+                    ..self.rt_scheduled_fence(false)
+                };
+                self.rt_scheduled_rest_round(&slot, &rest_fence, None, false);
+            }
+            let rest_expiry = match self.rest_gate_result() {
+                (RestPoseGateStatus::Confirmed, _, Some(expiry)) => expiry,
+                (RestPoseGateStatus::RefusedNonRest, violation, _) => {
+                    self.rt.last_rest_refusal_violation = violation;
+                    return Err(ArmDriverError::TorqueOffWouldDrop);
+                }
+                _ => return Ok(TorqueProgress::Pending { wake: self.clock_now() }),
+            };
+            let write_deadline = rest_cutoff.min(rest_expiry);
             if self.clock_now() >= write_deadline {
                 return Ok(TorqueProgress::Pending { wake: self.clock_now() });
             }
+            let (packet, len) = disable_packet(&self.servo_ids, mask);
             let fence = TxFence {
                 authority_deadline: Some(write_deadline),
                 ..TxFence::NONE
@@ -140,9 +146,22 @@ impl<T: Transport> FeetechArmDriver<T> {
             )?;
             write.map_or(Tx::NotSent(TxRefusal::NoBudget), |w| w.tx.tx)
         } else {
+            let rest_expiry = match self.rest_gate_result() {
+                (RestPoseGateStatus::Confirmed, _, Some(expiry)) => expiry,
+                (RestPoseGateStatus::RefusedNonRest, violation, _) => {
+                    self.rt.last_rest_refusal_violation = violation;
+                    return Err(ArmDriverError::TorqueOffWouldDrop);
+                }
+                _ => return Ok(TorqueProgress::Pending { wake: now }),
+            };
+            let write_deadline = deadline.min(request_expires).min(rest_expiry);
+            if now >= write_deadline {
+                return Ok(TorqueProgress::Pending { wake: now });
+            }
             if !self.rt_intake()? || self.line.has_exchange() {
                 return Ok(TorqueProgress::Pending { wake: self.clock_now() });
             }
+            let (packet, len) = disable_packet(&self.servo_ids, mask);
             let fence = TxFence {
                 authority_deadline: Some(write_deadline),
                 ..TxFence::NONE
