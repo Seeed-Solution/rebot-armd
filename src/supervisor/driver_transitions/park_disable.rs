@@ -217,6 +217,7 @@ impl SupervisorInner {
                 frames_dispatched: bool,
                 dispatched_mask: u64,
                 snap: OwnerDriverSnapshot,
+                rest_violation: Option<crate::driver::RestEnvelopeViolation>,
             },
         }
 
@@ -317,6 +318,7 @@ impl SupervisorInner {
                         frames_dispatched: false,
                         dispatched_mask: 0,
                         snap,
+                        rest_violation: None,
                     }
                 } else {
                     let requested_at = drv.clock_now();
@@ -415,6 +417,10 @@ impl SupervisorInner {
                             &mut ages_buf,
                             &mut bounds_buf,
                         );
+                        let rest_violation =
+                            matches!(res, Err(crate::driver::ArmDriverError::TorqueOffWouldDrop))
+                                .then(|| drv.last_rest_refusal_violation())
+                                .flatten();
                         ParkDisableStart::Outcome {
                             res,
                             requested_at,
@@ -424,6 +430,7 @@ impl SupervisorInner {
                             frames_dispatched,
                             dispatched_mask,
                             snap,
+                            rest_violation,
                         }
                     }
                 }
@@ -445,8 +452,17 @@ impl SupervisorInner {
         self.scratch.ages = ages_buf;
         self.scratch.fb.bounds = bounds_buf;
 
-        let (res, requested_at, post_now, disable_kind, requested_ctx, frames_dispatched, dispatched_mask, snap) =
-            match start {
+        let (
+            res,
+            requested_at,
+            post_now,
+            disable_kind,
+            requested_ctx,
+            frames_dispatched,
+            dispatched_mask,
+            snap,
+            driver_rest_violation,
+        ) = match start {
                 ParkDisableStart::CancelBeforeDisable => {
                     self.cancel_park_before_disable(action_id);
                     return;
@@ -479,6 +495,7 @@ impl SupervisorInner {
                     frames_dispatched,
                     dispatched_mask,
                     snap,
+                    rest_violation,
                 } => {
                     self.reset_disable_lock_contention();
                     (
@@ -490,6 +507,7 @@ impl SupervisorInner {
                         frames_dispatched,
                         dispatched_mask,
                         snap,
+                        rest_violation,
                     )
                 }
             };
@@ -583,6 +601,15 @@ impl SupervisorInner {
                         let _ = self.arm_background_disable_retry_with_kind(disable_kind, post_now);
                     }
                     let code = self.disable_step_failed_inner(e, partial_retry.is_some());
+                    if code == "TORQUE_OFF_WOULD_DROP" {
+                        if let Some(v) = driver_rest_violation {
+                            self.last_stopped_torque_off_refusal = Some(
+                                crate::supervisor::StoppedTorqueOffRefusal::from_envelope_violation(v),
+                            );
+                        } else if self.last_stopped_torque_off_refusal.is_none() {
+                            let _ = self.eval_stopped_torque_off_nonblocking();
+                        }
+                    }
                     let text = if refused && !frames_dispatched {
                         "Park torque-off refused by rest-pose gate"
                     } else {
@@ -657,7 +684,16 @@ impl SupervisorInner {
         if let Some(id) = action_id {
             if self.last_action.as_ref().is_some_and(|a| a.id == id && a.is_running()) {
                 let mut msg = self.take_action_msg_buf(id, 96);
-                msg.clear(); msg.push_str(text);
+                msg.clear();
+                if code == "TORQUE_OFF_WOULD_DROP" {
+                    if let Some(refusal) = self.last_stopped_torque_off_refusal {
+                        refusal.write_short_message_bounded(&self.config.joint_names, &mut msg);
+                    } else {
+                        msg.push_str(text);
+                    }
+                } else {
+                    msg.push_str(text);
+                }
                 self.finish_action(id, "failed", Some(code), Some(msg), None, None, None);
             }
         }

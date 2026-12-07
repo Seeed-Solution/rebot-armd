@@ -529,6 +529,8 @@ pub struct MeasuredHoldTracker {
     pub(super) pending_feetech_survey_expired: Option<crate::driver::FeetechEnableSurveyExpiredInfo>,
     /// Fixed-size zero-alloc slot for a typed `CtrlModeReadbackMismatch` witness on `ENABLE_FAILED`.
     pub pending_ctrl_mode_mismatch: Option<crate::driver::CtrlModeReadbackMismatchInfo>,
+    /// Fixed-size zero-alloc slot for a typed `TORQUE_OFF_WOULD_DROP` witness.
+    pub(super) pending_torque_off_refusal: Option<crate::supervisor::StoppedTorqueOffRefusal>,
     /// Consecutive stopped-hold TX ticks skipped due to `driver.try_lock()` contention.
     pub consecutive_lock_contended: u32,
     /// True once the current contiguous contention streak has escalated (>= 25 skips).
@@ -554,6 +556,7 @@ impl MeasuredHoldTracker {
             pending_feetech_survey_expired: None,
             pending_feetech_goal_mismatch: None,
             pending_ctrl_mode_mismatch: None,
+            pending_torque_off_refusal: None,
             consecutive_lock_contended: 0,
             lock_contended_escalated: false,
             dof: dof.min(crate::rt_core::mailbox::MAX_DOF),
@@ -576,6 +579,7 @@ impl MeasuredHoldTracker {
         self.pending_feetech_survey_expired = None;
         self.pending_feetech_goal_mismatch = None;
         self.pending_ctrl_mode_mismatch = None;
+        self.pending_torque_off_refusal = None;
         self.consecutive_lock_contended = 0;
         self.lock_contended_escalated = false;
     }

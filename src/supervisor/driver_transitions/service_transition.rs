@@ -748,6 +748,7 @@ impl SupervisorInner {
                         Option<(u16, bool)>,
                         Instant,
                         OwnerDriverSnapshot,
+                        Option<crate::driver::RestEnvelopeViolation>,
                     ),
                     BudgetExpired(Instant),
                     Contended,
@@ -832,6 +833,10 @@ impl SupervisorInner {
                             dof,
                             post_now,
                         );
+                        let rest_violation =
+                            matches!(r, Err(crate::driver::ArmDriverError::TorqueOffWouldDrop))
+                                .then(|| drv.last_rest_refusal_violation())
+                                .flatten();
                         DisablePollOutcome::Ran(
                             drv_now,
                             r,
@@ -840,6 +845,7 @@ impl SupervisorInner {
                             rx,
                             post_now,
                             snap,
+                            rest_violation,
                         )
                     };
                     if nonblocking_lock {
@@ -864,7 +870,16 @@ impl SupervisorInner {
                 }
                 self.scratch.ages = ages_buf;
                 self.scratch.fb.bounds = bounds_buf;
-                let (drv_now, r, frames_dispatched, dispatched_mask, rx, post_now, snap) = match poll_out {
+                let (
+                    drv_now,
+                    r,
+                    frames_dispatched,
+                    dispatched_mask,
+                    rx,
+                    post_now,
+                    snap,
+                    driver_rest_violation,
+                ) = match poll_out {
                     DisablePollOutcome::Ran(
                         drv_now,
                         r,
@@ -873,9 +888,19 @@ impl SupervisorInner {
                         rx,
                         post_now,
                         snap,
+                        rest_violation,
                     ) => {
                         self.reset_disable_lock_contention();
-                        (drv_now, r, frames_dispatched, dispatched_mask, rx, post_now, snap)
+                        (
+                            drv_now,
+                            r,
+                            frames_dispatched,
+                            dispatched_mask,
+                            rx,
+                            post_now,
+                            snap,
+                            rest_violation,
+                        )
                     }
                     DisablePollOutcome::BudgetExpired(owner_now) => {
                         self.torque_transition = Some(TorqueTransition::Disable { origin, kind });
@@ -1121,10 +1146,16 @@ impl SupervisorInner {
                                 self.clear_active_disable_retry_state();
                             }
                             let code = self.disable_step_failed_inner(e, partial_retry.is_some());
-                            if code == "TORQUE_OFF_WOULD_DROP"
-                                && self.last_stopped_torque_off_refusal.is_none()
-                            {
-                                let _ = self.eval_stopped_torque_off_nonblocking();
+                            if code == "TORQUE_OFF_WOULD_DROP" {
+                                if let Some(v) = driver_rest_violation {
+                                    self.last_stopped_torque_off_refusal = Some(
+                                        crate::supervisor::StoppedTorqueOffRefusal::from_envelope_violation(v),
+                                    );
+                                } else if self.last_stopped_torque_off_refusal.is_none() {
+                                    let _ = self.eval_stopped_torque_off_nonblocking();
+                                }
+                                self.measured_hold.pending_torque_off_refusal =
+                                    self.last_stopped_torque_off_refusal;
                             }
                             let text = if refused && !frames_dispatched {
                                 "Park torque-off refused by rest-pose gate"

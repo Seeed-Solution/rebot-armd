@@ -1269,6 +1269,16 @@ impl ArmSupervisor {
                 }
                 err
             }
+            "TORQUE_OFF_WOULD_DROP" => {
+                let refusal = handle.broker().lock().ok()
+                    .and_then(|mut b| b.take_enable_witness(request))
+                    .and_then(crate::rt_core::enable_witness::EnableWitness::into_torque_off_would_drop);
+                let names = self.hub.prep_env().map(|e| e.config.joint_names.clone()).unwrap_or_default();
+                refusal.map_or_else(
+                    || map_torque_code_to_api_error(code, safety_state_hint),
+                    |r| r.into_api_error(&names, safety_state_hint),
+                )
+            }
             "MOTOR_FAULT" => self
                 .startup_motor_fault_api_error()
                 .unwrap_or_else(|| map_torque_code_to_api_error(code, safety_state_hint)),
