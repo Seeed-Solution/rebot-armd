@@ -634,11 +634,13 @@ fn check_handshake_confirmed_parity(
 }
 
 /// Pending reducer `TorqueOffWouldDrop` refusal emitted on a load-bearing `CausalSample` whose
-/// live refusal is surfaced asynchronously when actuation/poll settles (`RejectedStale`).
+/// live refusal is surfaced asynchronously when actuation/poll settles (`DisableRefusal`).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PendingCausalRefusal {
     pub seq: u64,
     pub release_id: u64,
+    pub generation: u64,
+    pub deadline_us: u64,
     pub owner: ShadowOwner,
     pub channel: u8,
     pub refusal: RefusalCode,
@@ -664,9 +666,13 @@ fn causal_refusal_divergence_entry(
 }
 
 /// Reconcile or expire an armed [`PendingCausalRefusal`] against subsequent ordered shadow records.
-/// - Matching zero-sent `DisableRequested` `RejectedStale` reconciles cleanly (`None`).
-/// - Wrong error (e.g. `Failed`) or missing live refusal within 2 releases emits
-///   `OutcomeRefusalMismatch`.
+/// - Matching typed `DisableRefusal { live_refusal: TorqueOffWouldDrop }` on the same stop
+///   generation reconciles cleanly (`None`).
+/// - Any non-matching refusal kind (`DisableRequestExpired`, `LeaseFenced`, `EStopActive`, `Other`)
+///   or wrong generation emits `OutcomeRefusalMismatch` immediately.
+/// - Budget exhaustion or lock contention defers cleanly up to the attempt's `deadline_us` (1 s
+///   request lifetime); missing live refusal past `deadline_us` or upon a new `DisableRequest`
+///   emits `OutcomeRefusalMismatch`.
 /// - Live `Sent`/`Ambiguous` clears the pending refusal so `unmatched_live_write` (`MissingAction`)
 ///   remains the single primary divergence.
 pub(super) fn step_pending_causal_refusal_on_record(
@@ -674,41 +680,31 @@ pub(super) fn step_pending_causal_refusal_on_record(
     rec: &ShadowRecord,
 ) -> Option<ShadowDivergenceEntry> {
     let pending = (*slot)?;
-    match rec.event {
-        Some(Event::WriteResult(wr)) if wr.kind == WriteKind::DisableRequested => {
-            if !rec.live.live_disable_recipients.is_empty() {
-                *slot = None;
-                return None;
-            }
-            let all_rejected_stale = !wr.target_mask.is_empty()
-                && wr
-                    .target_mask
-                    .iter()
-                    .all(|c| wr.outcomes[c as usize] == MotorWriteOutcome::RejectedStale);
-            if all_rejected_stale {
-                *slot = None;
-                return None;
-            }
-            let all_deferred = wr.target_mask.iter().all(|c| {
-                matches!(
-                    wr.outcomes[c as usize],
-                    MotorWriteOutcome::Deferred
-                        | MotorWriteOutcome::LockContended
-                        | MotorWriteOutcome::NotTargeted
-                )
-            });
-            if all_deferred {
-                return None;
-            }
+    if rec.event.is_none() {
+        if let Some(live_ref) = rec.live.live_refusal {
             *slot = None;
-            Some(causal_refusal_divergence_entry(
+            if rec.join.generation == pending.generation
+                && live_ref == super::shadow::LiveRefusalKind::TorqueOffWouldDrop
+            {
+                return None;
+            }
+            return Some(causal_refusal_divergence_entry(
                 pending,
                 rec.now_us,
                 format!(
-                    "reducer refused ({:?}) on causal_sample ch={} at release {}, but live reported non-refusal disable write outcome at release {}",
-                    pending.refusal, pending.channel, pending.release_id, rec.release_id
+                    "reducer refused ({:?}, gen={}) on causal_sample ch={} at release {}, but live surfaced {:?} (gen={}) at release {}",
+                    pending.refusal, pending.generation, pending.channel, pending.release_id,
+                    live_ref, rec.join.generation, rec.release_id
                 ),
-            ))
+            ));
+        }
+    }
+    match rec.event {
+        Some(Event::WriteResult(wr))
+            if wr.kind == WriteKind::DisableRequested && !rec.live.live_disable_recipients.is_empty() =>
+        {
+            *slot = None;
+            None
         }
         Some(Event::Stop { .. }) => {
             *slot = None;
@@ -720,19 +716,21 @@ pub(super) fn step_pending_causal_refusal_on_record(
                 pending,
                 rec.now_us,
                 format!(
-                    "reducer refused ({:?}) on causal_sample ch={} at release {}, but live started a new disable without surfacing refusal",
-                    pending.refusal, pending.channel, pending.release_id
+                    "reducer refused ({:?}, gen={}) on causal_sample ch={} at release {}, but live started a new disable without surfacing TorqueOffWouldDrop",
+                    pending.refusal, pending.generation, pending.channel, pending.release_id
                 ),
             ))
         }
-        Some(Event::Release { .. }) if rec.release_id > pending.release_id.saturating_add(2) => {
+        Some(Event::Release { .. } | Event::TransitionWake { .. })
+            if rec.now_us >= pending.deadline_us =>
+        {
             *slot = None;
             Some(causal_refusal_divergence_entry(
                 pending,
                 rec.now_us,
                 format!(
-                    "reducer refused ({:?}) on causal_sample ch={} at release {}, but live never surfaced a rest-gate refusal by release {}",
-                    pending.refusal, pending.channel, pending.release_id, rec.release_id
+                    "reducer refused ({:?}, gen={}) on causal_sample ch={} at release {}, but live never surfaced TorqueOffWouldDrop before deadline {}",
+                    pending.refusal, pending.generation, pending.channel, pending.release_id, pending.deadline_us
                 ),
             ))
         }
@@ -740,13 +738,15 @@ pub(super) fn step_pending_causal_refusal_on_record(
     }
 }
 
-/// Returns `Ok(true)` when a reducer refusal on a non-request event (`Stop` preemption or
+/// Returns `(true, prev_div)` when a reducer refusal on a non-request event (`Stop` preemption or
 /// load-bearing `CausalSample` rest-gate veto) is legitimately surfaced asynchronously on live;
-/// for load-bearing `CausalSample`, arms `slot` so a missing or mismatched live refusal still
-/// produces `OutcomeRefusalMismatch`. Explicit gripper/tool payload vetoes are never deferred.
+/// for load-bearing `CausalSample`, arms `slot` with the attempt's generation and `deadline_us`
+/// so a missing or mismatched live refusal still produces `OutcomeRefusalMismatch`.
+/// Explicit gripper/tool payload vetoes are never deferred.
 pub(super) fn try_defer_async_reducer_refusal(
     slot: &mut Option<PendingCausalRefusal>,
     state: Option<&TorqueState>,
+    prev_state: Option<&TorqueState>,
     rec: &ShadowRecord,
     pr: RefusalCode,
 ) -> (bool, Option<ShadowDivergenceEntry>) {
@@ -763,9 +763,14 @@ pub(super) fn try_defer_async_reducer_refusal(
                 .is_some_and(|ch| matches!(ch.role, JointRole::LoadBearing))
         });
         if pr == RefusalCode::TorqueOffWouldDrop && is_load_bearing {
+            let deadline_us = prev_state
+                .and_then(|st| st.groups[0].disable_tx.map(|tx| tx.deadline_us))
+                .unwrap_or_else(|| rec.now_us.saturating_add(1_000_000));
             let expired = slot.replace(PendingCausalRefusal {
                 seq: rec.seq,
                 release_id: rec.release_id,
+                generation: rec.join.generation,
+                deadline_us,
                 owner: rec.owner,
                 channel: sample.channel,
                 refusal: pr,
@@ -775,8 +780,8 @@ pub(super) fn try_defer_async_reducer_refusal(
                     prev,
                     rec.now_us,
                     format!(
-                        "reducer refused ({:?}) on causal_sample ch={} at release {}, superseded at release {} without live refusal",
-                        prev.refusal, prev.channel, prev.release_id, rec.release_id
+                        "reducer refused ({:?}, gen={}) on causal_sample ch={} at release {}, superseded at release {} without live refusal",
+                        prev.refusal, prev.generation, prev.channel, prev.release_id, rec.release_id
                     ),
                 )
             });

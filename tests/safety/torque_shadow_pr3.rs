@@ -1183,78 +1183,39 @@ fn pr3_feetech_undispatched_tail_rest_gate_refusal_matches_reducer() {
     let clock = Arc::new(MockClock::new());
     let axis1_steps = Arc::new(AtomicU16::new(2048));
     let mut drv = FeetechArmDriver::new(
-        ScriptedFeetechBus {
-            clock: clock.clone(),
-            rx: VecDeque::new(),
-            axis1_steps: axis1_steps.clone(),
-        },
+        ScriptedFeetechBus { clock: clock.clone(), rx: VecDeque::new(), axis1_steps: axis1_steps.clone() },
         vec![1, 2, 3, 4, 5, 6],
-    )
-    .with_tx_echo(Some(false))
-    .with_calibrated(true);
-    drv.set_estop_gate(armd::rt_core::urgent::EstopGate::new(
-        Arc::new(AtomicU64::new(0)),
-        Arc::new(AtomicU64::new(0)),
-    ));
+    ).with_tx_echo(Some(false)).with_calibrated(true);
+    drv.set_estop_gate(armd::rt_core::urgent::EstopGate::new(Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0))));
     drv.set_abort_flag(Arc::new(AtomicBool::new(false)));
     let mut arm_joints = [0; MAX_DOF];
-    for (i, slot) in arm_joints.iter_mut().enumerate().take(6) {
-        *slot = i;
-    }
+    for (i, slot) in arm_joints.iter_mut().enumerate().take(6) { *slot = i; }
     drv.set_stopped_disable_gate(StoppedDisableGate {
-        safety_stopped: Arc::new(AtomicBool::new(false)),
-        has_resting_pose: true,
-        arm_joints,
-        arm_joints_len: 6,
-        rest_positions: [0.0; MAX_DOF],
-        rest_pose_tolerance_rad: 0.05,
+        safety_stopped: Arc::new(AtomicBool::new(false)), has_resting_pose: true,
+        arm_joints, arm_joints_len: 6, rest_positions: [0.0; MAX_DOF], rest_pose_tolerance_rad: 0.05,
     });
     let mut env = RestPoseEnvelope::from_config(&ArmConfig::default());
-    env.has_resting_pose = true;
-    env.policy_valid = true;
-    env.arm_joints[..6].copy_from_slice(&[0, 1, 2, 3, 4, 5]);
-    env.arm_joints_len = 6;
-    env.rest_positions.fill(0.0);
-    env.position_tolerances.fill(0.05);
-    env.max_velocities.fill(0.5);
-    env.max_total_deviation = 0.2;
-    drv.set_rest_envelope(env);
-    drv.set_rt_mode(true);
-    drv.set_shadow_enabled(true);
+    env.has_resting_pose = true; env.policy_valid = true;
+    env.arm_joints[..6].copy_from_slice(&[0, 1, 2, 3, 4, 5]); env.arm_joints_len = 6;
+    env.rest_positions.fill(0.0); env.position_tolerances.fill(0.05);
+    env.max_velocities.fill(0.5); env.max_total_deviation = 0.2;
+    drv.set_rest_envelope(env); drv.set_rt_mode(true); drv.set_shadow_enabled(true);
 
-    let (mut rt, hub) =
-        ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Feetech, true, Some(clock.clone()));
+    let (mut rt, hub) = ShadowRuntime::new_with_hub(&cfg, true, VendorKind::Feetech, true, Some(clock.clone()));
     rt.set_owner(ShadowOwner::Executor);
     rt.reinit_for_driver_synced(
-        &cfg,
-        VendorKind::Feetech,
-        Some(clock.clone()),
-        armd::torque::shadow::LiveBootSync {
-            live_is_torqued: true,
-            live_stopped: true,
-            ..Default::default()
-        },
+        &cfg, VendorKind::Feetech, Some(clock.clone()),
+        armd::torque::shadow::LiveBootSync { live_is_torqued: true, live_stopped: true, ..Default::default() },
     );
 
     let mut states = vec![JointState::default(); 6];
     let mut scratch = Vec::with_capacity(6);
-    // 2 causal releases at rest -> PendingDrainOrWindow (AwaitRestGate).
     for seq in 1..=2u64 {
         clock.advance(Duration::from_millis(20));
         let now = clock.now();
         let cutoff = now + Duration::from_millis(10);
-        rt.enqueue(ShadowInputKind::Release {
-            release_seq: seq,
-            live_intent: TorqueIntent::On,
-            live_is_torqued: true,
-            live_stopped: true,
-        });
-        drv.begin_release(ReleaseIo {
-            release_seq: seq,
-            tx_cutoff: cutoff,
-            rx_remaining: 64,
-            tx_remaining: 16,
-        });
+        rt.enqueue(ShadowInputKind::Release { release_seq: seq, live_intent: TorqueIntent::On, live_is_torqued: true, live_stopped: true });
+        drv.begin_release(ReleaseIo { release_seq: seq, tx_cutoff: cutoff, rx_remaining: 64, tx_remaining: 16 });
         let _ = drv.read_joint_states_budgeted(&mut states, cutoff, 64);
         let _ = drv.service_post_output();
         let _ = drv.read_cached_joint_states_into(&mut states);
@@ -1455,9 +1416,9 @@ fn pr3_feetech_undispatched_tail_rest_gate_refusal_matches_reducer() {
         "dropped live hold after rest-gate refusal must flag ExtraAction: {neg_snap:?}"
     );
 
-    // Negative check 2: if live ignores the out-of-tolerance sample and never surfaces a refusal
-    // within 2 releases, shadow MUST flag OutcomeRefusalMismatch; and if live sends an unexpected
-    // disable frame after the veto, shadow MUST flag MissingAction (unmatched live write).
+    // Negative check 2: (a) wrong live refusal reason (DisableRequestExpired) after causal veto
+    // MUST immediately flag OutcomeRefusalMismatch; (b) missing refusal past the 1 s deadline MUST
+    // flag OutcomeRefusalMismatch; (c) unexpected sent disable frame MUST flag MissingAction.
     clock.advance(Duration::from_millis(20));
     rt.enqueue(ShadowInputKind::DisableRequest {
         live_op_id: 2, explicit_release_authorized: false, live_refusal: None,
@@ -1471,12 +1432,40 @@ fn pr3_feetech_undispatched_tail_rest_gate_refusal_matches_reducer() {
         reported_enabled: Some(true), correlated_after_write_done: Some(t_veto),
         poll_issued: Some(t_veto), provenance: EvidenceProvenance::HardwareCausal,
     }));
-    for seq in 7..=9u64 {
+    // (a) Live surfaces DisableRequestExpired (mapped to Other, NOT TorqueOffWouldDrop) -> mismatch!
+    let exp_err: Result<armd::driver::TorqueProgress, ArmDriverError> = Err(ArmDriverError::DisableRequestExpired);
+    rt.tap_driver_torque_progress_post_call(&mut drv, WriteKind::DisableRequested, 0, &exp_err, 6, t_veto);
+    rt.flush_and_drain_sync();
+    assert_eq!(hub.snapshot().taxonomy.outcome_refusal_mismatch, 1, "wrong refusal reason must flag OutcomeRefusalMismatch");
+
+    // (b) Delayed poll past 1 s request deadline with no live refusal -> mismatch; (c) sent frame -> MissingAction.
+    clock.advance(Duration::from_millis(20));
+    rt.enqueue(ShadowInputKind::DisableRequest {
+        live_op_id: 3, explicit_release_authorized: false, live_refusal: None,
+        live_intent: TorqueIntent::On, live_is_torqued: true, live_stopped: true,
+    });
+    let t_veto2 = clock.now();
+    rt.enqueue(ShadowInputKind::DriverObs(ShadowDriverObs::CausalSample {
+        channel: 1, sample_id: 901,
+        stamp: RxStampKind::Valid { rx_at: t_veto2, drift_ns: 0, live_post_settle: true },
+        decode_now: t_veto2, position_rad: 0.46, velocity_rad_s: Some(0.0), temperature_c: Some(30.0),
+        reported_enabled: Some(true), correlated_after_write_done: Some(t_veto2),
+        poll_issued: Some(t_veto2), provenance: EvidenceProvenance::HardwareCausal,
+    }));
+    // Contended/deferred for 4 releases (< 1 s) must NOT falsely expire yet:
+    for seq in 7..=10u64 {
         clock.advance(Duration::from_millis(20));
         rt.enqueue(ShadowInputKind::Release {
             release_seq: seq, live_intent: TorqueIntent::On, live_is_torqued: true, live_stopped: true,
         });
     }
+    rt.flush_and_drain_sync();
+    assert_eq!(hub.snapshot().taxonomy.outcome_refusal_mismatch, 1, "delayed valid poll within 1 s must not falsely expire");
+    // Past 1 s deadline -> expires as OutcomeRefusalMismatch!
+    clock.advance(Duration::from_millis(1000));
+    rt.enqueue(ShadowInputKind::Release {
+        release_seq: 11, live_intent: TorqueIntent::On, live_is_torqued: true, live_stopped: true,
+    });
     let mut sent = [MotorWriteOutcome::NotTargeted; armd::torque::MAX_CHANNELS];
     for s in sent.iter_mut().take(6) { *s = MotorWriteOutcome::Sent; }
     let t_bad = clock.now();
@@ -1486,6 +1475,6 @@ fn pr3_feetech_undispatched_tail_rest_gate_refusal_matches_reducer() {
     }));
     rt.flush_and_drain_sync();
     let neg2 = hub.snapshot();
-    assert_eq!(neg2.taxonomy.outcome_refusal_mismatch, 1, "missing live refusal must flag OutcomeRefusalMismatch: {neg2:?}");
+    assert_eq!(neg2.taxonomy.outcome_refusal_mismatch, 2, "missing live refusal past 1 s deadline must flag OutcomeRefusalMismatch: {neg2:?}");
     assert_eq!(neg2.taxonomy.missing_action, 1, "unexpected sent disable frame after veto must flag MissingAction: {neg2:?}");
 }

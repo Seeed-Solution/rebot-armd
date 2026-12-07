@@ -807,6 +807,9 @@ pub enum ShadowInputKind {
     RestEnvelopeUpdate {
         verdict: super::pr3_model::RestEnvelopeVerdict,
     },
+    DisableRefusal {
+        live_refusal: LiveRefusalKind,
+    },
     ProcessExitDeferred {
         deadline_us: u64,
     },
@@ -1639,6 +1642,11 @@ impl ShadowRuntime {
                 let gap = (verdict == super::pr3_model::RestEnvelopeVerdict::Unobserved)
                     .then_some(CoverageGapKind::RestGateUnobserved);
                 self.emit_record(seq, now_us, ShadowRecordKind::Step, Some(event), rt_actions, LiveDecisionSummary::default(), JoinMeta::default(), gap, None);
+            }
+            ShadowInputKind::DisableRefusal { live_refusal } => {
+                let now_us = self.clock.advance_now_us(input.edge_instant);
+                let gen = self.state_ref().groups[0].stop_generation;
+                self.emit_record(seq, now_us, ShadowRecordKind::CoverageGapOnly, None, ActionSummary::default(), LiveDecisionSummary { live_refusal: Some(live_refusal), ..LiveDecisionSummary::default() }, JoinMeta { generation: gen, ..JoinMeta::default() }, None, None);
             }
             ShadowInputKind::ProcessExitDeferred { deadline_us } => {
                 let now_us = self.clock.advance_now_us(input.edge_instant);
@@ -3783,7 +3791,7 @@ impl TorqueShadowConsumer {
             }
             (Some(pr), None) => {
                 let (deferred, prev_div) = super::shadow_parity::try_defer_async_reducer_refusal(
-                    &mut self.pending_causal_refusal, self.state.as_deref(), rec, pr,
+                    &mut self.pending_causal_refusal, self.state.as_deref(), self.prev_state.as_deref(), rec, pr,
                 );
                 if let Some(div) = prev_div { self.push_divergence(div, atomics); }
                 if !deferred {

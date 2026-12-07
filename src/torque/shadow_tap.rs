@@ -1016,6 +1016,17 @@ impl ReleaseTapBuffer {
                             now,
                             order_seq,
                         );
+                        if kind == WriteKind::DisableRequested && new_sent == 0 {
+                            let seq = bump_order_seq(order_seq);
+                            self.push(
+                                now,
+                                ORDER_RANK_NORMAL,
+                                seq,
+                                ShadowInputKind::DisableRefusal {
+                                    live_refusal: map_driver_err_to_live_refusal(err),
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -1037,6 +1048,16 @@ impl ReleaseTapBuffer {
 impl Default for ReleaseTapBuffer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Map a live `ArmDriverError` returned by a disable call to a typed shadow `LiveRefusalKind`.
+#[inline]
+pub fn map_driver_err_to_live_refusal(err: &ArmDriverError) -> super::shadow::LiveRefusalKind {
+    match err {
+        ArmDriverError::TorqueOffWouldDrop => super::shadow::LiveRefusalKind::TorqueOffWouldDrop,
+        ArmDriverError::EstopInhibited => super::shadow::LiveRefusalKind::EStopActive,
+        _ => super::shadow::LiveRefusalKind::Other,
     }
 }
 
@@ -1294,6 +1315,19 @@ impl crate::torque::shadow::ShadowRuntime {
                             now,
                             order_seq,
                         );
+                        if kind == WriteKind::DisableRequested && w.sent_mask == 0 {
+                            if let Err(err) = res {
+                                let seq = bump_order_seq(order_seq);
+                                inner.tap_buf.push(
+                                    now,
+                                    ORDER_RANK_NORMAL,
+                                    seq,
+                                    ShadowInputKind::DisableRefusal {
+                                        live_refusal: map_driver_err_to_live_refusal(err),
+                                    },
+                                );
+                            }
+                        }
                     }
                 }
             }

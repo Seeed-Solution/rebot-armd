@@ -377,8 +377,10 @@ impl StoppedTorqueOffRefusal {
     }
 
     /// Zero-allocation bounded writer into a preallocated `String` (`action_msg_spares`): never
-    /// grows or reallocates past `dst.capacity()`.
+    /// grows or reallocates past `dst.capacity()`. Formats the numeric suffix first on the stack
+    /// so an oversized joint name falls back to `Jn` without truncating the quantity or limit.
     pub fn write_short_message_bounded(self, joint_names: &[String], dst: &mut String) {
+        use core::fmt::Write;
         struct BoundedStringWriter<'a>(&'a mut String);
         impl core::fmt::Write for BoundedStringWriter<'_> {
             fn write_str(&mut self, s: &str) -> core::fmt::Result {
@@ -399,13 +401,46 @@ impl StoppedTorqueOffRefusal {
                 Ok(())
             }
         }
-        const SUFFIX_RESERVE: usize = 48;
-        let max_name_len = dst
-            .capacity()
-            .saturating_sub(dst.len())
-            .saturating_sub(SUFFIX_RESERVE);
+        let mut suffix = crate::safety::BoundedText::<128>::empty();
+        let axis_idx = match self {
+            Self::JointOutsideRest { joint_index, position, rest, tolerance } => {
+                let err = (position - rest).abs();
+                let _ = write!(&mut suffix, " position error {err:.3} rad > {tolerance:.3} rad");
+                Some(joint_index)
+            }
+            Self::JointMoving { joint_index, velocity, max_velocity } => {
+                let v = velocity.abs();
+                let _ = write!(&mut suffix, " velocity {v:.3} rad/s > {max_velocity:.3} rad/s");
+                Some(joint_index)
+            }
+            Self::SupportLoadExceeded { joint_index, load, max_load } => {
+                let l = load.abs();
+                let _ = write!(&mut suffix, " load {l:.3} > {max_load:.3}");
+                Some(joint_index)
+            }
+            Self::SupportTorqueExceeded { joint_index, torque, max_torque } => {
+                let t = torque.abs();
+                let _ = write!(&mut suffix, " torque {t:.3} Nm > {max_torque:.3} Nm");
+                Some(joint_index)
+            }
+            _ => None,
+        };
         let mut w = BoundedStringWriter(dst);
-        self.write_short_message_with_name_cap(joint_names, max_name_len, &mut w);
+        if let Some(idx) = axis_idx {
+            let rem = w.0.capacity().saturating_sub(w.0.len());
+            let max_name_len = rem.saturating_sub(suffix.as_str().len());
+            if let Some(name) = joint_names
+                .get(idx)
+                .filter(|s| !s.is_empty() && s.len() <= max_name_len)
+            {
+                let _ = w.write_str(name);
+            } else {
+                let _ = write!(&mut w, "J{}", idx + 1);
+            }
+            let _ = w.write_str(suffix.as_str());
+        } else {
+            self.write_short_message_with_name_cap(joint_names, usize::MAX, &mut w);
+        }
     }
 
     /// Off-RT wire `ApiError` with a short message (one axis, one number, the limit) and extra
@@ -903,11 +938,21 @@ mod refusal_diag_tests {
         let details = missing.into_api_error(&names, None).details.unwrap();
         assert_eq!(details["reason"], "no_resting_pose");
 
-        // 5. Oversized joint name falls back to Jn so quantity + limit are never truncated.
-        let long_names = vec!["x".repeat(250), "y".repeat(250)];
-        let mut small = String::with_capacity(64);
-        pos.write_short_message_bounded(&long_names, &mut small);
-        assert_eq!(small.capacity(), 64, "bounded write must not reallocate");
-        assert_eq!(small, "J2 position error 0.340 rad > 0.150 rad");
+        // 5. Oversized joint name or extreme value falls back to Jn so quantity + limit fit.
+        let long_names = vec!["x".repeat(48), "y".repeat(48)];
+        let mut small = String::with_capacity(96);
+        let extreme = StoppedTorqueOffRefusal::from_envelope_violation(
+            RestEnvelopeViolation::JointMoving {
+                joint: 1,
+                velocity: f32::MAX,
+                max_velocity: 0.1,
+            },
+        );
+        extreme.write_short_message_bounded(&long_names, &mut small);
+        assert_eq!(small.capacity(), 96, "bounded write must not reallocate");
+        assert!(
+            small.starts_with("J2 velocity ") && small.ends_with("> 0.100 rad/s"),
+            "fallback must keep full limit: {small:?}"
+        );
     }
 }

@@ -1246,7 +1246,9 @@ impl SupervisorInner {
             self.requested_disable.clear();
             self.last_disable_attempt = None;
             self.background_disable_retry = None;
-            if self.torque_off_stopped() { let _ = self.eval_stopped_torque_off_nonblocking(); }
+            if self.torque_off_stopped() && self.last_stopped_torque_off_refusal.is_none() {
+                let _ = self.eval_stopped_torque_off_nonblocking();
+            }
         }
         let already_stopped = self.torque_off_stopped();
         let detail = (!already_stopped && !refused).then(|| {
