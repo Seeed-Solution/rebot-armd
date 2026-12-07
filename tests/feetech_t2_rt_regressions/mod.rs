@@ -13,6 +13,8 @@ mod thermal;
 mod enable_failed_disarm;
 #[cfg(feature = "testing")]
 mod clear_fault_proof_gate;
+#[cfg(feature = "testing")]
+mod safe_hold_schedule;
 
 const TORQUE: usize = REG_TORQUE_ENABLE as usize;
 const OVERLOAD: u8 = 0x20;
