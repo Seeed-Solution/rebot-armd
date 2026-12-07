@@ -815,6 +815,32 @@ impl ReleaseTapBuffer {
         now: Instant,
         order_seq: &mut u64,
     ) {
+        self.tap_write_post_call_with_seq_attributed_refusal(
+            drv,
+            kind,
+            target_mask_u64,
+            sent_mask_u64,
+            unsent_outcome,
+            attribution,
+            None,
+            now,
+            order_seq,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tap_write_post_call_with_seq_attributed_refusal(
+        &mut self,
+        drv: &dyn ArmDriver,
+        kind: WriteKind,
+        target_mask_u64: u64,
+        sent_mask_u64: u64,
+        unsent_outcome: MotorWriteOutcome,
+        attribution: DispatchAttribution,
+        live_refusal: Option<super::shadow::LiveRefusalKind>,
+        now: Instant,
+        order_seq: &mut u64,
+    ) {
         let mut target_mask = ChannelMask::EMPTY;
         let mut outcomes = [MotorWriteOutcome::NotTargeted; MAX_CHANNELS];
         for axis in 0..MAX_CHANNELS {
@@ -831,21 +857,20 @@ impl ReleaseTapBuffer {
         }
         if !target_mask.is_empty() {
             let seq = bump_order_seq(order_seq);
-            self.push_attributed(
+            let obs = ShadowDriverObs::WriteResult {
+                device: 0,
+                kind,
+                write_done: now,
                 now,
-                ORDER_RANK_NORMAL,
-                seq,
-                ShadowInputKind::DriverObs(ShadowDriverObs::WriteResult {
-                    device: 0,
-                    kind,
-                    write_done: now,
-                    now,
-                    target_mask,
-                    outcomes,
-                    ambiguous_gap: false,
-                }),
-                attribution,
-            );
+                target_mask,
+                outcomes,
+                ambiguous_gap: false,
+            };
+            let input_kind = match live_refusal {
+                Some(lr) => ShadowInputKind::DriverObsWithRefusal(obs, lr),
+                None => ShadowInputKind::DriverObs(obs),
+            };
+            self.push_attributed(now, ORDER_RANK_NORMAL, seq, input_kind, attribution);
         }
         self.pull_driver_quarantines_with_seq(drv, order_seq);
     }
@@ -1007,26 +1032,19 @@ impl ReleaseTapBuffer {
                             let rem = full_mask & !prev_dispatched_mask;
                             if rem != 0 { rem } else { full_mask }
                         };
-                        self.tap_write_post_call_with_seq(
+                        let live_refusal = (kind == WriteKind::DisableRequested && new_sent == 0)
+                            .then(|| map_driver_err_to_live_refusal(err));
+                        self.tap_write_post_call_with_seq_attributed_refusal(
                             drv,
                             kind,
                             target_mask,
                             new_sent,
                             map_driver_err_to_outcome(err),
+                            DispatchAttribution::PerAxis,
+                            live_refusal,
                             now,
                             order_seq,
                         );
-                        if kind == WriteKind::DisableRequested && new_sent == 0 {
-                            let seq = bump_order_seq(order_seq);
-                            self.push(
-                                now,
-                                ORDER_RANK_NORMAL,
-                                seq,
-                                ShadowInputKind::DisableRefusal {
-                                    live_refusal: map_driver_err_to_live_refusal(err),
-                                },
-                            );
-                        }
                     }
                 }
             }
@@ -1305,29 +1323,20 @@ impl crate::torque::shadow::ShadowRuntime {
                 {
                     let order_seq = &mut self.next_order_seq;
                     if let Some(ref mut inner) = self.inner {
-                        inner.tap_buf.tap_write_post_call_with_seq_attributed(
+                        let live_refusal = (kind == WriteKind::DisableRequested && w.sent_mask == 0)
+                            .then(|| res.as_ref().err().map(map_driver_err_to_live_refusal))
+                            .flatten();
+                        inner.tap_buf.tap_write_post_call_with_seq_attributed_refusal(
                             drv,
                             kind,
                             w.target_mask,
                             w.sent_mask,
                             w.unsent_outcome,
                             w.attribution,
+                            live_refusal,
                             now,
                             order_seq,
                         );
-                        if kind == WriteKind::DisableRequested && w.sent_mask == 0 {
-                            if let Err(err) = res {
-                                let seq = bump_order_seq(order_seq);
-                                inner.tap_buf.push(
-                                    now,
-                                    ORDER_RANK_NORMAL,
-                                    seq,
-                                    ShadowInputKind::DisableRefusal {
-                                        live_refusal: map_driver_err_to_live_refusal(err),
-                                    },
-                                );
-                            }
-                        }
                     }
                 }
             }

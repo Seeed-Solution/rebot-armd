@@ -680,31 +680,49 @@ pub(super) fn step_pending_causal_refusal_on_record(
     rec: &ShadowRecord,
 ) -> Option<ShadowDivergenceEntry> {
     let pending = (*slot)?;
-    if rec.event.is_none() {
-        if let Some(live_ref) = rec.live.live_refusal {
-            *slot = None;
-            if rec.join.generation == pending.generation
-                && live_ref == super::shadow::LiveRefusalKind::TorqueOffWouldDrop
-            {
+    match rec.event {
+        Some(Event::WriteResult(wr)) if wr.kind == WriteKind::DisableRequested => {
+            if !rec.live.live_disable_recipients.is_empty() {
+                *slot = None;
                 return None;
             }
-            return Some(causal_refusal_divergence_entry(
+            if let Some(live_ref) = rec.live.live_refusal {
+                *slot = None;
+                if rec.join.generation == pending.generation
+                    && live_ref == super::shadow::LiveRefusalKind::TorqueOffWouldDrop
+                {
+                    return None;
+                }
+                return Some(causal_refusal_divergence_entry(
+                    pending,
+                    rec.now_us,
+                    format!(
+                        "reducer refused ({:?}, gen={}) on causal_sample ch={} at release {}, but live surfaced {:?} (gen={}) at release {}",
+                        pending.refusal, pending.generation, pending.channel, pending.release_id,
+                        live_ref, rec.join.generation, rec.release_id
+                    ),
+                ));
+            }
+            let all_deferred = wr.target_mask.iter().all(|c| {
+                matches!(
+                    wr.outcomes[c as usize],
+                    MotorWriteOutcome::Deferred
+                        | MotorWriteOutcome::LockContended
+                        | MotorWriteOutcome::NotTargeted
+                )
+            });
+            if all_deferred {
+                return None;
+            }
+            *slot = None;
+            Some(causal_refusal_divergence_entry(
                 pending,
                 rec.now_us,
                 format!(
-                    "reducer refused ({:?}, gen={}) on causal_sample ch={} at release {}, but live surfaced {:?} (gen={}) at release {}",
-                    pending.refusal, pending.generation, pending.channel, pending.release_id,
-                    live_ref, rec.join.generation, rec.release_id
+                    "reducer refused ({:?}, gen={}) on causal_sample ch={} at release {}, but live reported untyped disable write error at release {}",
+                    pending.refusal, pending.generation, pending.channel, pending.release_id, rec.release_id
                 ),
-            ));
-        }
-    }
-    match rec.event {
-        Some(Event::WriteResult(wr))
-            if wr.kind == WriteKind::DisableRequested && !rec.live.live_disable_recipients.is_empty() =>
-        {
-            *slot = None;
-            None
+            ))
         }
         Some(Event::Stop { .. }) => {
             *slot = None;

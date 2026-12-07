@@ -807,9 +807,7 @@ pub enum ShadowInputKind {
     RestEnvelopeUpdate {
         verdict: super::pr3_model::RestEnvelopeVerdict,
     },
-    DisableRefusal {
-        live_refusal: LiveRefusalKind,
-    },
+    DriverObsWithRefusal(ShadowDriverObs, LiveRefusalKind),
     ProcessExitDeferred {
         deadline_us: u64,
     },
@@ -1643,11 +1641,6 @@ impl ShadowRuntime {
                     .then_some(CoverageGapKind::RestGateUnobserved);
                 self.emit_record(seq, now_us, ShadowRecordKind::Step, Some(event), rt_actions, LiveDecisionSummary::default(), JoinMeta::default(), gap, None);
             }
-            ShadowInputKind::DisableRefusal { live_refusal } => {
-                let now_us = self.clock.advance_now_us(input.edge_instant);
-                let gen = self.state_ref().groups[0].stop_generation;
-                self.emit_record(seq, now_us, ShadowRecordKind::CoverageGapOnly, None, ActionSummary::default(), LiveDecisionSummary { live_refusal: Some(live_refusal), ..LiveDecisionSummary::default() }, JoinMeta { generation: gen, ..JoinMeta::default() }, None, None);
-            }
             ShadowInputKind::ProcessExitDeferred { deadline_us } => {
                 let now_us = self.clock.advance_now_us(input.edge_instant);
                 let event = Event::ProcessExitDeferred {
@@ -1668,7 +1661,8 @@ impl ShadowRuntime {
                     None,
                 );
             }
-            ShadowInputKind::DriverObs(obs) => self.process_driver_obs(seq, obs, input.attribution),
+            ShadowInputKind::DriverObs(obs) => self.process_driver_obs(seq, obs, input.attribution, None),
+            ShadowInputKind::DriverObsWithRefusal(obs, lr) => self.process_driver_obs(seq, obs, input.attribution, Some(lr)),
             ShadowInputKind::Release {
                 release_seq: _,
                 live_intent,
@@ -2465,6 +2459,7 @@ impl ShadowRuntime {
         seq: u64,
         obs: ShadowDriverObs,
         dispatch_attribution: super::shadow_dispatch::DispatchAttribution,
+        write_live_refusal: Option<LiveRefusalKind>,
     ) {
         match obs {
             ShadowDriverObs::CausalSample {
@@ -2723,7 +2718,10 @@ impl ShadowRuntime {
                     rt_actions,
                     LiveDecisionSummary {
                         comparable: is_comparable,
-                        live_refusal: (kind == WriteKind::Enable && any_fatal && !unmatched).then_some(LiveRefusalKind::EnableFailed),
+                        live_refusal: write_live_refusal.or_else(|| {
+                            (kind == WriteKind::Enable && any_fatal && !unmatched)
+                                .then_some(LiveRefusalKind::EnableFailed)
+                        }),
                         live_intent,
                         live_enable_started: kind == WriteKind::Enable && !sent_or_ambig.is_empty(),
                         live_disable_kind,
