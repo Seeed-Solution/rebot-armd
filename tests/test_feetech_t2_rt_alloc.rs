@@ -139,7 +139,7 @@ struct RegisterBus {
     sent: u16,
     goals: u16,
     goals_by_axis: [u16; AXES],
-    reads: u16,
+    reads: u64,
     register_writes: u16,
     flushes: u16,
     stop_during_prepare: bool,
@@ -148,7 +148,7 @@ struct RegisterBus {
     ignored_relocks: u8,
     relock_attempts: u16,
     lock_readbacks: [u16; 2],
-    pose_reads: u16,
+    pose_reads: u64,
     explicit_enables: u16,
     disables: u16,
     last_torque_len: u8,
@@ -415,7 +415,7 @@ impl Bus {
         }
     }
 
-    fn observed(&self) -> (u16, u16, u16, u16) {
+    fn observed(&self) -> (u16, u16, u16, u64) {
         let bus = self.wire.lock().unwrap();
         (bus.attempted, bus.sent, bus.goals, bus.reads)
     }
