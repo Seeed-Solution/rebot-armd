@@ -37,6 +37,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         fence.authority_deadline = Some(deadline);
         self.rt_cancel_read();
         self.rt.finished = None;
+        self.rt.last_rest_refusal_violation = None;
         self.rt.disable_keys.commit_started(ctx);
         self.rt.transition = Some(Transition {
             disable: Some(DisableKind::DisableRequested { started_at }),
@@ -177,7 +178,10 @@ impl<T: Transport> FeetechArmDriver<T> {
         if !job.protective() {
             match self.rest_gate_result() {
                 (RestPoseGateStatus::Confirmed, _, Some(expiry)) => deadline = deadline.min(expiry),
-                (RestPoseGateStatus::RefusedNonRest, _, _) => return Err(ArmDriverError::TorqueOffWouldDrop),
+                (RestPoseGateStatus::RefusedNonRest, violation, _) => {
+                    self.rt.last_rest_refusal_violation = violation;
+                    return Err(ArmDriverError::TorqueOffWouldDrop);
+                }
                 _ => return Ok(()),
             }
         }

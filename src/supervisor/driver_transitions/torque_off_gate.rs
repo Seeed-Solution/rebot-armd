@@ -224,6 +224,7 @@ impl SupervisorInner {
             }
             Ok(Ok(())) => {
                 self.last_stopped_torque_off_refusal = None;
+                self.measured_hold.pending_torque_off_refusal = None;
                 Ok(())
             }
             Ok(Err(crate::supervisor::StoppedTorqueOffRefusal::StaleOrMissingFeedback)) => {
@@ -234,17 +235,20 @@ impl SupervisorInner {
                     }
                     Ok(true) => {
                         self.last_stopped_torque_off_refusal = None;
+                        self.measured_hold.pending_torque_off_refusal = None;
                         Ok(())
                     }
                     Ok(false) => {
-                        self.last_stopped_torque_off_refusal =
-                            Some(crate::supervisor::StoppedTorqueOffRefusal::StaleOrMissingFeedback);
+                        let r = crate::supervisor::StoppedTorqueOffRefusal::StaleOrMissingFeedback;
+                        self.last_stopped_torque_off_refusal = Some(r);
+                        self.measured_hold.pending_torque_off_refusal = Some(r);
                         Err("TORQUE_OFF_WOULD_DROP")
                     }
                 }
             }
             Ok(Err(r)) => {
                 self.last_stopped_torque_off_refusal = Some(r);
+                self.measured_hold.pending_torque_off_refusal = Some(r);
                 Err("TORQUE_OFF_WOULD_DROP")
             }
         }
@@ -877,7 +881,10 @@ impl SupervisorInner {
                         dof,
                         post_now,
                     );
-                    (res, requested_at, post_now, disable_kind, ctx, frames_dispatched, dispatched_mask, snap)
+                    let rest_violation = matches!(res, Err(crate::driver::ArmDriverError::TorqueOffWouldDrop))
+                        .then(|| drv.last_rest_refusal_violation())
+                        .flatten();
+                    (res, requested_at, post_now, disable_kind, ctx, frames_dispatched, dispatched_mask, snap, rest_violation)
                 }) {
                     Ok(v) => Ok(v),
                     Err(crate::supervisor_lock::DriverTryError::WouldBlock) => Err(true),
@@ -887,9 +894,14 @@ impl SupervisorInner {
             self.scratch.ages = ages_buf;
             self.scratch.fb.bounds = bounds_buf;
             match locked {
-                Ok((res, requested_at, post_now, disable_kind, ctx, frames_dispatched, dispatched_mask, snap)) => {
+                Ok((res, requested_at, post_now, disable_kind, ctx, frames_dispatched, dispatched_mask, snap, rest_violation)) => {
                     self.reset_disable_lock_contention();
                     self.owner_driver_snapshot = snap;
+                    if let Some(v) = rest_violation {
+                        let r = crate::supervisor::StoppedTorqueOffRefusal::from_envelope_violation(v);
+                        self.last_stopped_torque_off_refusal = Some(r);
+                        self.measured_hold.pending_torque_off_refusal = Some(r);
+                    }
                     self.stop_motion();
                     self.commanded_velocities.fill(0.0);
                     self.background_disable_retry = None;
@@ -977,7 +989,28 @@ impl SupervisorInner {
                 } else if !refused {
                     let _ = self.arm_background_disable_retry_with_kind(disable_kind, post_now);
                 }
-                Err(self.disable_step_failed_inner(e, partial_retry.is_some()))
+                let would_drop =
+                    matches!(e, crate::driver::ArmDriverError::TorqueOffWouldDrop);
+                let code = self.disable_step_failed_inner(e, partial_retry.is_some());
+                if would_drop {
+                    if self.last_stopped_torque_off_refusal.is_none() {
+                        let _ = self.eval_stopped_torque_off_nonblocking();
+                    }
+                    self.measured_hold.pending_torque_off_refusal =
+                        self.last_stopped_torque_off_refusal;
+                } else if refused {
+                    if !self.torque_off_stopped()
+                        || !matches!(
+                            self.last_stopped_torque_off_refusal,
+                            Some(crate::supervisor::StoppedTorqueOffRefusal::StaleOrMissingFeedback)
+                        )
+                    {
+                        self.last_stopped_torque_off_refusal = None;
+                    }
+                    self.measured_hold.pending_torque_off_refusal =
+                        self.last_stopped_torque_off_refusal;
+                }
+                Err(code)
             }
         })
     }

@@ -807,6 +807,7 @@ pub enum ShadowInputKind {
     RestEnvelopeUpdate {
         verdict: super::pr3_model::RestEnvelopeVerdict,
     },
+    DriverObsWithRefusal(ShadowDriverObs, LiveRefusalKind),
     ProcessExitDeferred {
         deadline_us: u64,
     },
@@ -1660,7 +1661,8 @@ impl ShadowRuntime {
                     None,
                 );
             }
-            ShadowInputKind::DriverObs(obs) => self.process_driver_obs(seq, obs, input.attribution),
+            ShadowInputKind::DriverObs(obs) => self.process_driver_obs(seq, obs, input.attribution, None),
+            ShadowInputKind::DriverObsWithRefusal(obs, lr) => self.process_driver_obs(seq, obs, input.attribution, Some(lr)),
             ShadowInputKind::Release {
                 release_seq: _,
                 live_intent,
@@ -2457,6 +2459,7 @@ impl ShadowRuntime {
         seq: u64,
         obs: ShadowDriverObs,
         dispatch_attribution: super::shadow_dispatch::DispatchAttribution,
+        write_live_refusal: Option<LiveRefusalKind>,
     ) {
         match obs {
             ShadowDriverObs::CausalSample {
@@ -2715,7 +2718,10 @@ impl ShadowRuntime {
                     rt_actions,
                     LiveDecisionSummary {
                         comparable: is_comparable,
-                        live_refusal: (kind == WriteKind::Enable && any_fatal && !unmatched).then_some(LiveRefusalKind::EnableFailed),
+                        live_refusal: write_live_refusal.or_else(|| {
+                            (kind == WriteKind::Enable && any_fatal && !unmatched)
+                                .then_some(LiveRefusalKind::EnableFailed)
+                        }),
                         live_intent,
                         live_enable_started: kind == WriteKind::Enable && !sent_or_ambig.is_empty(),
                         live_disable_kind,
@@ -3069,6 +3075,7 @@ struct TorqueShadowConsumer {
     recent_divergences: std::collections::VecDeque<ShadowDivergenceEntry>,
     pending_disable: Option<PendingDisableExpectation>,
     pending_stop_settle: Option<super::shadow_parity::PendingStopSettle>,
+    pending_causal_refusal: Option<super::shadow_parity::PendingCausalRefusal>,
     stop_settle_max_us: u64,
     enable_deadline_unverified: bool,
     clock_origin: Instant,
@@ -3089,7 +3096,7 @@ impl TorqueShadowConsumer {
             comparisons_by_kind: EventKindComparisonCounts::default(),
             last_state: ShadowLastState::default(),
             recent_divergences: std::collections::VecDeque::new(),
-            pending_disable: None, pending_stop_settle: None,
+            pending_disable: None, pending_stop_settle: None, pending_causal_refusal: None,
             stop_settle_max_us: super::shadow_parity::STOP_SETTLE_FALLBACK_US,
             enable_deadline_unverified: false,
             clock_origin: Instant::now(), consumer_clock: None, bb_queue: None,
@@ -3115,7 +3122,7 @@ impl TorqueShadowConsumer {
             comparisons_by_kind: EventKindComparisonCounts::default(),
             last_state: ShadowLastState::default(),
             recent_divergences: std::collections::VecDeque::with_capacity(RECENT_DIVERGENCES_CAP),
-            pending_disable: None, pending_stop_settle: None, stop_settle_max_us,
+            pending_disable: None, pending_stop_settle: None, pending_causal_refusal: None, stop_settle_max_us,
             enable_deadline_unverified: false,
             clock_origin, consumer_clock, bb_queue: None,
             #[cfg(any(test, feature = "testing"))]
@@ -3350,6 +3357,9 @@ impl TorqueShadowConsumer {
         ) {
             self.push_divergence(super::shadow_parity::stop_settle_divergence_entry(pending, rec.now_us, detail), atomics);
         }
+        if let Some(div) = super::shadow_parity::step_pending_causal_refusal_on_record(&mut self.pending_causal_refusal, &rec) {
+            self.push_divergence(div, atomics);
+        }
         // 2. Expire unresolved predicted disable obligations on release / transition-wake boundaries
         //    using the replayed reducer dispatch lifecycle and exact effective deadline (never
         //    prematurely dropping an active budget-paused dispatch that is still within deadline).
@@ -3387,6 +3397,7 @@ impl TorqueShadowConsumer {
                 }
                 self.pending_disable = None;
                 self.pending_stop_settle = None;
+                self.pending_causal_refusal = None;
                 self.enable_deadline_unverified = false;
                 return;
             }
@@ -3523,32 +3534,12 @@ impl TorqueShadowConsumer {
             }
         }
 
-        // Reconcile zero-sent all-deferred disable retirement before the comparability gate
-        // (Feetech internal-gate deferral is non-comparable `RestGateUnobserved`, never `Agrees`).
-        if let Some(Event::WriteResult(wr)) = rec.event {
-            if matches!(wr.kind, WriteKind::DisableRequested | WriteKind::DisableProtective)
-                && rec.live.live_disable_recipients.is_empty()
-            {
-                let all_deferred = wr.target_mask.iter().all(|c| {
-                    matches!(
-                        wr.outcomes[c as usize],
-                        MotorWriteOutcome::Deferred
-                            | MotorWriteOutcome::LockContended
-                            | MotorWriteOutcome::NotTargeted
-                    )
-                });
-                let reducer_retired = self.state.as_ref().is_some_and(|st| {
-                    st.groups[0].pending_disable_dispatch.is_none_or(|p| p.dispatch_id != wr.dispatch_id)
-                        && st.groups[0].torque_intent == TorqueIntent::On
-                });
-                if all_deferred
-                    && reducer_retired
-                    && self.pending_disable.is_some_and(|exp| {
-                        exp.dispatch_id == wr.dispatch_id && exp.remaining_recipients == exp.expected_recipients
-                    })
-                {
-                    self.pending_disable = None;
-                }
+        // Reconcile zero-sent deferred/rejected disable retirement before the comparability gate.
+        if let Some(exp) = self.pending_disable {
+            if super::shadow_parity::should_retire_undispatched_pending_disable(
+                &rec, self.state.as_deref(), exp.dispatch_id, exp.remaining_recipients == exp.expected_recipients,
+            ) {
+                self.pending_disable = None;
             }
         }
 
@@ -3796,28 +3787,28 @@ impl TorqueShadowConsumer {
                     );
                 }
             }
-            (Some(pr), None)
-                if matches!(rec.event, Some(Event::Stop { .. }))
-                    && matches!(pr, RefusalCode::PreemptedByStop | RefusalCode::EnableFailed) => {}
             (Some(pr), None) => {
-                self.push_divergence(
-                    ShadowDivergenceEntry {
-                        seq: rec.seq,
-                        release_id: rec.release_id,
-                        now_us: rec.now_us,
-                        owner: rec.owner,
-                        event_kind: Some(ev_kind),
-                        category: DivergenceCategory::OutcomeRefusalMismatch,
-                        detail: format!(
-                            "reducer refused ({pr:?}) while live accepted event={:?}",
-                            rec.event
-                        ),
-                        violation: None,
-                        coverage_gap: None,
-                        reviewed_pr2: None,
-                    },
-                    atomics,
+                let (deferred, prev_div) = super::shadow_parity::try_defer_async_reducer_refusal(
+                    &mut self.pending_causal_refusal, self.state.as_deref(), self.prev_state.as_deref(), rec, pr,
                 );
+                if let Some(div) = prev_div { self.push_divergence(div, atomics); }
+                if !deferred {
+                    self.push_divergence(
+                        ShadowDivergenceEntry {
+                            seq: rec.seq,
+                            release_id: rec.release_id,
+                            now_us: rec.now_us,
+                            owner: rec.owner,
+                            event_kind: Some(ev_kind),
+                            category: DivergenceCategory::OutcomeRefusalMismatch,
+                            detail: format!("reducer refused ({pr:?}) while live accepted event={:?}", rec.event),
+                            violation: None,
+                            coverage_gap: None,
+                            reviewed_pr2: None,
+                        },
+                        atomics,
+                    );
+                }
             }
             (None, Some(LiveRefusalKind::EnableFailed))
                 if matches!(rec.event, Some(Event::HandshakeResult { outcome: HandshakeOutcome::Failed | HandshakeOutcome::FaultReported { .. }, .. }))

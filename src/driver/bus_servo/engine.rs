@@ -562,6 +562,9 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
     }
 
     fn rest_pose_gate_violation(&self) -> Option<RestEnvelopeViolation> { self.rest_gate_result().1 }
+    fn last_rest_refusal_violation(&self) -> Option<RestEnvelopeViolation> {
+        self.rt.last_rest_refusal_violation.or_else(|| self.rest_gate_result().1)
+    }
 
     fn supports_budgeted_disable_await(&self) -> bool {
         true

@@ -225,10 +225,13 @@ impl SupervisorInner {
         if let Some(mask) = self.measured_hold.pending_motor_no_reply.take() {
             return Some(crate::rt_core::enable_witness::EnableWitness::MotorNoReply(mask));
         }
+        if let Some(info) = self.measured_hold.pending_ctrl_mode_mismatch.take() {
+            return Some(crate::rt_core::enable_witness::EnableWitness::CtrlModeReadbackMismatch(info));
+        }
         self.measured_hold
-            .pending_ctrl_mode_mismatch
+            .pending_torque_off_refusal
             .take()
-            .map(crate::rt_core::enable_witness::EnableWitness::CtrlModeReadbackMismatch)
+            .map(crate::rt_core::enable_witness::EnableWitness::TorqueOffWouldDrop)
     }
 
     /// Zero-frame `MOTOR_TIMEOUT_UNSET` refusal path (W1-SAFE item 1, zero heap allocations on RT):

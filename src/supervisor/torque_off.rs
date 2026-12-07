@@ -301,6 +301,239 @@ impl StoppedTorqueOffRefusal {
             },
         }
     }
+
+    /// Short zero-allocation refusal text naming one vetoing axis, one quantity, and its limit.
+    pub fn write_short_message<W: core::fmt::Write>(self, joint_names: &[String], out: &mut W) {
+        self.write_short_message_with_name_cap(joint_names, usize::MAX, out);
+    }
+
+    fn write_short_message_with_name_cap<W: core::fmt::Write>(
+        self,
+        joint_names: &[String],
+        max_name_len: usize,
+        out: &mut W,
+    ) {
+        let write_axis = |idx: usize, w: &mut W| {
+            if let Some(name) = joint_names
+                .get(idx)
+                .filter(|s| !s.is_empty() && s.len() <= max_name_len)
+            {
+                let _ = w.write_str(name);
+            } else {
+                let _ = write!(w, "J{}", idx + 1);
+            }
+        };
+        match self {
+            Self::JointOutsideRest {
+                joint_index,
+                position,
+                rest,
+                tolerance,
+            } => {
+                write_axis(joint_index, out);
+                let err = (position - rest).abs();
+                let _ = write!(out, " position error {err:.3} rad > {tolerance:.3} rad");
+            }
+            Self::JointMoving {
+                joint_index,
+                velocity,
+                max_velocity,
+            } => {
+                write_axis(joint_index, out);
+                let v = velocity.abs();
+                let _ = write!(out, " velocity {v:.3} rad/s > {max_velocity:.3} rad/s");
+            }
+            Self::SupportLoadExceeded {
+                joint_index,
+                load,
+                max_load,
+            } => {
+                write_axis(joint_index, out);
+                let l = load.abs();
+                let _ = write!(out, " load {l:.3} > {max_load:.3}");
+            }
+            Self::SupportTorqueExceeded {
+                joint_index,
+                torque,
+                max_torque,
+            } => {
+                write_axis(joint_index, out);
+                let t = torque.abs();
+                let _ = write!(out, " torque {t:.3} Nm > {max_torque:.3} Nm");
+            }
+            Self::TotalDeviationExceeded { total, max_total } => {
+                let _ = write!(out, "arm total deviation {total:.3} rad > {max_total:.3} rad");
+            }
+            Self::NoRestingPoseConfigured => {
+                let _ = out.write_str("missing resting_pose envelope");
+            }
+            Self::StaleOrMissingFeedback => {
+                let _ = out.write_str("rest feedback stale or missing");
+            }
+            Self::MissingFeedbackCapability(cap) => {
+                let _ = write!(out, "missing {cap} for resting_pose envelope");
+            }
+        }
+    }
+
+    /// Zero-allocation bounded writer into a preallocated `String` (`action_msg_spares`): never
+    /// grows or reallocates past `dst.capacity()`. Formats the numeric suffix first on the stack
+    /// so an oversized joint name falls back to `Jn` without truncating the quantity or limit.
+    pub fn write_short_message_bounded(self, joint_names: &[String], dst: &mut String) {
+        use core::fmt::Write;
+        struct BoundedStringWriter<'a>(&'a mut String);
+        impl core::fmt::Write for BoundedStringWriter<'_> {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                let rem = self.0.capacity().saturating_sub(self.0.len());
+                if rem == 0 {
+                    return Ok(());
+                }
+                let take = if s.len() <= rem {
+                    s.len()
+                } else {
+                    let mut end = rem;
+                    while end > 0 && !s.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    end
+                };
+                self.0.push_str(&s[..take]);
+                Ok(())
+            }
+        }
+        let mut suffix = crate::safety::BoundedText::<128>::empty();
+        let axis_idx = match self {
+            Self::JointOutsideRest { joint_index, position, rest, tolerance } => {
+                let err = (position - rest).abs();
+                let _ = write!(&mut suffix, " position error {err:.3} rad > {tolerance:.3} rad");
+                Some(joint_index)
+            }
+            Self::JointMoving { joint_index, velocity, max_velocity } => {
+                let v = velocity.abs();
+                let _ = write!(&mut suffix, " velocity {v:.3} rad/s > {max_velocity:.3} rad/s");
+                Some(joint_index)
+            }
+            Self::SupportLoadExceeded { joint_index, load, max_load } => {
+                let l = load.abs();
+                let _ = write!(&mut suffix, " load {l:.3} > {max_load:.3}");
+                Some(joint_index)
+            }
+            Self::SupportTorqueExceeded { joint_index, torque, max_torque } => {
+                let t = torque.abs();
+                let _ = write!(&mut suffix, " torque {t:.3} Nm > {max_torque:.3} Nm");
+                Some(joint_index)
+            }
+            _ => None,
+        };
+        let mut w = BoundedStringWriter(dst);
+        if let Some(idx) = axis_idx {
+            let rem = w.0.capacity().saturating_sub(w.0.len());
+            let max_name_len = rem.saturating_sub(suffix.as_str().len());
+            if let Some(name) = joint_names
+                .get(idx)
+                .filter(|s| !s.is_empty() && s.len() <= max_name_len)
+            {
+                let _ = w.write_str(name);
+            } else {
+                let _ = write!(&mut w, "J{}", idx + 1);
+            }
+            let _ = w.write_str(suffix.as_str());
+        } else {
+            self.write_short_message_with_name_cap(joint_names, usize::MAX, &mut w);
+        }
+    }
+
+    /// Off-RT wire `ApiError` with a short message (one axis, one number, the limit) and extra
+    /// diagnostic context in `details`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn into_api_error(
+        self,
+        joint_names: &[String],
+        safety_state_hint: Option<&crate::safety::SafetyState>,
+    ) -> crate::api::rest::ApiError {
+        let name_of = |idx: usize| {
+            joint_names
+                .get(idx)
+                .filter(|s| !s.is_empty())
+                .cloned()
+                .unwrap_or_else(|| format!("J{}", idx + 1))
+        };
+        let mut short = String::with_capacity(96);
+        self.write_short_message(joint_names, &mut short);
+        let message = format!("Torque stays on (would drop): {short}");
+        let details = match self {
+            Self::JointOutsideRest {
+                joint_index,
+                position,
+                rest,
+                tolerance,
+            } => serde_json::json!({
+                "reason": self.reason_code(),
+                "joint": name_of(joint_index),
+                "joint_index": joint_index,
+                "deviation": (position - rest).abs(),
+                "position": position,
+                "rest": rest,
+                "tolerance": tolerance,
+            }),
+            Self::JointMoving {
+                joint_index,
+                velocity,
+                max_velocity,
+            } => serde_json::json!({
+                "reason": self.reason_code(),
+                "joint": name_of(joint_index),
+                "joint_index": joint_index,
+                "velocity": velocity,
+                "max_velocity": max_velocity,
+            }),
+            Self::SupportLoadExceeded {
+                joint_index,
+                load,
+                max_load,
+            } => serde_json::json!({
+                "reason": self.reason_code(),
+                "joint": name_of(joint_index),
+                "joint_index": joint_index,
+                "load": load,
+                "max_load": max_load,
+            }),
+            Self::SupportTorqueExceeded {
+                joint_index,
+                torque,
+                max_torque,
+            } => serde_json::json!({
+                "reason": self.reason_code(),
+                "joint": name_of(joint_index),
+                "joint_index": joint_index,
+                "torque": torque,
+                "max_torque": max_torque,
+            }),
+            Self::TotalDeviationExceeded { total, max_total } => serde_json::json!({
+                "reason": self.reason_code(),
+                "total": total,
+                "max_total": max_total,
+            }),
+            Self::MissingFeedbackCapability(cap) => serde_json::json!({
+                "reason": self.reason_code(),
+                "capability": cap,
+            }),
+            Self::NoRestingPoseConfigured | Self::StaleOrMissingFeedback => serde_json::json!({
+                "reason": self.reason_code(),
+            }),
+        };
+        crate::api::rest::ApiError {
+            status: axum::http::StatusCode::CONFLICT,
+            error: "TORQUE_OFF_WOULD_DROP".to_string(),
+            message,
+            code: Some("TORQUE_OFF_WOULD_DROP".to_string()),
+            safety_state: safety_state_hint.map(|s| format!("{s:?}")),
+            details: Some(Box::new(details)),
+            workspace_violation: None,
+            current_revision: None,
+            retry_after_s: None,
+        }
+    }
 }
 
 impl SupervisorInner {
@@ -316,13 +549,14 @@ impl SupervisorInner {
         config: &crate::model::ArmConfig,
         drv: &dyn crate::driver::ArmDriver,
     ) -> Result<(), StoppedTorqueOffRefusal> {
-        Self::check_stopped_torque_off_with_driver_scratch(config, drv, None)
+        Self::check_stopped_torque_off_with_driver_scratch(config, drv, None, None)
     }
 
     fn check_stopped_torque_off_with_driver_scratch(
         config: &crate::model::ArmConfig,
         drv: &dyn crate::driver::ArmDriver,
         scratch: Option<&mut Vec<JointState>>,
+        loads_scratch: Option<&mut Vec<f32>>,
     ) -> Result<(), StoppedTorqueOffRefusal> {
         let env = RestPoseEnvelope::from_config(config);
         let caps = drv.capabilities();
@@ -341,13 +575,19 @@ impl SupervisorInner {
             None => drv.fresh_joint_states_into(arm_joints, env.feedback_max_age, &mut arm_states[..n]),
         };
         let status = drv.rest_pose_gate_status();
+        if status == crate::driver::RestPoseGateStatus::RefusedNonRest {
+            if let Some(violation) = drv.rest_pose_gate_violation() {
+                return Err(StoppedTorqueOffRefusal::from_envelope_violation(violation));
+            }
+        }
         if !fresh {
             return Err(StoppedTorqueOffRefusal::StaleOrMissingFeedback);
         }
         let mut arm_loads_buf = [0.0f32; crate::rt_core::mailbox::MAX_DOF];
+        let mut owned_loads = Vec::new();
         let arm_loads: Option<&[f32]> = if env.has_support_load_limits {
-            let mut all_loads = Vec::new();
-            if !drv.joint_loads_into(&mut all_loads) {
+            let all_loads = loads_scratch.unwrap_or(&mut owned_loads);
+            if !drv.joint_loads_into(all_loads) {
                 return Err(StoppedTorqueOffRefusal::MissingFeedbackCapability("load_feedback"));
             }
             for (k, &j) in arm_joints.iter().enumerate() {
@@ -376,14 +616,17 @@ impl SupervisorInner {
     ) -> Result<Result<(), StoppedTorqueOffRefusal>, ()> {
         if let Some(d) = self.driver.as_ref() {
             let mut states_buf = std::mem::take(&mut self.scratch.states);
+            let mut loads_buf = std::mem::take(&mut self.scratch.loads);
             let res = d.try_with_ref(|drv| {
                 Self::check_stopped_torque_off_with_driver_scratch(
                     &self.config,
                     drv,
                     Some(&mut states_buf),
+                    Some(&mut loads_buf),
                 )
             });
             self.scratch.states = states_buf;
+            self.scratch.loads = loads_buf;
             return match res {
                 Ok(r) => Ok(r),
                 Err(crate::supervisor_lock::DriverTryError::WouldBlock) => Err(()),
@@ -615,5 +858,101 @@ impl SupervisorInner {
                 Ok(Err(r))
             }
         }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod refusal_diag_tests {
+    use super::*;
+    use crate::driver::RestEnvelopeViolation;
+
+    #[test]
+    fn torque_off_would_drop_short_message_and_details_cover_rest_violations() {
+        let names = vec![
+            "shoulder_pan".into(),
+            "shoulder_lift".into(),
+            "elbow_flex".into(),
+        ];
+
+        // 1. Position error vs tolerance
+        let pos = StoppedTorqueOffRefusal::from_envelope_violation(
+            RestEnvelopeViolation::JointOutsideTolerance {
+                joint: 1,
+                position: -1.60,
+                rest: -1.94,
+                tolerance: 0.15,
+            },
+        );
+        let mut buf = String::with_capacity(256);
+        let cap = buf.capacity();
+        pos.write_short_message_bounded(&names, &mut buf);
+        assert_eq!(buf.capacity(), cap, "bounded write must not reallocate");
+        assert_eq!(buf, "shoulder_lift position error 0.340 rad > 0.150 rad");
+        let api = pos.into_api_error(&names, None);
+        assert_eq!(api.code.as_deref(), Some("TORQUE_OFF_WOULD_DROP"));
+        assert!(api.message.contains("shoulder_lift position error 0.340 rad > 0.150 rad"));
+        let details = api.details.expect("position details");
+        assert_eq!(details["reason"], "outside_rest_pose");
+        assert_eq!(details["joint"], "shoulder_lift");
+        assert!((details["tolerance"].as_f64().unwrap() - 0.15).abs() < 1e-4);
+
+        // 2. Velocity
+        let vel = StoppedTorqueOffRefusal::from_envelope_violation(
+            RestEnvelopeViolation::JointMoving {
+                joint: 2,
+                velocity: -0.077,
+                max_velocity: 0.05,
+            },
+        );
+        buf.clear();
+        vel.write_short_message_bounded(&names, &mut buf);
+        assert_eq!(buf, "elbow_flex velocity 0.077 rad/s > 0.050 rad/s");
+        let details = vel.into_api_error(&names, None).details.unwrap();
+        assert_eq!(details["reason"], "joint_moving");
+        assert_eq!(details["joint"], "elbow_flex");
+        assert!((details["max_velocity"].as_f64().unwrap() - 0.05).abs() < 1e-4);
+
+        // 3. Support load
+        let load = StoppedTorqueOffRefusal::from_envelope_violation(
+            RestEnvelopeViolation::SupportLoadExceeded {
+                joint: 1,
+                load: -0.34,
+                max_load: 0.25,
+            },
+        );
+        buf.clear();
+        load.write_short_message_bounded(&names, &mut buf);
+        assert_eq!(buf, "shoulder_lift load 0.340 > 0.250");
+        let details = load.into_api_error(&names, None).details.unwrap();
+        assert_eq!(details["reason"], "support_load_exceeded");
+        assert_eq!(details["joint"], "shoulder_lift");
+        assert!((details["max_load"].as_f64().unwrap() - 0.25).abs() < 1e-4);
+
+        // 4. Missing envelope
+        let missing = StoppedTorqueOffRefusal::from_envelope_violation(
+            RestEnvelopeViolation::NoRestingPoseConfigured,
+        );
+        buf.clear();
+        missing.write_short_message_bounded(&names, &mut buf);
+        assert_eq!(buf, "missing resting_pose envelope");
+        let details = missing.into_api_error(&names, None).details.unwrap();
+        assert_eq!(details["reason"], "no_resting_pose");
+
+        // 5. Oversized joint name or extreme value falls back to Jn so quantity + limit fit.
+        let long_names = vec!["x".repeat(48), "y".repeat(48)];
+        let mut small = String::with_capacity(96);
+        let extreme = StoppedTorqueOffRefusal::from_envelope_violation(
+            RestEnvelopeViolation::JointMoving {
+                joint: 1,
+                velocity: f32::MAX,
+                max_velocity: 0.1,
+            },
+        );
+        extreme.write_short_message_bounded(&long_names, &mut small);
+        assert_eq!(small.capacity(), 96, "bounded write must not reallocate");
+        assert!(
+            small.starts_with("J2 velocity ") && small.ends_with("> 0.100 rad/s"),
+            "fallback must keep full limit: {small:?}"
+        );
     }
 }

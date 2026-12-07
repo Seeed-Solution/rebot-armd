@@ -14,8 +14,8 @@ use super::broker::RequestId;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimeoutUnsetRtWitness(pub MotorTimeoutUnsetInfo);
 
-/// Fixed-size, `Copy`, zero-allocation per-request witness for enable refusals/failures.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Fixed-size, `Copy`, zero-allocation per-request witness for enable/disable refusals/failures.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EnableWitness {
     TimeoutUnset(MotorTimeoutUnsetInfo),
     MotorNoReply(u32),
@@ -23,6 +23,7 @@ pub enum EnableWitness {
     FeetechSurveyExpired(FeetechEnableSurveyExpiredInfo),
     FeetechGoalMismatch(FeetechGoalMismatchInfo),
     CtrlModeReadbackMismatch(CtrlModeReadbackMismatchInfo),
+    TorqueOffWouldDrop(crate::supervisor::StoppedTorqueOffRefusal),
 }
 
 impl EnableWitness {
@@ -43,6 +44,16 @@ impl EnableWitness {
     }
 
     #[inline]
+    pub const fn into_torque_off_would_drop(
+        self,
+    ) -> Option<crate::supervisor::StoppedTorqueOffRefusal> {
+        match self {
+            Self::TorqueOffWouldDrop(refusal) => Some(refusal),
+            _ => None,
+        }
+    }
+
+    #[inline]
     pub fn matches_rt_code(&self, code: &str) -> bool {
         match self {
             Self::MotorNoReply(_) => code == "MOTOR_NO_REPLY",
@@ -52,6 +63,7 @@ impl EnableWitness {
             }
             Self::TimeoutUnset(_) => code == "MOTOR_TIMEOUT_UNSET",
             Self::CtrlModeReadbackMismatch(_) => code == "ENABLE_FAILED",
+            Self::TorqueOffWouldDrop(_) => code == "TORQUE_OFF_WOULD_DROP",
         }
     }
 }
@@ -63,7 +75,15 @@ pub(crate) fn take_for_code(
     code: &str,
     take: impl FnOnce() -> Option<EnableWitness>,
 ) -> Option<EnableWitness> {
-    if matches!(code, "MOTOR_TIMEOUT_UNSET" | "MOTOR_NO_REPLY" | "ENABLE_FAILED" | FEETECH_POSITION_OUTSIDE_LIMITS | FEETECH_GOAL_MISMATCH) {
+    if matches!(
+        code,
+        "MOTOR_TIMEOUT_UNSET"
+            | "MOTOR_NO_REPLY"
+            | "ENABLE_FAILED"
+            | "TORQUE_OFF_WOULD_DROP"
+            | FEETECH_POSITION_OUTSIDE_LIMITS
+            | FEETECH_GOAL_MISMATCH
+    ) {
         take().filter(|w| w.matches_rt_code(code))
     } else {
         None

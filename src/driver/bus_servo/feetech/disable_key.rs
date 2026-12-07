@@ -14,19 +14,25 @@ pub(super) const ERR_CTX_INVALID: &str = "FEETECH_DISABLE_CONTEXT_INVALID";
 pub(super) const ERR_CTX_MISMATCH: &str = "FEETECH_DISABLE_CONTEXT_MISMATCH";
 pub(super) const ERR_CTX_STALE: &str = "FEETECH_DISABLE_CONTEXT_STALE";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct KeyedTerminal { ctx: RequestedDisableContext, outcome: TorqueOutcome }
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum KeyedTerminalOutcome {
+    Done(TorqueOutcome),
+    RefusedWouldDrop(Option<crate::driver::RestEnvelopeViolation>),
+}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct KeyedTerminal { ctx: RequestedDisableContext, outcome: KeyedTerminalOutcome }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum BeginKeyDecision {
     KeepActive,
     RetryActive { ctx: RequestedDisableContext, extend_deadline_from: Option<Instant> },
-    Terminal(TorqueOutcome),
+    Terminal(KeyedTerminalOutcome),
     StartNew(RequestedDisableContext),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PollKeyDecision { Proceed, Terminal(TorqueOutcome) }
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum PollKeyDecision { Proceed, Terminal(KeyedTerminalOutcome) }
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct RequestedDisableKeyState {
@@ -55,6 +61,20 @@ impl RequestedDisableKeyState {
 
     #[inline]
     pub(super) fn record_terminal(&mut self, ctx: RequestedDisableContext, outcome: TorqueOutcome) {
+        self.record_terminal_outcome(ctx, KeyedTerminalOutcome::Done(outcome));
+    }
+
+    #[inline]
+    pub(super) fn record_terminal_refusal(
+        &mut self,
+        ctx: RequestedDisableContext,
+        violation: Option<crate::driver::RestEnvelopeViolation>,
+    ) {
+        self.record_terminal_outcome(ctx, KeyedTerminalOutcome::RefusedWouldDrop(violation));
+    }
+
+    #[inline]
+    fn record_terminal_outcome(&mut self, ctx: RequestedDisableContext, outcome: KeyedTerminalOutcome) {
         let ord = key_ord(ctx);
         if ord >= self.max_key {
             self.max_key = ord;
@@ -64,11 +84,13 @@ impl RequestedDisableKeyState {
     }
 
     #[inline]
-    pub(super) fn terminal_outcome_for(&self, ctx: RequestedDisableContext) -> Option<TorqueOutcome> {
+    pub(super) fn terminal_outcome_for(&self, ctx: RequestedDisableContext) -> Option<KeyedTerminalOutcome> {
         let term = self.terminal?;
         (term.ctx.same_operation(ctx)
-            && ((term.outcome == TorqueOutcome::Confirmed && ctx.attempt_id >= term.ctx.attempt_id)
-                || (ctx.attempt_id == term.ctx.attempt_id && ctx.attempt_started_at == term.ctx.attempt_started_at)))
+            && ((term.outcome == KeyedTerminalOutcome::Done(TorqueOutcome::Confirmed)
+                && ctx.attempt_id >= term.ctx.attempt_id)
+                || (ctx.attempt_id == term.ctx.attempt_id
+                    && ctx.attempt_started_at == term.ctx.attempt_started_at)))
             .then_some(term.outcome)
     }
 
@@ -104,8 +126,10 @@ impl RequestedDisableKeyState {
                 Err(ArmDriverError::ProtocolStatic(ERR_CTX_MISMATCH))
             };
         }
-        if term.outcome == TorqueOutcome::Confirmed {
-            return Ok(BeginKeyDecision::Terminal(TorqueOutcome::Confirmed));
+        if term.outcome == KeyedTerminalOutcome::Done(TorqueOutcome::Confirmed) {
+            return Ok(BeginKeyDecision::Terminal(KeyedTerminalOutcome::Done(
+                TorqueOutcome::Confirmed,
+            )));
         }
         if allow_retry && ctx.attempt_started_at >= term.ctx.attempt_started_at {
             return Ok(BeginKeyDecision::StartNew(ctx));
