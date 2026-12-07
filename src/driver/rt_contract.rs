@@ -255,6 +255,11 @@ pub trait RtDriverExt {
     /// Supplies the fixed owner grid point after opening the release.
     fn set_release_schedule(&mut self, _schedule: Option<ReleaseSchedule>) {}
 
+    /// Last release schedule index staged on this adapter, if schedule mode is active.
+    fn last_release_schedule_index(&self) -> Option<u64> {
+        None
+    }
+
     /// Services adapter work after the owner's last output call and before
     /// end_release, including an idle release. The owner stages a cutoff no
     /// later than the initial release cutoff through

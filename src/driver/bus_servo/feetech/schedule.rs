@@ -79,6 +79,14 @@ impl Schedule {
         self.release.filter(|_| self.staged).map(|release| release.index)
     }
 
+    pub(super) fn last_index(&self) -> Option<u64> {
+        self.enabled.then(|| {
+            self.release
+                .map_or(0, |release| release.index)
+                .max(self.last_claim.unwrap_or(0))
+        })
+    }
+
     pub(super) fn claim(&mut self, now: Instant, lane: Lane) -> Option<Slot> {
         let release = self.release?;
         let cutoff = release.cutoff.min(release.scheduled_at + TICK_IO);
@@ -176,7 +184,7 @@ pub(super) struct Goal<'a> {
 }
 
 impl Slot {
-    fn intake<T: Transport>(
+    pub(super) fn intake<T: Transport>(
         &self,
         line: &mut Line<T>,
         sources: &FenceSources<'_>,

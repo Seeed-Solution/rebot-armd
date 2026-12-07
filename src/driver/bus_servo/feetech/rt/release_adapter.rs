@@ -248,6 +248,10 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
         self.rt_expire_authority();
     }
 
+    fn last_release_schedule_index(&self) -> Option<u64> {
+        self.rt.schedule.last_index()
+    }
+
     fn end_release(&mut self) -> ReleaseIoUsed {
         self.rt.schedule.stage(None);
         self.tx_release_deadline = None;

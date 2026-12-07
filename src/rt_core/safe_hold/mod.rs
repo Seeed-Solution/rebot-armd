@@ -35,6 +35,7 @@ use crate::supervisor::{
 mod endpoint;
 mod operator_release;
 mod probe_wiring;
+mod schedule_stage;
 pub(crate) use operator_release::OperatorReleaseStatus;
 use operator_release::{OperatorRelease, OperatorReleaseMailbox};
 pub(crate) use endpoint::SafeHoldSample;
@@ -433,6 +434,7 @@ pub struct SafeHoldBuffers {
     stop_requests: Option<StopRequests>,
     operator_release: OperatorRelease,
     probe: probe_wiring::SafeHoldProbeState,
+    schedule_stager: schedule_stage::HoldScheduleStager,
 }
 
 impl SafeHoldBuffers {
@@ -478,6 +480,7 @@ impl SafeHoldBuffers {
             stop_requests: None,
             operator_release: OperatorRelease::from_config(config),
             probe: probe_wiring::SafeHoldProbeState::new(),
+            schedule_stager: schedule_stage::HoldScheduleStager::default(),
         }
     }
 
@@ -725,6 +728,7 @@ impl SafeHoldBuffers {
             drv_now,
             &mut release.adapter_release,
         );
+        self.schedule_stager.stage(release.driver, release_seq, drv_now, drv_cap);
         release.legacy_deadline_staged = !adapter_meters_io;
         let drv = &mut *release.driver;
         if !adapter_meters_io {
