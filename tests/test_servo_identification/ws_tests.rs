@@ -1252,32 +1252,34 @@ async fn ws_identify_servo_stop_and_lease_loss_abort_diagnostics_only() {
 /// collision guard off (even on mock), closed gripper jaws, and safety-abort latch.
 #[tokio::test]
 async fn admission_refusals_real_and_mock_followers() {
+    async fn fresh_base_snap(sup: &ArmSupervisor, baseline: &[f32]) -> ActionSnapshot {
+        let mut inner = sup.inner().write().await;
+        inner.is_torqued = true;
+        inner.torque_intent = armd::TorqueIntent::On;
+        inner.collision.enabled = true;
+        inner.commanded_positions = baseline.to_vec();
+        inner.measured_positions = baseline.to_vec();
+        inner.tick(0.02);
+        let stamp = inner.current_admission_stamp();
+        ActionSnapshot::from_inner(&inner, stamp, Instant::now() + Duration::from_secs(10))
+    }
+
     let mut config = ArmConfig::rebot_dm();
     if let Some(c) = config.collision.as_mut() {
         c.enabled = true;
     }
     let baseline = open_gripper_baseline(&config);
     let sup = Arc::new(ArmSupervisor::new(config.clone()));
-    let snap_base = {
-        let mut inner = sup.inner().write().await;
-        inner.is_torqued = true;
-        inner.torque_intent = armd::TorqueIntent::On;
-        inner.collision.enabled = true;
-        inner.commanded_positions = baseline.clone();
-        inner.measured_positions = baseline.clone();
-        inner.tick(0.02);
-        let stamp = inner.current_admission_stamp();
-        ActionSnapshot::from_inner(&inner, stamp, Instant::now() + Duration::from_secs(10))
-    };
 
     // Baseline mock snapshot passes admission and defaults to B601-DM qualified axes [0,1,2,3,5] (no J5!).
+    let snap_base = fresh_base_snap(&sup, &baseline).await;
     let ok_plan = prepare_from_snapshot(&sup, &snap_base, &json!({})).expect("baseline admitted");
     assert_eq!(ok_plan.joints, vec![0, 1, 2, 3, 5], "J5 must be excluded by default on B601-DM");
 
     // 1. User-saved pose named "inspect" MUST NOT be accepted -> START_POSE_OUT_OF_TOLERANCE.
     let mut user_inspect_pos = baseline.clone();
     user_inspect_pos[0] += 0.4;
-    let mut user_inspect_snap = snap_base.clone();
+    let mut user_inspect_snap = fresh_base_snap(&sup, &baseline).await;
     user_inspect_snap.measured_positions = user_inspect_pos.clone();
     user_inspect_snap.commanded_positions = user_inspect_pos.clone();
     let mut env = (*user_inspect_snap.env).clone();
@@ -1294,15 +1296,22 @@ async fn admission_refusals_real_and_mock_followers() {
     );
 
     // 1b. Profile-owned `ui.presets.inspect` IS accepted!
-    let mut prof_inspect_snap = user_inspect_snap.clone();
+    let mut prof_inspect_snap = fresh_base_snap(&sup, &baseline).await;
+    prof_inspect_snap.measured_positions = user_inspect_pos.clone();
+    prof_inspect_snap.commanded_positions = user_inspect_pos.clone();
     let mut env_pi = (*prof_inspect_snap.env).clone();
+    env_pi.poses.poses.push(NamedPose {
+        name: "inspect".into(),
+        positions: user_inspect_pos.clone(),
+        ..Default::default()
+    });
     env_pi.config.ui = Some(json!({ "presets": { "inspect": user_inspect_pos } }));
     prof_inspect_snap.env = Arc::new(env_pi);
     prepare_from_snapshot(&sup, &prof_inspect_snap, &json!({"allow_pose_name": "inspect"}))
         .expect("profile-owned ui.presets.inspect must be admitted");
 
     // 2. Missing `servo_identification` block on real follower -> SERVO_ID_NOT_QUALIFIED.
-    let mut no_block_hw = snap_base.clone();
+    let mut no_block_hw = fresh_base_snap(&sup, &baseline).await;
     let mut env_nb = (*no_block_hw.env).clone();
     env_nb.driver_present = true;
     env_nb.config.servo_identification = None;
@@ -1314,21 +1323,23 @@ async fn admission_refusals_real_and_mock_followers() {
     );
 
     // 3. J5 (index 4) requested on B601-DM -> SERVO_ID_NOT_QUALIFIED.
-    let err = prepare_from_snapshot(&sup, &snap_base, &json!({"joints": [4]})).unwrap_err();
+    let snap_j5 = fresh_base_snap(&sup, &baseline).await;
+    let err = prepare_from_snapshot(&sup, &snap_j5, &json!({"joints": [4]})).unwrap_err();
     assert!(
         format!("{err:?}").contains("SERVO_ID_NOT_QUALIFIED"),
         "J5 on B601-DM must be refused, got {err:?}"
     );
 
     // 4. Amplitude over profile max_amplitude_rad (0.02 on B601-DM) -> SERVO_ID_NOT_QUALIFIED.
-    let err = prepare_from_snapshot(&sup, &snap_base, &json!({"step_amplitude_rad": 0.03})).unwrap_err();
+    let snap_amp = fresh_base_snap(&sup, &baseline).await;
+    let err = prepare_from_snapshot(&sup, &snap_amp, &json!({"step_amplitude_rad": 0.03})).unwrap_err();
     assert!(
         format!("{err:?}").contains("SERVO_ID_NOT_QUALIFIED"),
         "amplitude > profile max must be refused, got {err:?}"
     );
 
     // 4b. Amplitude >= profile following_error.max_error_rad (no 0.05 floor!) -> AMPLITUDE_EXCEEDS_TRACKING_LIMIT.
-    let mut tight_fe = snap_base.clone();
+    let mut tight_fe = fresh_base_snap(&sup, &baseline).await;
     let mut env_fe = (*tight_fe.env).clone();
     env_fe.config.following_error.max_error_rad = 0.02;
     tight_fe.env = Arc::new(env_fe);
@@ -1339,7 +1350,7 @@ async fn admission_refusals_real_and_mock_followers() {
     );
 
     // 5. Real follower without `operator_present: true` -> OPERATOR_CONFIRMATION_REQUIRED.
-    let mut hw_snap = snap_base.clone();
+    let mut hw_snap = fresh_base_snap(&sup, &baseline).await;
     let mut env_hw = (*hw_snap.env).clone();
     env_hw.driver_present = true;
     hw_snap.env = Arc::new(env_hw);
@@ -1371,7 +1382,7 @@ async fn admission_refusals_real_and_mock_followers() {
     );
 
     // 7. Closed / clamped gripper jaws (even when `held` is None after restart) -> GRIPPER_NOT_EMPTY.
-    let mut closed_jaw = snap_base.clone();
+    let mut closed_jaw = fresh_base_snap(&sup, &baseline).await;
     closed_jaw.measured_positions[6] = 0.0; // B601-DM closed_rad = 0.0 (open_rad = -5.7)
     let err = prepare_from_snapshot(&sup, &closed_jaw, &json!({})).unwrap_err();
     assert!(
@@ -1380,24 +1391,27 @@ async fn admission_refusals_real_and_mock_followers() {
     );
 
     // 7b. Software held object -> GRIPPER_NOT_EMPTY; gripper joint index -> INVALID_COMMAND.
-    let mut held_snap = snap_base.clone();
+    let mut held_snap = fresh_base_snap(&sup, &baseline).await;
     held_snap.owner.held = Some(armd::rt_core::publish::PublishedHeld {
         label: armd::model::HolderLabel::new("cube"),
         spill_safe: false,
     });
     let err = prepare_from_snapshot(&sup, &held_snap, &json!({})).unwrap_err();
     assert!(format!("{err:?}").contains("GRIPPER_NOT_EMPTY"), "{err:?}");
-    let err = prepare_from_snapshot(&sup, &snap_base, &json!({"joints": [6]})).unwrap_err();
+    let snap_gripper_joint = fresh_base_snap(&sup, &baseline).await;
+    let err = prepare_from_snapshot(&sup, &snap_gripper_joint, &json!({"joints": [6]})).unwrap_err();
     assert!(format!("{err:?}").contains("INVALID_COMMAND"), "{err:?}");
 
     // 8. Safety-abort latch refuses until `inspected: true` is supplied.
     sup.servo_id_proposals().latch_safety_abort("OFF_AXIS_MOTION: test");
-    let err = prepare_from_snapshot(&sup, &snap_base, &json!({})).unwrap_err();
+    let snap_latched = fresh_base_snap(&sup, &baseline).await;
+    let err = prepare_from_snapshot(&sup, &snap_latched, &json!({})).unwrap_err();
     assert!(
         format!("{err:?}").contains("SERVO_ID_INSPECT_REQUIRED"),
         "latched abort without inspected must be refused, got {err:?}"
     );
-    let ok_inspected = prepare_from_snapshot(&sup, &snap_base, &json!({"inspected": true}))
+    let snap_inspected = fresh_base_snap(&sup, &baseline).await;
+    let ok_inspected = prepare_from_snapshot(&sup, &snap_inspected, &json!({"inspected": true}))
         .expect("inspected: true must pass latch");
     assert!(ok_inspected.inspected);
     sup.servo_id_proposals().clear_safety_abort();

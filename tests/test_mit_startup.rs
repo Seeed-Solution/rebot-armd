@@ -5,6 +5,7 @@
 #[path = "mit_support/mod.rs"]
 mod mit_support;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,10 @@ use armd::mit::{self, MitJointQualification, MitQualificationFile};
 use armd::model::{ArmConfig, OwnerReason, TrackingStrategy};
 use armd::protocol::damiao;
 use armd::rt_core::broker::{ClientId, DeliveryDecision, Reply, TransitionOp};
-use armd::rt_core::executor::{resolve_startup_owner, ExecutorConfig, RtExecutorHandle, RtOwner};
+use armd::rt_core::executor::{
+    resolve_startup_owner, ExecutorClock, ExecutorConfig, PersistTestHooks, RtExecutorHandle,
+    RtOwner,
+};
 use armd::rt_core::publish::PublishedModeProgress;
 use armd::rt_core::requests::config::{capture_config_admission, run_executor_mit_hand_back};
 use armd::rt_core::requests::lease::{
@@ -28,6 +32,7 @@ use armd::rt_core::urgent::{UrgentStop, UrgentStopOutcome};
 use armd::supervisor::{
     ArmError, ArmSupervisor, MitHandBackReason, PanicDisableOutcome, OWNER_EXECUTOR,
 };
+use armd::transport::MockClock;
 use axum::{
     body::{to_bytes, Body},
     extract::State,
@@ -69,7 +74,57 @@ fn mit_profile_uses_the_startup_owner_resolution_gate() {
     assert_eq!(explicit.reason, OwnerReason::ExplicitCli);
 }
 
+struct PacedMockClock {
+    mock: MockClock,
+}
+
+impl PacedMockClock {
+    fn new() -> Self {
+        Self {
+            mock: MockClock::new(),
+        }
+    }
+
+    fn mock(&self) -> MockClock {
+        self.mock.clone()
+    }
+}
+
+impl ExecutorClock for PacedMockClock {
+    fn now(&self) -> Instant {
+        self.mock.now()
+    }
+
+    fn now_ns(&self) -> u64 {
+        u64::try_from(self.mock.elapsed().as_nanos()).expect("clock overflow")
+    }
+
+    fn sleep_until_ns(&self, target: u64, stop: &AtomicBool) -> bool {
+        let now = self.now_ns();
+        if target <= now || stop.load(Ordering::Acquire) {
+            return false;
+        }
+        self.sleep(Duration::from_nanos(target - now), stop);
+        true
+    }
+
+    fn sleep(&self, duration: Duration, stop: &AtomicBool) {
+        if !stop.load(Ordering::Acquire) {
+            std::thread::sleep(duration);
+            self.mock.advance(duration);
+        }
+    }
+}
+
 async fn mount(initial_mit: bool, enabled: bool) -> (Arc<ArmSupervisor>, FakeBus) {
+    mount_with_clock(initial_mit, enabled, None).await
+}
+
+async fn mount_with_clock(
+    initial_mit: bool,
+    enabled: bool,
+    clock: Option<MockClock>,
+) -> (Arc<ArmSupervisor>, FakeBus) {
     let cfg = mit_profile();
     let limits: Vec<_> = cfg
         .damiao_ranges
@@ -109,7 +164,10 @@ async fn mount(initial_mit: bool, enabled: bool) -> (Arc<ArmSupervisor>, FakeBus
         }],
         invalidated: None,
     };
-    let bus = FakeBus::new(&limits);
+    let bus = match clock {
+        Some(clock) => FakeBus::with_clock(&limits, clock),
+        None => FakeBus::new(&limits),
+    };
     bus.with(|state| {
         state.immediate_replies = true;
         state.poll_feeds_watchdog = false;
@@ -172,6 +230,23 @@ fn readiness(memory_locked: bool) {
     }));
 }
 
+async fn wait_for_fresh_snapshot(sup: &ArmSupervisor) {
+    let deadline = Instant::now() + COMMAND_TIMEOUT;
+    loop {
+        match sup.fresh_snapshot(None).await {
+            Ok(_) => return,
+            Err(ArmError::Rejected { ref code, .. }) if code == "OBSERVATION_UNAVAILABLE" => {
+                assert!(
+                    Instant::now() < deadline,
+                    "timed out waiting for fresh snapshot"
+                );
+                tokio::time::sleep(PERIOD).await;
+            }
+            Err(err) => panic!("unexpected error waiting for fresh snapshot: {err:?}"),
+        }
+    }
+}
+
 async fn start(sup: &ArmSupervisor) -> RtExecutorHandle {
     sup.start_dispatcher().unwrap();
     let exec = sup
@@ -179,7 +254,24 @@ async fn start(sup: &ArmSupervisor) -> RtExecutorHandle {
         .await
         .unwrap();
     assert_eq!(sup.owner_mode(), OWNER_EXECUTOR);
-    sup.fresh_snapshot(None).await.unwrap();
+    wait_for_fresh_snapshot(sup).await;
+    exec
+}
+
+async fn start_paced(sup: &ArmSupervisor, clock: Arc<PacedMockClock>) -> RtExecutorHandle {
+    sup.start_dispatcher().unwrap();
+    let exec = sup
+        .start_executor_with_hooks(
+            ExecutorConfig::for_tests(PERIOD),
+            PersistTestHooks {
+                clock: Some(clock),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sup.owner_mode(), OWNER_EXECUTOR);
+    wait_for_fresh_snapshot(sup).await;
     exec
 }
 
@@ -627,7 +719,8 @@ async fn silent_start_followed_by_partial_on_enters_safe_hold_without_another_su
 async fn faulted_start_refuses_enable_with_joint_cause_and_fix() {
     use armd::rt_core::requests::lease::LeaseClearFaultOutcome;
 
-    let (sup, bus) = mount(false, false).await;
+    let clock = Arc::new(PacedMockClock::new());
+    let (sup, bus) = mount_with_clock(false, false, Some(clock.mock())).await;
     let profile = mit_profile();
     bus.with(|state| {
         for (motor, &position) in state.motors.iter_mut().zip(profile.resting_positions()) {
@@ -637,7 +730,7 @@ async fn faulted_start_refuses_enable_with_joint_cause_and_fix() {
         state.push_all_feedback();
     });
     bus.clear_log();
-    let exec = start(&sup).await;
+    let exec = start_paced(&sup, clock).await;
     assert_eq!(owner_status(&sup).await.start_state, "faulted");
     let conn = ConnectionHandle::from_ws_id(1).unwrap();
     exec.open_connection_sync(conn.id()).unwrap().unwrap();
