@@ -416,7 +416,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         Ok(report)
     }
 
-    fn rt_scheduled_fence(&self, motion: bool) -> TxFence {
+    pub(super) fn rt_scheduled_fence(&self, motion: bool) -> TxFence {
         let mut fence = TxFence::motion_or_enable(
             Some(self.rt.release_stamp),
             if motion { self.rt.output_lease } else { None },

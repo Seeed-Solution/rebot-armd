@@ -174,6 +174,19 @@ impl ArmSupervisor {
             let gripper_index = env.as_ref().and_then(|e| e.config.gripper_index());
             Self::apply_hold_sample(&mut obs, &mut diag, sample, now, joint_names, gripper_index);
         }
+        let (fault_code, repair_text) = safe_hold_fault(diag.reason);
+        obs.fault = Some(crate::safety::FaultInfo {
+            code: fault_code,
+            message: crate::safety::BoundedText::new(repair_text),
+            recoverable: false,
+        });
+        obs.faults.push_unique(fault_code);
+        if diag.thermal_tripped {
+            obs.faults.push_unique(crate::safety::FaultCode::ThermalTrip);
+        }
+        if diag.bus_loss {
+            obs.faults.push_unique(crate::safety::FaultCode::BusLoss);
+        }
         obs.safe_hold = Some(diag);
         obs
     }
@@ -493,6 +506,47 @@ impl ArmSupervisor {
 
 fn millis(duration: Duration) -> u64 {
     duration.as_millis().try_into().unwrap_or(u64::MAX)
+}
+
+fn safe_hold_fault(
+    reason: crate::model::SafeHoldReason,
+) -> (crate::safety::FaultCode, &'static str) {
+    use crate::model::SafeHoldReason::*;
+    use crate::safety::FaultCode;
+    match reason {
+        FeetechGoalMismatch => (
+            FaultCode::HardwareFault,
+            "SAFE-HOLD (FEETECH_GOAL_MISMATCH): Feetech servo goal or position verification failed. Inspect the servo goal and mode, use cockpit SAFE-HOLD Release with the arm at rest, then restart the armd service.",
+        ),
+        SessionUncertainState => (
+            FaultCode::DriverWriteFailed,
+            "SAFE-HOLD (session_uncertain_state): session write state is uncertain. Inspect the servo goal and mode, use cockpit SAFE-HOLD Release with the arm at rest, then restart the armd service.",
+        ),
+        ControlPanic => (
+            FaultCode::Other,
+            "SAFE-HOLD (control_panic): control writer panicked while energized. Use cockpit SAFE-HOLD Release with the arm at rest, then restart the armd service.",
+        ),
+        TeardownWhileEnergized => (
+            FaultCode::DriverWriteFailed,
+            "SAFE-HOLD (teardown_while_energized): control stopped or driver tail failed while energized. Use cockpit SAFE-HOLD Release with the arm at rest, then restart the armd service.",
+        ),
+        StartupTimeoutLoser => (
+            FaultCode::EnableFailed,
+            "SAFE-HOLD (startup_timeout_loser): startup probe timed out while energized. Use cockpit SAFE-HOLD Release with the arm at rest, then restart the armd service.",
+        ),
+        HandbackStalled => (
+            FaultCode::Other,
+            "SAFE-HOLD (handback_stalled): driver handback stalled while energized. Use cockpit SAFE-HOLD Release with the arm at rest, then restart the armd service.",
+        ),
+        StartupEnergized => (
+            FaultCode::EnableFailed,
+            "SAFE-HOLD (startup_energized): arm was found energized at startup. Use cockpit SAFE-HOLD Release with the arm at rest, then restart the armd service.",
+        ),
+        None => (
+            FaultCode::Estop,
+            "SAFE-HOLD active: arm is held in E-stop. Use cockpit SAFE-HOLD Release with the arm at rest, then restart the armd service.",
+        ),
+    }
 }
 
 #[cfg(test)]

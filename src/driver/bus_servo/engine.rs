@@ -569,6 +569,8 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
     fn supports_budgeted_disable_await(&self) -> bool {
         true
     }
+    fn safe_hold_release_affected_mask(&self) -> u64 { self.rt.safe_hold_release_affected }
+    fn begin_safe_hold_release(&mut self, estop: &crate::rt_core::urgent::SafeHoldReleasePermit<'_>, started_at: Instant, deadline: Instant) -> Result<TorqueProgress, ArmDriverError> { self.rt_service_safe_hold_release(estop, started_at, deadline) }
 
     fn driver_clock(&self) -> Option<std::sync::Arc<dyn crate::transport::DriverClock>> {
         self.clock.clone()
@@ -758,7 +760,7 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
         _max_rx_frames: u16,
     ) -> Result<(u16, bool), ArmDriverError> {
         if self.rt.active {
-            return self.read_joint_states_budgeted(out, _deadline, _max_rx_frames);
+            return self.rt_receive_safe_hold(out, _deadline, _max_rx_frames);
         }
         self.read_joint_states_into(out)?;
         Ok((out.len() as u16, false))

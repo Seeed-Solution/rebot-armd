@@ -319,3 +319,34 @@ async fn both_stop_entries_report_exited_safe_hold_writer() {
     assert_exited(supervisor.urgent_stop(stop).await.unwrap_err());
     assert_eq!(control.endpoint.stops.current(), 0);
 }
+
+#[test]
+fn safe_hold_observation_publishes_reason_fault_and_static_repair_text() {
+    use crate::safety::FaultCode;
+
+    let cases = [
+        (SafeHoldReason::FeetechGoalMismatch, FaultCode::HardwareFault),
+        (SafeHoldReason::SessionUncertainState, FaultCode::DriverWriteFailed),
+        (SafeHoldReason::ControlPanic, FaultCode::Other),
+        (SafeHoldReason::TeardownWhileEnergized, FaultCode::DriverWriteFailed),
+        (SafeHoldReason::StartupTimeoutLoser, FaultCode::EnableFailed),
+        (SafeHoldReason::HandbackStalled, FaultCode::Other),
+        (SafeHoldReason::StartupEnergized, FaultCode::EnableFailed),
+        (SafeHoldReason::None, FaultCode::Estop),
+    ];
+    for (reason, expected_code) in cases {
+        let supervisor = ArmSupervisor::new(ArmConfig::default());
+        let hold = supervisor.legacy_safe_hold_control();
+        hold.mark_active(reason);
+        let obs = supervisor.safe_hold_observation().expect("active SAFE-HOLD route");
+        let fault = obs.fault.expect("obs.fault populated during SAFE-HOLD");
+        assert_eq!(fault.code, expected_code, "reason={reason:?}");
+        assert!(!fault.recoverable, "reason={reason:?}");
+        assert!(!fault.message.is_truncated(), "reason={reason:?}");
+        let msg = fault.message.as_str();
+        assert!(msg.contains("SAFE-HOLD Release"), "missing release hint: {msg}");
+        assert!(msg.contains("at rest"), "missing rest hint: {msg}");
+        assert!(msg.contains("restart"), "missing restart hint: {msg}");
+        assert_eq!(obs.faults.as_slice(), &[expected_code], "reason={reason:?}");
+    }
+}

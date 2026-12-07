@@ -25,6 +25,7 @@ mod goal_protection;
 use goal_protection::{goal_mismatch, goal_mismatch_with_expiry};
 mod release_adapter;
 mod qualification_enable;
+mod safe_hold_release;
 mod shutdown_rest;
 use qualification_enable::{EnableSurvey, GoalReadback, QUALIFICATION_ENABLE_WINDOW};
 
@@ -122,6 +123,7 @@ pub(in crate::driver::bus_servo) struct FeetechRt {
     pub(super) disable_keys: RequestedDisableKeyState,
     pub(super) output_lease: Option<u64>,
     pub(in crate::driver::bus_servo) target_sent: u64,
+    pub(in crate::driver::bus_servo) safe_hold_release_affected: u64,
     pub(super) last_goal_steps: [Option<u16>; MAX_DOF],
     motion_wait_since: Option<Instant>,
     hold_wait_since: Option<Instant>,
@@ -170,6 +172,7 @@ impl FeetechRt {
             disable_keys: RequestedDisableKeyState::new(),
             output_lease: None,
             target_sent: 0,
+            safe_hold_release_affected: 0,
             last_goal_steps: [None; MAX_DOF],
             motion_wait_since: None,
             hold_wait_since: None,

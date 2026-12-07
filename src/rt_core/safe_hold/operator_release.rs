@@ -131,6 +131,10 @@ impl SafeHoldControl {
         self.operator_release.status() == OperatorReleaseStatus::Closed
     }
 
+    pub fn released_at_rest(&self) -> bool {
+        self.is_exited() && self.operator_release_closed()
+    }
+
     pub(crate) fn mark_operator_release_closed(&self) {
         self.mark_exited();
         self.operator_release

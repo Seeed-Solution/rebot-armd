@@ -93,6 +93,11 @@ where
     let active = supervisor.active_writer_endpoint();
     match active {
         armd::supervisor::WriterEndpoint::DetachedSafeHold { .. }
+            if !supervisor.shutdown_needs_process_exit() =>
+        {
+            info!("SAFE-HOLD released at rest; clean shutdown");
+        }
+        armd::supervisor::WriterEndpoint::DetachedSafeHold { .. }
         | armd::supervisor::WriterEndpoint::Transferring => {
             error!("Final shutdown with detached SAFE-HOLD or transferring writer: issuing deliberate ProcessExit protective disable");
             server_handle.abort();
