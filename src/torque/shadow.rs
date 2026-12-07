@@ -3523,32 +3523,12 @@ impl TorqueShadowConsumer {
             }
         }
 
-        // Reconcile zero-sent all-deferred disable retirement before the comparability gate
-        // (Feetech internal-gate deferral is non-comparable `RestGateUnobserved`, never `Agrees`).
-        if let Some(Event::WriteResult(wr)) = rec.event {
-            if matches!(wr.kind, WriteKind::DisableRequested | WriteKind::DisableProtective)
-                && rec.live.live_disable_recipients.is_empty()
-            {
-                let all_deferred = wr.target_mask.iter().all(|c| {
-                    matches!(
-                        wr.outcomes[c as usize],
-                        MotorWriteOutcome::Deferred
-                            | MotorWriteOutcome::LockContended
-                            | MotorWriteOutcome::NotTargeted
-                    )
-                });
-                let reducer_retired = self.state.as_ref().is_some_and(|st| {
-                    st.groups[0].pending_disable_dispatch.is_none_or(|p| p.dispatch_id != wr.dispatch_id)
-                        && st.groups[0].torque_intent == TorqueIntent::On
-                });
-                if all_deferred
-                    && reducer_retired
-                    && self.pending_disable.is_some_and(|exp| {
-                        exp.dispatch_id == wr.dispatch_id && exp.remaining_recipients == exp.expected_recipients
-                    })
-                {
-                    self.pending_disable = None;
-                }
+        // Reconcile zero-sent deferred/rejected disable retirement before the comparability gate.
+        if let Some(exp) = self.pending_disable {
+            if super::shadow_parity::should_retire_undispatched_pending_disable(
+                &rec, self.state.as_deref(), exp.dispatch_id, exp.remaining_recipients == exp.expected_recipients,
+            ) {
+                self.pending_disable = None;
             }
         }
 
@@ -3796,9 +3776,7 @@ impl TorqueShadowConsumer {
                     );
                 }
             }
-            (Some(pr), None)
-                if matches!(rec.event, Some(Event::Stop { .. }))
-                    && matches!(pr, RefusalCode::PreemptedByStop | RefusalCode::EnableFailed) => {}
+            (Some(pr), None) if super::shadow_parity::is_async_reducer_refusal(&rec, pr) => {}
             (Some(pr), None) => {
                 self.push_divergence(
                     ShadowDivergenceEntry {

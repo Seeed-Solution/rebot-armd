@@ -632,3 +632,62 @@ fn check_handshake_confirmed_parity(
     }
     None
 }
+
+/// Returns true when a reducer refusal emitted on a non-request event (`Stop` preemption or
+/// `CausalSample` rest-gate veto) is legitimately surfaced asynchronously on the live side rather
+/// than on the triggering event itself.
+///
+/// Safety coverage stays intact: if live fails to honor the refusal and dispatches a disable frame,
+/// `WriteResult(DisableRequested, Sent)` triggers `unmatched_live_write` (`MissingAction`); if live
+/// drops holds, `LiveHoldCheckpoint` triggers `ExtraAction`.
+#[inline]
+pub(super) fn is_async_reducer_refusal(rec: &ShadowRecord, pr: RefusalCode) -> bool {
+    (matches!(rec.event, Some(Event::Stop { .. }))
+        && matches!(pr, RefusalCode::PreemptedByStop | RefusalCode::EnableFailed))
+        || (matches!(rec.event, Some(Event::CausalSample(_)))
+            && pr == RefusalCode::TorqueOffWouldDrop)
+}
+
+/// Returns true when an undispatched `PendingDisableExpectation` (`remaining == expected`) has
+/// been cleanly retired by the reducer via a zero-sent deferred/rejected write result or a
+/// `CausalSample`/`RestEnvelopeUpdate` `TorqueOffWouldDrop` revocation.
+pub(super) fn should_retire_undispatched_pending_disable(
+    rec: &ShadowRecord,
+    state: Option<&TorqueState>,
+    dispatch_id: u64,
+    undispatched: bool,
+) -> bool {
+    if !undispatched {
+        return false;
+    }
+    let reducer_retired = state.is_some_and(|st| {
+        st.groups[0]
+            .pending_disable_dispatch
+            .is_none_or(|p| p.dispatch_id != dispatch_id)
+            && st.groups[0].torque_intent == TorqueIntent::On
+    });
+    if !reducer_retired {
+        return false;
+    }
+    match rec.event {
+        Some(Event::WriteResult(wr))
+            if matches!(wr.kind, WriteKind::DisableRequested | WriteKind::DisableProtective)
+                && rec.live.live_disable_recipients.is_empty()
+                && (wr.dispatch_id == dispatch_id || wr.dispatch_id == 0) =>
+        {
+            wr.target_mask.iter().all(|c| {
+                matches!(
+                    wr.outcomes[c as usize],
+                    MotorWriteOutcome::Deferred
+                        | MotorWriteOutcome::LockContended
+                        | MotorWriteOutcome::NotTargeted
+                        | MotorWriteOutcome::RejectedStale
+                )
+            })
+        }
+        Some(Event::CausalSample(_) | Event::RestEnvelopeUpdate { .. }) => {
+            rec.rt_actions.refusal == Some(RefusalCode::TorqueOffWouldDrop)
+        }
+        _ => false,
+    }
+}
