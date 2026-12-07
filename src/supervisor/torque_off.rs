@@ -524,7 +524,7 @@ impl SupervisorInner {
         };
         let status = drv.rest_pose_gate_status();
         if status == crate::driver::RestPoseGateStatus::RefusedNonRest {
-            if let Some(violation) = drv.last_rest_refusal_violation() {
+            if let Some(violation) = drv.rest_pose_gate_violation() {
                 return Err(StoppedTorqueOffRefusal::from_envelope_violation(violation));
             }
         }
