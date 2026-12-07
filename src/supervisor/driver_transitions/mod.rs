@@ -1238,6 +1238,7 @@ impl SupervisorInner {
         if refused && !committed_partial {
             self.disable_pending = false;
             self.active_disable_kind = None;
+            self.active_disable_client_park = None;
             self.requested_disable.clear();
             self.last_disable_attempt = None;
             self.background_disable_retry = None;

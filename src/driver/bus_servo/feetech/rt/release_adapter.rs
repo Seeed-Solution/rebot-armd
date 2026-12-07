@@ -120,6 +120,20 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
                     };
                     if let Err(err) = result {
                         self.rt.transition = None;
+                        if matches!(err, ArmDriverError::TorqueOffWouldDrop)
+                            && self.disable_dispatched_mask == 0
+                        {
+                            self.rt_cancel_read();
+                            if let Some(ctx) = job.requested_ctx {
+                                self.rt.disable_keys.record_terminal_refusal(
+                                    ctx,
+                                    self.rt.last_rest_refusal_violation,
+                                );
+                            } else {
+                                self.rt.finished = Some(Err(ArmDriverError::TorqueOffWouldDrop));
+                            }
+                            return Ok(());
+                        }
                         if let Some(ctx) = job.requested_ctx {
                             self.rt
                                 .disable_keys

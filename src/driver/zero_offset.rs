@@ -38,6 +38,21 @@ impl ZeroOffsetDriver {
 
     fn has_offsets(&self) -> bool { self.offsets.iter().any(|o| *o != 0.0) }
 
+    fn shift_rest_violation(&self, v: RestEnvelopeViolation) -> RestEnvelopeViolation {
+        match v {
+            RestEnvelopeViolation::JointOutsideTolerance { joint, position, rest, tolerance } => {
+                let o = self.off(joint);
+                RestEnvelopeViolation::JointOutsideTolerance {
+                    joint,
+                    position: if o != 0.0 { position - o } else { position },
+                    rest: if o != 0.0 { rest - o } else { rest },
+                    tolerance,
+                }
+            }
+            other => other,
+        }
+    }
+
     /// Runs `f` on the inner driver with `targets` shifted to motor space (`motor = joint +
     /// offset`), using the reused `motor_targets` buffer: no allocation once it has grown to the
     /// DOF. Offsets all 0 pass `targets` through unchanged.
@@ -192,7 +207,10 @@ impl ArmDriver for ZeroOffsetDriver {
         self.inner.rest_pose_gate_status()
     }
     fn rest_pose_gate_violation(&self) -> Option<crate::driver::RestEnvelopeViolation> {
-        self.inner.rest_pose_gate_violation()
+        self.inner.rest_pose_gate_violation().map(|v| self.shift_rest_violation(v))
+    }
+    fn last_rest_refusal_violation(&self) -> Option<crate::driver::RestEnvelopeViolation> {
+        self.inner.last_rest_refusal_violation().map(|v| self.shift_rest_violation(v))
     }
     fn scalar_rest_pose_gate_status(&self) -> RestPoseGateStatus {
         self.inner.scalar_rest_pose_gate_status()

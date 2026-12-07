@@ -566,6 +566,12 @@ pub trait ArmDriver: Send {
         None
     }
 
+    /// Last rest-gate violation captured when a requested disable was refused (preserved across
+    /// RT tail refusal -> poll handoff even if subsequent telemetry changes).
+    fn last_rest_refusal_violation(&self) -> Option<RestEnvelopeViolation> {
+        self.rest_pose_gate_violation()
+    }
+
     /// Scalar `rest_pose_tolerance_rad` (default 0.05 rad) K=3 rest-pose gate status for
     /// motor-zero commissioning paths (`M3`: motor-zero uses scalar tolerance only, never
     /// the canonical `resting_pose` envelope).
