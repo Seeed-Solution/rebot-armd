@@ -19,6 +19,8 @@ struct Arm {
     park: Arc<AtomicBool>,
     disarm_proven: Arc<AtomicBool>,
     watchdog_latched: Arc<AtomicBool>,
+    transition_pending: Arc<AtomicBool>,
+    estop_latched: Arc<AtomicBool>,
 }
 
 
@@ -208,11 +210,15 @@ impl Arm {
         let disarm_proven = Arc::new(AtomicBool::new(false));
         let latch_watchdog = Arc::new(AtomicBool::new(false));
         let watchdog_latched = Arc::new(AtomicBool::new(false));
+        let transition_pending = Arc::new(AtomicBool::new(false));
+        let estop_latched = Arc::new(AtomicBool::new(false));
         let fixture = {
             let park = park.clone();
             let disarm_proven = disarm_proven.clone();
             let latch_watchdog = latch_watchdog.clone();
             let watchdog_latched = watchdog_latched.clone();
+            let transition_pending = transition_pending.clone();
+            let estop_latched = estop_latched.clone();
             Arc::new(move |core: &mut SupervisorInner, clock_now| {
                 if latch_watchdog.swap(false, Ordering::Relaxed) {
                     core.safety
@@ -242,6 +248,15 @@ impl Arm {
                     .unwrap();
                     assert!(matches!(installed, motion::MotionInstalled::Started { .. }));
                 }
+                transition_pending.store(
+                    core.torque_transition_pending(),
+                    Ordering::Relaxed,
+                );
+                estop_latched.store(
+                    core.e_stop_latched.load(Ordering::Relaxed)
+                        || core.estop_state.is_latched(),
+                    Ordering::Relaxed,
+                );
                 disarm_proven.store(
                     core.driver
                         .as_ref()
@@ -295,6 +310,8 @@ impl Arm {
                 park,
                 disarm_proven,
                 watchdog_latched,
+                transition_pending,
+                estop_latched,
             },
             lease,
         )
@@ -345,6 +362,12 @@ impl Arm {
 
 impl Arm {
     fn park_to_rest(&self) -> Arc<armd::rt_core::publish::Snapshot> {
+        let prev_id = self
+            .sup
+            .hub()
+            .latest()
+            .and_then(|s| s.obs.action.as_ref().map(|a| a.id))
+            .unwrap_or(0);
         self.park.store(true, Ordering::Relaxed);
         for _ in 0..150 {
             self.clock.run_full_releases(PERIOD_NS, 1);
@@ -352,7 +375,7 @@ impl Arm {
             if obs
                 .action
                 .as_ref()
-                .is_some_and(|action| !action.is_running())
+                .is_some_and(|action| action.id > prev_id && !action.is_running())
             {
                 break;
             }
@@ -371,6 +394,110 @@ async fn executor_park_at_rest_confirms_torque_off() {
         action.state.as_str(),
         "done",
         "park within 3000 ms: {action:?}"
+    );
+    arm.assert_disarmed();
+}
+
+#[tokio::test]
+async fn executor_park_tail_rest_gate_refusal_stays_armed_and_retries() {
+    let arm = Arm::enabled(0.0, false).await;
+    let veto_axis = 1usize; // J2 (shoulder_lift)
+    let present_off = usize::from(REG_PRESENT_POSITION);
+    let rest_raw = {
+        let wire = arm.bus.wire.lock().unwrap();
+        u16::from_le_bytes([
+            wire.regs[veto_axis][present_off],
+            wire.regs[veto_axis][present_off + 1],
+        ])
+    };
+    let perturbed_raw = rest_raw.wrapping_add(300); // ~0.46 rad > 0.15 rad tolerance
+
+    arm.park.store(true, Ordering::Relaxed);
+    let mut injected = false;
+    let mut refused_snapshot = None;
+    let hold = arm.handle.safe_hold_control();
+    for _ in 0..150 {
+        arm.clock
+            .run_full_releases_until(PERIOD_NS, 1, || hold.is_active());
+        if hold.is_active() {
+            break;
+        }
+        if !injected && arm.transition_pending.load(Ordering::Relaxed) {
+            let mut wire = arm.bus.wire.lock().unwrap();
+            assert_eq!(
+                wire.disables, 0,
+                "disable must not have been dispatched before tail actuation"
+            );
+            wire.regs[veto_axis][present_off..present_off + 2]
+                .copy_from_slice(&perturbed_raw.to_le_bytes());
+            injected = true;
+        }
+        let snap = arm.sup.hub().latest().unwrap();
+        if injected
+            && snap
+                .obs
+                .action
+                .as_ref()
+                .is_some_and(|a| !a.is_running())
+        {
+            refused_snapshot = Some(snap);
+            break;
+        }
+    }
+    if hold.is_active() {
+        let reason = hold.reason();
+        arm.handle.stop_and_join();
+        panic!("undispatched tail rest-gate refusal must NOT trigger SAFE-HOLD (reason={reason:?})");
+    }
+    assert!(injected, "park disable transition was never admitted");
+    let snap = refused_snapshot.expect("first park action must terminate with refusal");
+    let action = snap.obs.action.as_ref().unwrap();
+    assert_eq!(action.state.as_str(), "failed", "action={action:?}");
+    assert_eq!(
+        action.code.as_deref(),
+        Some("TORQUE_OFF_WOULD_DROP"),
+        "action={action:?}"
+    );
+    let msg = action.message.as_deref().unwrap_or("");
+    assert!(
+        (msg.contains("shoulder_lift") || msg.contains("J2")) && msg.contains("0.150"),
+        "refusal message must name vetoing axis and limit: {msg:?}"
+    );
+    assert_eq!(
+        snap.obs.safety_state,
+        armd::safety::SafetyState::Armed,
+        "arm must stay Armed after undispatched rest-gate refusal: {:?}",
+        snap.obs.safety_state
+    );
+    assert!(snap.obs.fault.is_none(), "no fault latched on refusal: {:?}", snap.obs.fault);
+    assert!(snap.obs.is_torqued, "arm must remain energized after refusal");
+    assert!(
+        !arm.estop_latched.load(Ordering::Relaxed),
+        "no estop latch on refusal"
+    );
+    {
+        let wire = arm.bus.wire.lock().unwrap();
+        assert_eq!(wire.disables, 0, "zero disable packets must be transmitted");
+        assert!(wire.regs.iter().all(|regs| regs[TORQUE] == 1));
+    }
+
+    // Executor keeps releasing normally; restore in-tolerance position and retry park.
+    {
+        let mut wire = arm.bus.wire.lock().unwrap();
+        wire.regs[veto_axis][present_off..present_off + 2]
+            .copy_from_slice(&rest_raw.to_le_bytes());
+    }
+    arm.clock.run_full_releases(PERIOD_NS, 15);
+    assert!(!hold.is_active(), "executor must keep releasing without SAFE-HOLD");
+    assert!(!arm.handle.is_exited(), "executor must still be running");
+
+    let retry_snap = arm.park_to_rest();
+    arm.handle.stop_and_join();
+    let retry_action = retry_snap.obs.action.as_ref().unwrap();
+    assert_eq!(
+        retry_action.state.as_str(),
+        "done",
+        "second park after returning in tolerance must succeed: {retry_action:?}"
     );
     arm.assert_disarmed();
 }
