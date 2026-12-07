@@ -58,9 +58,8 @@ fn scheduled_feetech_safe_hold_ticks_allocate_nothing_and_advance_feedback_and_h
     bus.clock.inner.advance(Duration::from_millis(160));
 
     // Enable driver via scheduled releases (staging ReleaseSchedule on every release).
-    let mut seq = 1u64;
     let mut enabled = false;
-    for idx in 0..80u64 {
+    for (seq, idx) in (1u64..).zip(0..80u64) {
         let now = bus.clock.now();
         let cutoff = now + Duration::from_millis(18);
         let io = ReleaseIo {
@@ -90,7 +89,6 @@ fn scheduled_feetech_safe_hold_ticks_allocate_nothing_and_advance_feedback_and_h
         }
         driver.rt_ext_mut().unwrap().end_release();
         bus.clock.inner.advance(RELEASE_PERIOD);
-        seq += 1;
         if enabled {
             break;
         }
