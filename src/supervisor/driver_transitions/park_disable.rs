@@ -612,7 +612,14 @@ impl SupervisorInner {
                             let _ = self.eval_stopped_torque_off_nonblocking();
                         }
                     } else if refused {
-                        self.last_stopped_torque_off_refusal = None;
+                        if !self.torque_off_stopped()
+                            || !matches!(
+                                self.last_stopped_torque_off_refusal,
+                                Some(crate::supervisor::StoppedTorqueOffRefusal::StaleOrMissingFeedback)
+                            )
+                        {
+                            self.last_stopped_torque_off_refusal = None;
+                        }
                     }
                     let text = if would_drop && !frames_dispatched {
                         "Park torque-off refused by rest-pose gate"

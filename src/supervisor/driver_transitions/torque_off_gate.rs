@@ -999,8 +999,16 @@ impl SupervisorInner {
                     self.measured_hold.pending_torque_off_refusal =
                         self.last_stopped_torque_off_refusal;
                 } else if refused {
-                    self.last_stopped_torque_off_refusal = None;
-                    self.measured_hold.pending_torque_off_refusal = None;
+                    if !self.torque_off_stopped()
+                        || !matches!(
+                            self.last_stopped_torque_off_refusal,
+                            Some(crate::supervisor::StoppedTorqueOffRefusal::StaleOrMissingFeedback)
+                        )
+                    {
+                        self.last_stopped_torque_off_refusal = None;
+                    }
+                    self.measured_hold.pending_torque_off_refusal =
+                        self.last_stopped_torque_off_refusal;
                 }
                 Err(code)
             }
