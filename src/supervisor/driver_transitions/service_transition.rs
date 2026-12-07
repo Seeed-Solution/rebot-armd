@@ -1145,8 +1145,10 @@ impl SupervisorInner {
                             } else if !frames_dispatched && !is_protective && !allow_undispatched_retry {
                                 self.clear_active_disable_retry_state();
                             }
+                            let would_drop =
+                                matches!(e, crate::driver::ArmDriverError::TorqueOffWouldDrop);
                             let code = self.disable_step_failed_inner(e, partial_retry.is_some());
-                            if code == "TORQUE_OFF_WOULD_DROP" {
+                            if would_drop {
                                 if let Some(v) = driver_rest_violation {
                                     self.last_stopped_torque_off_refusal = Some(
                                         crate::supervisor::StoppedTorqueOffRefusal::from_envelope_violation(v),
@@ -1156,9 +1158,14 @@ impl SupervisorInner {
                                 }
                                 self.measured_hold.pending_torque_off_refusal =
                                     self.last_stopped_torque_off_refusal;
+                            } else if refused {
+                                self.last_stopped_torque_off_refusal = None;
+                                self.measured_hold.pending_torque_off_refusal = None;
                             }
-                            let text = if refused && !frames_dispatched {
+                            let text = if would_drop && !frames_dispatched {
                                 "Park torque-off refused by rest-pose gate"
+                            } else if refused && !frames_dispatched {
+                                "Park torque-off timed out waiting for rest-pose gate"
                             } else {
                                 "Torque disable transmission failed"
                             };

@@ -304,8 +304,20 @@ impl StoppedTorqueOffRefusal {
 
     /// Short zero-allocation refusal text naming one vetoing axis, one quantity, and its limit.
     pub fn write_short_message<W: core::fmt::Write>(self, joint_names: &[String], out: &mut W) {
+        self.write_short_message_with_name_cap(joint_names, usize::MAX, out);
+    }
+
+    fn write_short_message_with_name_cap<W: core::fmt::Write>(
+        self,
+        joint_names: &[String],
+        max_name_len: usize,
+        out: &mut W,
+    ) {
         let write_axis = |idx: usize, w: &mut W| {
-            if let Some(name) = joint_names.get(idx).filter(|s| !s.is_empty()) {
+            if let Some(name) = joint_names
+                .get(idx)
+                .filter(|s| !s.is_empty() && s.len() <= max_name_len)
+            {
                 let _ = w.write_str(name);
             } else {
                 let _ = write!(w, "J{}", idx + 1);
@@ -387,8 +399,13 @@ impl StoppedTorqueOffRefusal {
                 Ok(())
             }
         }
+        const SUFFIX_RESERVE: usize = 48;
+        let max_name_len = dst
+            .capacity()
+            .saturating_sub(dst.len())
+            .saturating_sub(SUFFIX_RESERVE);
         let mut w = BoundedStringWriter(dst);
-        self.write_short_message(joint_names, &mut w);
+        self.write_short_message_with_name_cap(joint_names, max_name_len, &mut w);
     }
 
     /// Off-RT wire `ApiError` with a short message (one axis, one number, the limit) and extra
@@ -885,5 +902,12 @@ mod refusal_diag_tests {
         assert_eq!(buf, "missing resting_pose envelope");
         let details = missing.into_api_error(&names, None).details.unwrap();
         assert_eq!(details["reason"], "no_resting_pose");
+
+        // 5. Oversized joint name falls back to Jn so quantity + limit are never truncated.
+        let long_names = vec!["x".repeat(250), "y".repeat(250)];
+        let mut small = String::with_capacity(64);
+        pos.write_short_message_bounded(&long_names, &mut small);
+        assert_eq!(small.capacity(), 64, "bounded write must not reallocate");
+        assert_eq!(small, "J2 position error 0.340 rad > 0.150 rad");
     }
 }

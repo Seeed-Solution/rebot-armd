@@ -989,13 +989,18 @@ impl SupervisorInner {
                 } else if !refused {
                     let _ = self.arm_background_disable_retry_with_kind(disable_kind, post_now);
                 }
+                let would_drop =
+                    matches!(e, crate::driver::ArmDriverError::TorqueOffWouldDrop);
                 let code = self.disable_step_failed_inner(e, partial_retry.is_some());
-                if code == "TORQUE_OFF_WOULD_DROP" {
+                if would_drop {
                     if self.last_stopped_torque_off_refusal.is_none() {
                         let _ = self.eval_stopped_torque_off_nonblocking();
                     }
                     self.measured_hold.pending_torque_off_refusal =
                         self.last_stopped_torque_off_refusal;
+                } else if refused {
+                    self.last_stopped_torque_off_refusal = None;
+                    self.measured_hold.pending_torque_off_refusal = None;
                 }
                 Err(code)
             }

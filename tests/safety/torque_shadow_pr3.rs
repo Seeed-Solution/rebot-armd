@@ -1141,76 +1141,42 @@ fn pr3_feetech_undispatched_tail_rest_gate_refusal_matches_reducer() {
         }
     }
     impl Transport for ScriptedFeetechBus {
-        fn write(&mut self, d: &[u8]) -> Result<usize, TransportError> {
-            self.handle_tx(d);
-            Ok(d.len())
-        }
-        fn write_all(&mut self, d: &[u8]) -> Result<(), TransportError> {
-            self.handle_tx(d);
-            Ok(())
-        }
+        fn write(&mut self, d: &[u8]) -> Result<usize, TransportError> { self.handle_tx(d); Ok(d.len()) }
+        fn write_all(&mut self, d: &[u8]) -> Result<(), TransportError> { self.handle_tx(d); Ok(()) }
         fn read(&mut self, b: &mut [u8]) -> Result<usize, TransportError> {
             let n = b.len().min(self.rx.len());
-            if n == 0 {
-                return Err(TransportError::WouldBlock);
-            }
-            for x in b.iter_mut().take(n) {
-                *x = self.rx.pop_front().unwrap();
-            }
+            if n == 0 { return Err(TransportError::WouldBlock); }
+            for x in b.iter_mut().take(n) { *x = self.rx.pop_front().unwrap(); }
             Ok(n)
         }
-        fn flush(&mut self) -> Result<(), TransportError> {
-            Ok(())
-        }
-        fn clock(&self) -> Option<Arc<dyn DriverClock>> {
-            Some(self.clock.clone() as Arc<dyn DriverClock>)
-        }
-        fn supports_bounded_io(&self) -> bool {
-            true
-        }
+        fn flush(&mut self) -> Result<(), TransportError> { Ok(()) }
+        fn clock(&self) -> Option<Arc<dyn DriverClock>> { Some(self.clock.clone() as Arc<dyn DriverClock>) }
+        fn supports_bounded_io(&self) -> bool { true }
         fn write_bounded(&mut self, d: &[u8], _: Instant) -> Result<(), armd::transport::BoundedIoError> {
-            self.handle_tx(d);
-            Ok(())
+            self.handle_tx(d); Ok(())
         }
         fn write_bounded_fenced(
-            &mut self,
-            d: &[u8],
-            dl: Instant,
-            check: &mut dyn FnMut() -> bool,
+            &mut self, d: &[u8], dl: Instant, check: &mut dyn FnMut() -> bool,
         ) -> Result<(), armd::transport::BoundedIoError> {
-            if !check() {
-                return Err(armd::transport::BoundedIoError::Fenced);
-            }
+            if !check() { return Err(armd::transport::BoundedIoError::Fenced); }
             self.write_bounded(d, dl)
         }
         fn read_bounded(&mut self, b: &mut [u8], _: Instant) -> Result<usize, armd::transport::BoundedIoError> {
             self.try_read_nonblocking(b)
         }
         fn read_bounded_fenced(
-            &mut self,
-            b: &mut [u8],
-            dl: Instant,
-            check: &mut dyn FnMut() -> bool,
+            &mut self, b: &mut [u8], dl: Instant, check: &mut dyn FnMut() -> bool,
         ) -> Result<usize, armd::transport::BoundedIoError> {
-            if !check() {
-                return Err(armd::transport::BoundedIoError::Fenced);
-            }
+            if !check() { return Err(armd::transport::BoundedIoError::Fenced); }
             self.read_bounded(b, dl)
         }
         fn try_read_nonblocking(&mut self, b: &mut [u8]) -> Result<usize, armd::transport::BoundedIoError> {
             let n = b.len().min(self.rx.len());
-            for x in b.iter_mut().take(n) {
-                *x = self.rx.pop_front().unwrap();
-            }
+            for x in b.iter_mut().take(n) { *x = self.rx.pop_front().unwrap(); }
             Ok(n)
         }
-        fn clear_input_nonblocking(&mut self) -> Result<(), armd::transport::BoundedIoError> {
-            self.rx.clear();
-            Ok(())
-        }
-        fn tx_outq_bytes(&self) -> Option<usize> {
-            Some(0)
-        }
+        fn clear_input_nonblocking(&mut self) -> Result<(), armd::transport::BoundedIoError> { self.rx.clear(); Ok(()) }
+        fn tx_outq_bytes(&self) -> Option<usize> { Some(0) }
     }
 
     let cfg = build_feetech_6dof_config(true);
@@ -1488,4 +1454,38 @@ fn pr3_feetech_undispatched_tail_rest_gate_refusal_matches_reducer() {
         neg_snap.taxonomy.extra_action, 1,
         "dropped live hold after rest-gate refusal must flag ExtraAction: {neg_snap:?}"
     );
+
+    // Negative check 2: if live ignores the out-of-tolerance sample and never surfaces a refusal
+    // within 2 releases, shadow MUST flag OutcomeRefusalMismatch; and if live sends an unexpected
+    // disable frame after the veto, shadow MUST flag MissingAction (unmatched live write).
+    clock.advance(Duration::from_millis(20));
+    rt.enqueue(ShadowInputKind::DisableRequest {
+        live_op_id: 2, explicit_release_authorized: false, live_refusal: None,
+        live_intent: TorqueIntent::On, live_is_torqued: true, live_stopped: true,
+    });
+    let t_veto = clock.now();
+    rt.enqueue(ShadowInputKind::DriverObs(ShadowDriverObs::CausalSample {
+        channel: 1, sample_id: 900,
+        stamp: RxStampKind::Valid { rx_at: t_veto, drift_ns: 0, live_post_settle: true },
+        decode_now: t_veto, position_rad: 0.46, velocity_rad_s: Some(0.0), temperature_c: Some(30.0),
+        reported_enabled: Some(true), correlated_after_write_done: Some(t_veto),
+        poll_issued: Some(t_veto), provenance: EvidenceProvenance::HardwareCausal,
+    }));
+    for seq in 7..=9u64 {
+        clock.advance(Duration::from_millis(20));
+        rt.enqueue(ShadowInputKind::Release {
+            release_seq: seq, live_intent: TorqueIntent::On, live_is_torqued: true, live_stopped: true,
+        });
+    }
+    let mut sent = [MotorWriteOutcome::NotTargeted; armd::torque::MAX_CHANNELS];
+    for s in sent.iter_mut().take(6) { *s = MotorWriteOutcome::Sent; }
+    let t_bad = clock.now();
+    rt.enqueue(ShadowInputKind::DriverObs(ShadowDriverObs::WriteResult {
+        device: 0, kind: WriteKind::DisableRequested, write_done: t_bad, now: t_bad,
+        target_mask: ChannelMask::from_count(6), outcomes: sent, ambiguous_gap: false,
+    }));
+    rt.flush_and_drain_sync();
+    let neg2 = hub.snapshot();
+    assert_eq!(neg2.taxonomy.outcome_refusal_mismatch, 1, "missing live refusal must flag OutcomeRefusalMismatch: {neg2:?}");
+    assert_eq!(neg2.taxonomy.missing_action, 1, "unexpected sent disable frame after veto must flag MissingAction: {neg2:?}");
 }
