@@ -38,7 +38,14 @@ impl HoldScheduleStager {
         let floor = driver_last
             .max(self.last_staged.unwrap_or(0))
             .saturating_add(1);
-        let index = base.saturating_add(hold_tick).max(floor);
+        // Run two odd full-arm rest rounds per even hold tick (O, O, E at 50 Hz):
+        // holds run every 60 ms (< 100 ms stall / 220 ms authority window) while
+        // K=3 full rest rounds stay continuously <= 80 ms old across even ticks.
+        let want_even = hold_tick.is_multiple_of(3);
+        let mut index = base.saturating_add(hold_tick).max(floor);
+        if index.is_multiple_of(2) != want_even {
+            index = index.saturating_add(1);
+        }
         self.last_staged = Some(index);
         rt.set_release_schedule(Some(ReleaseSchedule {
             index,
