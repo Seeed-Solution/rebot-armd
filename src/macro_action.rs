@@ -62,6 +62,29 @@ pub fn arm_fail(e: ArmError) -> Stop {
     Stop::Fail(api.code.unwrap_or_else(|| api.error.clone()), api.message)
 }
 
+fn snap_suction_floor_allowance(
+    input: &crate::motion::PlanInput,
+    desc: &crate::grasp::suction::SuctionCompliantDescent,
+    path: &crate::motion::JointPath,
+) -> Result<crate::chain::EndPointFloorAllowance, ArmError> {
+    let start = input.arm.fk(&input.q0);
+    let start_tcp = start.transform_point(&input.tcp_offset);
+    for q in &path.q {
+        let end = input.arm.fk_f32(q).ok_or_else(|| ArmError::Internal("invalid suction descent pose".into()))?;
+        let tcp = end.transform_point(&input.tcp_offset);
+        if (tcp[0] - start_tcp[0]).hypot(tcp[1] - start_tcp[1]) > 0.001
+            || tcp[2] > start_tcp[2] + 0.001
+            || crate::kinematics::angle_between(&start.r, &end.r) > 0.02
+        {
+            return Err(crate::motion::MotionError::InvalidCommand("compliant suction allowance requires a vertical fixed-orientation descent".into()).into());
+        }
+    }
+    let mut points = [input.tcp_offset; 3];
+    for (dst, src) in points.iter_mut().zip(&desc.lip_points_end_m) { *dst = *src; }
+    crate::chain::EndPointFloorAllowance::new(points, desc.max_bellows_overtravel_m)
+        .ok_or_else(|| ArmError::Internal("invalid suction floor allowance".into()))
+}
+
 /// Result of a finished sub-motion.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SubDone {
@@ -858,6 +881,34 @@ impl MacroCtx {
         table_clearance: Option<(Vec<crate::kinematics::Vec3>, f64)>,
         contact: Option<ContactGuard>,
     ) -> Result<(SubDone, ContactWatch), (Stop, bool)> {
+        self.move_arm_staged_in_with_table_guarded_compliant(
+            frame,
+            phase,
+            spec,
+            speed,
+            approach,
+            table_clearance,
+            contact,
+            None,
+        )
+        .await
+    }
+
+    /// [`move_arm_staged_in_with_table_guarded`](Self::move_arm_staged_in_with_table_guarded)
+    /// with an optional [`crate::grasp::suction::SuctionCompliantDescent`] allowance strictly
+    /// for vertical suction descents (`grasp` vertical `Descend` and `place` final `Descend`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn move_arm_staged_in_with_table_guarded_compliant(
+        &self,
+        frame: GoalFrame,
+        phase: &str,
+        spec: GoalSpec,
+        speed: Speed,
+        approach: Option<FinalApproach>,
+        table_clearance: Option<(Vec<crate::kinematics::Vec3>, f64)>,
+        contact: Option<ContactGuard>,
+        compliant_descent: Option<crate::grasp::suction::SuctionCompliantDescent>,
+    ) -> Result<(SubDone, ContactWatch), (Stop, bool)> {
         Box::pin(async {
         use crate::rt_core::requests::actions as req;
         let before = |s: Stop| (s, false);
@@ -868,8 +919,13 @@ impl MacroCtx {
             }
             let snap = self.snapshot(self.deadline).await.map_err(before)?;
             let input = snap.plan_input_in(frame).map_err(arm_fail).map_err(before)?;
-            let plan = approach.as_ref().map(|a| snap.env.approach_plan(a.use_, a.request));
-            let effective_rules: Option<crate::backlash::DescentRules> = match (&approach, &table_clearance) {
+            let (goal, opts) = motion::resolve_goal_opts(&input, &spec);
+            // Compliance is restricted to a guarded, fixed-orientation vertical child;
+            // same-side approach quintics use the ordinary rigid workspace instead.
+            let effective_approach = if compliant_descent.is_some() { None } else { approach.as_ref() };
+            let plan = effective_approach
+                .map(|a| snap.env.approach_plan(a.use_, a.request));
+            let effective_rules: Option<crate::backlash::DescentRules> = match (effective_approach, &table_clearance) {
                 (Some(a), Some(t)) => {
                     let mut r = a.rules.clone();
                     if r.table.is_none() { r.table = Some(t.clone()); }
@@ -879,22 +935,44 @@ impl MacroCtx {
                 (None, Some(t)) => Some(crate::backlash::DescentRules { table: Some(t.clone()), ..Default::default() }),
                 (None, None) => None,
             };
-            let (goal, opts) = motion::resolve_goal_opts(&input, &spec);
             let rules_for_pre = effective_rules.clone();
             let hard_limits = snap.env.config.limits.clone();
             let commissioning_required = snap.env.config.active_tool.commissioning_required;
             let torque_or_power_hold = snap.owner.torque_or_power_hold;
             let measured_for_plan = snap.measured_positions.clone();
+            let compliant_for_plan = compliant_descent.clone();
             let (input, resolved_res) = tokio::task::spawn_blocking(move || {
+                let mut plan_input = input.clone();
+                let ws_lip = match (&compliant_for_plan, &input.ws) {
+                    (Some(desc), Some(ws)) => {
+                        let (ws_rigid, ws_lip) =
+                            crate::grasp::suction::split_workspace_for_suction_descend(
+                                ws,
+                                input.tcp_offset,
+                                desc,
+                            );
+                        plan_input.ws = Some(ws_rigid);
+                        Some(ws_lip)
+                    }
+                    _ => None,
+                };
                 let r: Result<(req::ResolvedCartesianLegs, Option<crate::chain::ReturnCertificate>), ArmError> =
                     SupervisorInner::plan_cartesian_certified_off_lock(
-                        &input, Some(&measured_for_plan), goal, speed, opts, None,
+                        &plan_input, Some(&measured_for_plan), goal, speed, opts, None,
                     )
                     .map_err(|(e, _)| e)
                     .and_then(|(direct, direct_cert)| {
+                        if let Some(ref lip) = ws_lip {
+                            crate::grasp::suction::check_suction_lip_workspace(
+                                &plan_input,
+                                lip,
+                                &direct,
+                            )
+                            .map_err(ArmError::from)?;
+                        }
                         let pre = match &plan {
                             Some(Ok(plan)) => crate::backlash::plan_cartesian_pre(
-                                &input, &direct, plan, rules_for_pre.as_ref(), speed, opts,
+                                &plan_input, &direct, plan, rules_for_pre.as_ref(), speed, opts,
                             ),
                             Some(Err(Some(r))) => crate::backlash::Pre::Direct((*r).to_string()),
                             _ => crate::backlash::Pre::Off,
@@ -902,18 +980,18 @@ impl MacroCtx {
                         let plan_ok = plan.and_then(Result::ok);
                         let direct_backup = plan_ok.as_ref().map(|_| direct.clone());
                         let mut resolved = req::resolve_cartesian_legs_with_rules(
-                            &input, &hard_limits, direct, pre, plan_ok.as_ref(), rules_for_pre.as_ref(),
+                            &plan_input, &hard_limits, direct, pre, plan_ok.as_ref(), rules_for_pre.as_ref(),
                             commissioning_required, torque_or_power_hold,
                         )?;
                         let leg1_cert = if resolved.approach_leg.is_some() {
                             match SupervisorInner::certify_cartesian_path_off_lock(
-                                &input, Some(&measured_for_plan), &resolved.path, "plan",
+                                &plan_input, Some(&measured_for_plan), &resolved.path, "plan",
                             ) {
                                 Ok(cert) => cert,
                                 Err(_) => {
                                     if let Some(d) = direct_backup {
                                         if let Some((pts, bound)) = rules_for_pre.as_ref().and_then(|r| r.table.as_ref()) {
-                                            crate::backlash::check_table_clear(&input.arm, pts, *bound, d.q.iter().map(|q| q.as_slice()))
+                                            crate::backlash::check_table_clear(&plan_input.arm, pts, *bound, d.q.iter().map(|q| q.as_slice()))
                                                 .map_err(|v| ArmError::from(v.into_motion_error()))?;
                                         }
                                         resolved = req::ResolvedCartesianLegs {
@@ -929,6 +1007,19 @@ impl MacroCtx {
                         } else {
                             direct_cert
                         };
+                        // Certify the installed path against the ORIGINAL geometry order,
+                        // relaxing only the compliant points' floor. The split planning
+                        // workspaces above cannot supply an RT-installable certificate.
+                        let leg1_cert = if let (Some(desc), Some(ws)) = (&compliant_for_plan, &input.ws) {
+                            let suction = snap_suction_floor_allowance(&input, desc, &resolved.path)?;
+                            let eval = crate::chain::WorkspaceEvaluator::new_with_tcp(
+                                &input.arm, ws, &input.cam, input.tcp_offset,
+                            ).with_end_point_floor_allowance(Some(suction));
+                            Some(eval.certify_timed_cartesian_path_from_measured(
+                                Some(&measured_for_plan), &resolved.path,
+                                input.workspace_revision, input.epoch, "plan",
+                            ).map_err(|(s, f)| crate::chain::workspace_certificate::workspace_failure_to_detailed_arm_error_with_s(&f, Some(s), None))?)
+                        } else { leg1_cert };
                         Ok((resolved, leg1_cert))
                     });
                 (input, r)
@@ -953,7 +1044,7 @@ impl MacroCtx {
             let mut child_stamp = snap.stamp.for_child(ActionId(self.id), self.deadline);
             child_stamp.poses_revision = None;
             child_stamp.sequences_revision = None;
-            child_stamp.grasp_setup_revision = None;
+            child_stamp.grasp_setup_revision = compliant_descent.as_ref().map(|_| snap.env.grasp_setup_revision);
             child_stamp.gripper_calib_revision = None;
             child_stamp.calibration_revision = None;
             child_stamp.power_budget_revision = Some(snap.env.power_budget_revision);

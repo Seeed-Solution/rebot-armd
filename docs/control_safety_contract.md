@@ -592,5 +592,15 @@ Ordered from no motion to full use. Keep a hand on the arm and the power cut-off
   not confirmed), `armd` disables keepalive so the hardware controller's watchdog governs release
   instead of dropping a suspended payload mid-air.
 - **Regression coverage**: `cargo test --features testing --lib tool_io::` and
-  `cargo test --features testing --test test_tool_io_stage2`. Host mock/simulator tests do not
-  replace hardware qualification of retention and vent durations on a physical arm.
+  `cargo test --features testing --test test_tool_io_stage2 --test test_suction_grasp_place --test test_suction_rt_alloc`.
+  Host mock/simulator tests do not replace hardware qualification of retention and vent durations on a physical arm.
+- **Suction sealing-dimension gating**: Dual suction requires measured sealing dimensions (both sides
+  at least 66 mm, or length at least 66 mm and width at least 26 mm with reliable long-axis alignment;
+  detection bounding boxes alone never establish sealing dimensions). Unknown dimensions fall back to
+  compensated Zone 1; any known side below 26 mm rejects the grasp (`OBJECT_TOO_SMALL_FOR_SUCTION`).
+- **Compliant suction descent certificates (`EndPointFloorAllowance`)**: Compliant suction descent
+  certificates preserve the original workspace geometry and slot order; only calibrated cup-lip points
+  receive the configured floor overtravel allowance (`<= 20 mm`). The RT installer requires a `grasp` or
+  `place` parent, matching suction geometry and `grasp_setup_revision`, J2/J3 `ContactGuard`, and no
+  same-side approach leg. Origin, rigid points, camera, and capsule floors remain strict. Verified
+  zero-heap-allocation on the RT bridge path by `tests/test_suction_rt_alloc.rs`.

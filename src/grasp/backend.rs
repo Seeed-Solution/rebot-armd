@@ -115,19 +115,26 @@ impl Planner {
     /// Static profile availability of this planner (`Ok(())` or the human-readable reason it is
     /// unavailable on `config`).
     pub fn availability(self, config: &ArmConfig) -> Result<(), String> {
-        let grasp = grasp_supported(config);
+        let is_suction = config.active_tool.kind == "suction";
+        let jaw_grasp = grasp_supported(config);
+        let suction_grasp = is_suction
+            && config.has_cartesian_with_gripper()
+            && config.kinematics.is_some()
+            && config.grasp.is_some();
         match self {
             Self::TopDown => {
-                if grasp {
+                if jaw_grasp || suction_grasp {
                     Ok(())
                 } else {
-                    Err("needs a profile with kinematics, a gripper policy and a grasp setup".into())
+                    Err("needs a profile with kinematics, a gripper policy (or suction tool) and a grasp setup".into())
                 }
             }
             Self::Adaptive => {
-                if grasp && config.arm_dof() == 6 {
+                if is_suction {
+                    Err("is not supported for suction tools; use top_down planner".into())
+                } else if jaw_grasp && config.arm_dof() == 6 {
                     Ok(())
-                } else if !grasp {
+                } else if !jaw_grasp {
                     Err("needs a 6-DOF arm with kinematics, a gripper policy and a grasp setup".into())
                 } else {
                     Err("needs a 6-DOF arm (the grasp orientation is fully constrained)".into())

@@ -290,6 +290,7 @@ fn test_5dof_place_explicit_auto_yaw() {
         held_spill_safe: false,
         spill_max_tilt_deg: 8.0,
         table_clearance: None,
+        suction: None,
     };
     let planned_true = place::plan(pending_true).expect("place with explicit auto_yaw: true should succeed");
     assert!(planned_true.durations[1] > 0.0);
@@ -315,6 +316,7 @@ fn test_5dof_place_explicit_auto_yaw() {
         held_spill_safe: false,
         spill_max_tilt_deg: 8.0,
         table_clearance: None,
+        suction: None,
     };
     let res_false = place::plan(pending_false);
     assert!(res_false.is_err(), "place with explicit auto_yaw: false should fail");
@@ -417,6 +419,7 @@ fn test_5dof_place_planning_lateral() {
         held_spill_safe: false,
         spill_max_tilt_deg: 8.0,
         table_clearance: None,
+        suction: None,
     };
 
     let planned = place::plan(pending).expect("lateral place planning on 5-DOF SO-101 should succeed");
@@ -451,6 +454,7 @@ fn test_5dof_place_planning() {
         held_spill_safe: false,
         spill_max_tilt_deg: 8.0,
         table_clearance: None,
+        suction: None,
     };
 
     let planned = place::plan(pending).expect("place planning on 5-DOF SO-101 should succeed");
@@ -950,6 +954,8 @@ async fn test_5dof_orchestrator_probe_lateral_returns_fallback() {
         setup: setup.clone(),
         cam,
         envelope: vec![],
+        rigid_envelope: vec![],
+        physical_contact_end_m: None,
         triggered: false,
         lens_known: false,
         depth_available: false,
@@ -1035,6 +1041,7 @@ fn test_5dof_place_plan_slightly_past_vertical_pose_succeeds_cleanly() {
         held_spill_safe: false,
         spill_max_tilt_deg: 8.0,
         table_clearance: None,
+        suction: None,
     };
     let planned = place::plan(pending).expect("place::plan must succeed cleanly without pi flip");
     assert!(planned.durations.iter().any(|&d| d > 0.0));
@@ -1238,6 +1245,7 @@ fn test_vertical_pose_translation_preserves_roll_for_move_to_relative_and_place(
         held_spill_safe: false,
         spill_max_tilt_deg: 8.0,
         table_clearance: None,
+        suction: None,
     };
     let planned = place::plan(pending).expect("place::plan must succeed from vertical pose");
     assert!(planned.durations.iter().any(|&d| d > 0.0));

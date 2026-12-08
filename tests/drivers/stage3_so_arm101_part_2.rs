@@ -47,6 +47,7 @@ fn test_place_plan_orientation_none_preserves_start_pitch_roll_and_updates_yaw()
         held_spill_safe: false,
         spill_max_tilt_deg: 8.0,
         table_clearance: None,
+        suction: None,
     };
 
     let planned = place::plan(pending).expect("place::plan with orientation: None should succeed");

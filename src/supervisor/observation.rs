@@ -1096,28 +1096,50 @@ impl ArmSupervisor {
     pub async fn schema(&self) -> Result<ObservationSchema, ArmError> {
         let mut schema = self.owner_schema().await?;
         schema.ui.wasm_jog = Some(self.wasm_jog_capability());
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            schema.capabilities.tool_io = self.tool_io().is_some();
-        }
         Ok(schema)
     }
 
     async fn owner_schema(&self) -> Result<ObservationSchema, ArmError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let has_tool_io = self.tool_io().is_some();
+        #[cfg(target_arch = "wasm32")]
+        let has_tool_io = false;
+        let apply_tool_io = |schema: &mut ObservationSchema| {
+            schema.capabilities.tool_io = has_tool_io;
+            if has_tool_io && schema.active_tool.kind == "suction" {
+                if schema.capabilities.grasp_measure {
+                    schema.capabilities.grasp = true;
+                    schema.capabilities.grasp_tasks = true;
+                }
+                if schema.capabilities.cartesian {
+                    schema.capabilities.place = true;
+                }
+            }
+        };
         if self.safety_route().is_some() {
-            return self.hub.latest_cached_schema().map(|schema| (*schema).clone())
+            return self
+                .hub
+                .latest_cached_schema()
+                .map(|schema| {
+                    let mut schema = (*schema).clone();
+                    apply_tool_io(&mut schema);
+                    schema
+                })
                 .ok_or_else(observation_unavailable);
         }
         if self.owner_mode() == OWNER_LEGACY {
             let inner = self.inner.read().await;
             if self.check_legacy_under_guard(&inner).is_ok() {
-                return Ok(inner.schema());
+                let mut schema = inner.schema();
+                apply_tool_io(&mut schema);
+                return Ok(schema);
             }
         }
         match self.fresh_min_gen(false, None).await? {
             Fresh::Sample(s) => {
                 if let Some(cached) = self.hub.cached_schema(s.owner.schema_revision) {
                     let mut schema = (*cached).clone();
+                    apply_tool_io(&mut schema);
                     schema.zero_convention = if s.owner.has_zero_reference {
                         serde_json::to_value(s.owner.zero_convention).ok()
                     } else {
@@ -1133,7 +1155,11 @@ impl ArmSupervisor {
                 }
                 Err(observation_unavailable())
             }
-            Fresh::Locked(inner) => Ok(inner.schema()),
+            Fresh::Locked(inner) => {
+                let mut schema = inner.schema();
+                apply_tool_io(&mut schema);
+                Ok(schema)
+            }
         }
     }
 

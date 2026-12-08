@@ -147,8 +147,8 @@ async fn rest_observation_schema_and_estop_override_release_flow() {
 
     let app = create_router(sup.clone(), OperatorAuth::disabled());
 
-    // 1. Schema advertises capabilities.tool_io=true and suction calibration/measurement
-    //    capabilities while jaw gripper=false and autonomous grasp stays false.
+    // 1. Schema advertises capabilities.tool_io=true and suction calibration/measurement/grasp/place
+    //    capabilities once external tool I/O is attached, while jaw gripper remains false.
     let resp = app
         .clone()
         .oneshot(
@@ -166,7 +166,9 @@ async fn rest_observation_schema_and_estop_override_release_flow() {
     assert_eq!(schema["capabilities"]["measure_multiview"], true);
     assert_eq!(schema["capabilities"]["calibration_apply"], true);
     assert_eq!(schema["capabilities"]["calibration_verify"], true);
-    assert_eq!(schema["capabilities"]["grasp"], false);
+    assert_eq!(schema["capabilities"]["grasp"], true);
+    assert_eq!(schema["capabilities"]["grasp_tasks"], true);
+    assert_eq!(schema["capabilities"]["place"], true);
     assert_eq!(schema["capabilities"]["gripper"], false);
     assert_eq!(schema["active_tool"]["kind"], "suction");
 

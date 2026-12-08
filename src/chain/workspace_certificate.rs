@@ -87,6 +87,7 @@ pub enum CertCurveKind {
 #[derive(Debug, Clone, Copy, PartialEq)]
     pub struct ReturnCertificate {
     pub curve: CertCurveKind,
+    pub(crate) end_point_floor_allowance: Option<super::EndPointFloorAllowance>,
     binding: Option<[u64; 2]>,
     pub workspace_revision: u64,
     pub authority_epoch: u64,
@@ -237,6 +238,7 @@ impl ReturnCertificate {
         Self {
             curve,
             binding: None,
+            end_point_floor_allowance: None,
             workspace_revision,
             authority_epoch,
             stop_generation: 0,
@@ -1430,7 +1432,8 @@ impl WorkspaceEvaluator<'_> {
                         CellSlotVerdict::Unresolved { .. } => { needs_vel = true; false }
                     }
                 };
-                let mut ok = !self.floor.is_finite() || probe(base, p_iv[2].sub(Iv::point(self.floor)));
+                let floor = self.floor_for_geom(gi);
+                let mut ok = !floor.is_finite() || probe(base, p_iv[2].sub(Iv::point(floor)));
                 if ok {
                     for ax in 0..3 {
                         if self.box_lo[ax].is_finite() && !probe(base + 1 + ax, p_iv[ax].sub(Iv::point(self.box_lo[ax]))) { ok = false; break; }
@@ -1505,7 +1508,8 @@ impl WorkspaceEvaluator<'_> {
                 }
             }
             let inf_siv = SlotIv { clr: Iv::point(f64::INFINITY), dclr: None };
-            let floor_siv = if self.floor.is_finite() { SlotIv { clr: p_iv[2].sub(Iv::point(self.floor)), dclr: Some(v_iv[2]) } } else { inf_siv };
+            let floor = self.floor_for_geom(gi);
+            let floor_siv = if floor.is_finite() { SlotIv { clr: p_iv[2].sub(Iv::point(floor)), dclr: Some(v_iv[2]) } } else { inf_siv };
             if let Some(v) = apply(base, floor_siv, exec_end_pad) { return v; }
             for ax in 0..3 {
                 let lo_siv = if self.box_lo[ax].is_finite() { SlotIv { clr: p_iv[ax].sub(Iv::point(self.box_lo[ax])), dclr: Some(v_iv[ax]) } } else { inf_siv };
@@ -2078,6 +2082,7 @@ impl WorkspaceEvaluator<'_> {
         let mut cert = self.certify_cartesian_path_from_measured(measured, &path.q, path.dof, workspace_revision, authority_epoch, phase)?;
         let arm_dof = self.model.arm_dof().min(path.dof);
         cert.binding = Some(cartesian_digest(&path.q, &path.s, arm_dof, path.duration));
+        cert.end_point_floor_allowance = self.end_point_floor_allowance;
         Ok(cert)
     }
 
