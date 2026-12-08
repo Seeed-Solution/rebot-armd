@@ -1146,7 +1146,7 @@ pub(super) fn run(
             && writer_stalled
             && core_slot
                 .as_deref()
-                .is_some_and(SupervisorInner::eligible_for_readonly_disarm_proof);
+                .is_some_and(|c| c.eligible_for_readonly_disarm_proof() && c.supports_live_cancel_disarm_probe());
         let disarmed = if can_probe_stalled {
             teardown::probe_stalled_writer_disarmed(
                 core_slot.as_deref_mut().expect("core owned"),

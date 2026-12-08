@@ -323,6 +323,31 @@ impl SupervisorInner {
         })
     }
 
+    /// True when the attached driver's `probe_hardware_disarmed_with_live_deadline` actively polls
+    /// the bus and can cancel mid-wait on a live deadline.
+    pub(crate) fn supports_live_cancel_disarm_probe(&self) -> bool {
+        self.driver.as_ref().is_some_and(|slot| {
+            matches!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    slot.try_with_ref(|drv| drv.supports_live_cancel_disarm_probe())
+                })),
+                Ok(Ok(true))
+            )
+        })
+    }
+
+    /// Take the last recorded `(reason_code, axis_mask)` from a failed disarm probe for off-thread logging.
+    pub(crate) fn take_disarm_probe_failure(&mut self) -> Option<(u8, u64)> {
+        self.driver.as_mut().and_then(|slot| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                slot.try_with_mut(|drv| drv.take_disarm_probe_failure())
+            }))
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+        })
+    }
+
     /// Actively probe causal hardware disarm proof within `deadline` using ONLY read-only
     /// driver status polls (`0xCC` on Damiao; never enables or disables motors).
     pub(crate) fn probe_driver_disarmed_until(&mut self, deadline: Instant) -> bool {

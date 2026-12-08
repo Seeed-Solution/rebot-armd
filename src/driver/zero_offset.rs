@@ -103,6 +103,12 @@ impl ArmDriver for ZeroOffsetDriver {
         self.inner
             .probe_hardware_disarmed_with_live_deadline(deadline, live_deadline)
     }
+    fn supports_live_cancel_disarm_probe(&self) -> bool {
+        self.inner.supports_live_cancel_disarm_probe()
+    }
+    fn take_disarm_probe_failure(&mut self) -> Option<(u8, u64)> {
+        self.inner.take_disarm_probe_failure()
+    }
     fn reported_torque_loss_sample_seq(&self) -> Option<u64> {
         self.inner.reported_torque_loss_sample_seq()
     }
