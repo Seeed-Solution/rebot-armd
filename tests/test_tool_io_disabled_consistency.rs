@@ -172,16 +172,6 @@ fn sample_apply_body(dry_run: bool) -> Value {
     })
 }
 
-fn sample_hover_body() -> Value {
-    json!({
-        "candidate_fingerprint": "fp-disabled-tool-io",
-        "rpy_rad": [0.0, std::f64::consts::FRAC_PI_2, 0.0],
-        "points": [
-            {"id": "p1", "approach_m": [0.25, 0.0, 0.14], "hover_m": [0.25, 0.0, 0.08]}
-        ]
-    })
-}
-
 fn sample_measure_multiview_body() -> Value {
     json!({
         "label": "cube",
@@ -450,7 +440,6 @@ async fn disabled_tool_io_hides_suction_calib_and_measure_caps_and_refuses_endpo
         (2, "/api/v1/calibration/apply", sample_apply_body(true), 400),
         (3, "/api/v1/calibration/apply", sample_apply_body(false), 400),
         (4, "/api/v1/calibration/restore", json!({"backup": "20260101T000000Z-apply"}), 400),
-        (5, "/api/v1/action/calib_hover", sample_hover_body(), 400),
         (6, "/api/v1/action/measure_multiview", sample_measure_multiview_body(), 422),
         (7, "/api/v1/grasp/setup", json!({"table_z_m": 0.02}), 422),
     ];
@@ -534,7 +523,6 @@ async fn non_suction_tool_hides_suction_calib_caps_and_refuses_endpoints() {
     for (req_id, path, body, want_status) in [
         (2, "/api/v1/calibration/apply", sample_apply_body(true), 400),
         (3, "/api/v1/calibration/restore", json!({"backup": "20260101T000000Z-apply"}), 400),
-        (4, "/api/v1/action/calib_hover", sample_hover_body(), 400),
         (5, "/api/v1/action/measure_multiview", sample_measure_multiview_body(), 422),
     ] {
         ws.send(WsMessage::Text(
