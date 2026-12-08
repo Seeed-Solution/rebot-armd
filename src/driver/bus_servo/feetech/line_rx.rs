@@ -242,6 +242,7 @@ impl<T: Transport> Line<T> {
                     _ if self.echo_len != 0 => wait_cutoff,
                     _ => self.wire_end_hi.min(wait_cutoff),
                 };
+                let slice_clamped = wait_slice.is_some_and(|slice| now_after + slice < wait_until);
                 let wait_until = wait_slice.map_or(wait_until, |slice| wait_until.min(now_after + slice));
                 if !allow() { result.fenced = true; break; }
                 if self.clock_now() > cutoff {
@@ -256,7 +257,19 @@ impl<T: Transport> Line<T> {
                     result.probes_used += 1;
                     self.used.rx += 1;
                     match self.transport.read_bounded_fenced(&mut self.input[start..end], wait_until, allow) {
-                        Ok(0) | Err(BoundedIoError::Unsupported) => {
+                        Ok(0) => {
+                            let now = self.clock_now();
+                            if now > cutoff {
+                                self.quarantine(now, QuarantineReason::ClosureDeadlineExceeded);
+                                break;
+                            }
+                            if slice_clamped {
+                                break;
+                            }
+                            timed_read_expired = true;
+                            continue;
+                        }
+                        Err(BoundedIoError::Unsupported) => {
                             let now = self.clock_now();
                             if now > cutoff {
                                 self.quarantine(now, QuarantineReason::ClosureDeadlineExceeded);

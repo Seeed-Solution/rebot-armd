@@ -15,12 +15,16 @@ use super::super::schedule::READ_WINDOW;
 use super::*;
 
 const PROBE_EXCHANGE_BUDGET: Duration = Duration::from_millis(18);
-const PROBE_WAIT_STEP: Duration = Duration::from_millis(5);
+/// Inter-exchange sleep slice (`<= 2 ms`) matching `PROBE_WAIT_SLICE` so `std::thread::sleep`
+/// never overshoots a concurrent `ProcessExit` live deadline by more than one slice.
+const PROBE_WAIT_STEP: Duration = Duration::from_millis(2);
 const PROBE_INTAKE_TIME: Duration = Duration::from_micros(500);
 const PROBE_INTAKE_PROBES: u16 = 4;
 const PROBE_READ_PROBES: u16 = 17;
 const PROBE_TX_WINDOW: Duration = Duration::from_micros(2500);
 const PROBE_CLOSE_RESERVE: Duration = Duration::from_micros(500);
+/// Per-`ppoll` / per-sleep slice cap (`<= 2 ms`). Residual overshoot of a concurrent `ProcessExit`
+/// live deadline by at most one `<= 2 ms` slice is accepted (`ProcessExit` budgets are `>= 80 ms`).
 const PROBE_WAIT_SLICE: Duration = Duration::from_millis(2);
 const PROBE_FAIL_ZERO_BUDGET: u8 = 1;
 const PROBE_FAIL_DEADLINE: u8 = 2;
@@ -137,6 +141,12 @@ fn is_matching_frame(
 }
 
 impl<T: Transport> FeetechArmDriver<T> {
+    /// Bounded read-only hardware disarm probe for Feetech RT drivers.
+    ///
+    /// Waits for bus replies and inter-exchange cooldowns in `<= 2 ms` (`PROBE_WAIT_SLICE`)
+    /// slices and re-checks `live_deadline` between slices. Residual overshoot of a concurrent
+    /// `ProcessExit` live deadline by at most one `<= 2 ms` slice is accepted because
+    /// `ProcessExit` budgets are `>= 80 ms`.
     pub(in crate::driver::bus_servo) fn rt_probe_hardware_disarmed_until(
         &mut self,
         wall_deadline: Instant,
