@@ -176,7 +176,8 @@ async fn legacy_ws_damiao_mid_rx_lease_expiry_emits_zero_post_expiry_enable_tx()
     // R2 Blocker 1: If the lease expires DURING RX intake inside `poll_torque_budgeted` right
     // before Damiao's 50 ms retry `send_enable_masked`, the driver's pre-TX `enable_tx_deadline`
     // fence MUST abort with ZERO post-expiry `CMD_ENABLE` frames transmitted on the bus.
-    let bus = WallClockDelayedBus::new();
+    let clock = MockClock::new();
+    let bus = WallClockDelayedBus::with_clock(clock.clone());
     bus.with(|s| s.push_all_feedback());
     let mut dm = DamiaoArmDriver::new_without_timeout_check(bus.clone(), vec![1, 2, 3, 4, 5, 6, 7])
         .with_joint_limits(dm_limits())
@@ -190,7 +191,10 @@ async fn legacy_ws_damiao_mid_rx_lease_expiry_emits_zero_post_expiry_enable_tx()
         })
         .with_driver(Box::new(dm)),
     );
-    sup.control_tick(0.02).await;
+    sup.inner()
+        .write()
+        .await
+        .tick_control_legacy_with_clock(0.02, &mut || clock.now());
     let router = create_router(sup.clone(), OperatorAuth::disabled());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -199,12 +203,14 @@ async fn legacy_ws_damiao_mid_rx_lease_expiry_emits_zero_post_expiry_enable_tx()
     });
 
     let (mut ws, gen) = common::controller(addr).await;
-    // Capture the exact lease expiry instant from the live owner.
-    let lease_expiry = {
-        let inner = sup.inner().read().await;
-        let lease = inner.active_lease.as_ref().expect("controller holds lease");
-        lease.acquired_at + Duration::from_millis(80)
-    };
+    // Refresh lease timestamp right before sending WS command so slow CI scheduling between
+    // controller() and send() cannot expire the 80 ms lease prior to WS admission.
+    {
+        let mut inner = sup.inner().write().await;
+        if let Some(lease) = inner.active_lease.as_mut() {
+            lease.acquired_at = Instant::now();
+        }
+    }
     // Motor 3 drops enable so Damiao arms its 50 ms retry timer.
     bus.with(|s| {
         s.motors[2].drop_enable = true;
@@ -218,7 +224,7 @@ async fn legacy_ws_damiao_mid_rx_lease_expiry_emits_zero_post_expiry_enable_tx()
     .await;
 
     // Wait for WS admission to install the pending transition and dispatch the first enable pass.
-    let wait_dl = Instant::now() + Duration::from_secs(1);
+    let wait_dl = Instant::now() + Duration::from_secs(5);
     while Instant::now() < wait_dl {
         if sup.inner().read().await.torque_transition_pending() {
             break;
@@ -226,23 +232,34 @@ async fn legacy_ws_damiao_mid_rx_lease_expiry_emits_zero_post_expiry_enable_tx()
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     assert!(sup.inner().read().await.torque_transition_pending());
+    // Anchor the live lease onto `clock.now()` so all subsequent enable/expiry timing is driven
+    // deterministically by `MockClock` rather than host wall-clock scheduling.
+    let lease_expiry = {
+        let mut inner = sup.inner().write().await;
+        let lease = inner.active_lease.as_mut().expect("controller holds lease");
+        lease.acquired_at = clock.now();
+        lease.acquired_at + Duration::from_millis(80)
+    };
     // Step once immediately so the initial CMD_ENABLE wave goes out while lease is valid.
-    sup.control_tick(0.02).await;
+    sup.inner()
+        .write()
+        .await
+        .tick_control_legacy_with_clock(0.02, &mut || clock.now());
     assert!(bus.enable_tx_count() > 0, "initial CMD_ENABLE wave must have been sent");
 
-    // Wait until ~55 ms after lease acquisition (past Damiao's 50 ms retry interval, still ~25 ms
-    // before the 80 ms lease expiry), then inject a 40 ms one-shot delay inside `receive_timestamped`
-    // so the lease expires MID-RX right before `send_enable_masked` runs inside `poll_torque_budgeted`!
-    let target_tick_at = lease_expiry.checked_sub(Duration::from_millis(25)).unwrap_or_else(Instant::now);
-    let now = Instant::now();
-    if target_tick_at > now {
-        tokio::time::sleep(target_tick_at - now).await;
-    }
+    // Advance `clock` to 55 ms after lease acquisition (past Damiao's 50 ms retry interval, still
+    // 25 ms before the 80 ms lease expiry), then inject a 40 ms one-shot delay inside
+    // `receive_timestamped` so the lease expires MID-RX right before `send_enable_masked` runs
+    // inside `poll_torque_budgeted`!
+    clock.advance(Duration::from_millis(55));
     bus.with(|s| {
         s.rx_delay_once = Duration::from_millis(40);
         s.push_all_feedback();
     });
-    sup.control_tick(0.02).await;
+    sup.inner()
+        .write()
+        .await
+        .tick_control_legacy_with_clock(0.02, &mut || clock.now());
 
     let reply = common::next_of(&mut ws, &["command_ack", "command_reject"]).await;
     assert_eq!(reply["type"], "command_reject", "{reply}");

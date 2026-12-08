@@ -10,7 +10,7 @@ use armd::driver::{ArmDriver, DamiaoArmDriver, RangeCheckStatus};
 use armd::protocol::damiao::{self, DamiaoLimits};
 use armd::supervisor::EnableLifecycle;
 use armd::supervisor_lock::HoldKind;
-use armd::transport::{CanFrame, CanTransport, TransportError};
+use armd::transport::{CanFrame, CanTransport, DriverClock, MockClock, TransportError};
 use armd::{create_router, ArmConfig, ArmSupervisor, FaultCode, OperatorAuth};
 use armd::safety::FaultKind;
 use serde_json::json;
@@ -94,11 +94,16 @@ struct WallBusState {
     rx_delay_once: Duration,
     /// Timestamps of every `CMD_ENABLE` frame actually transmitted on the bus.
     enable_tx_instants: Vec<Instant>,
+    clock: Option<MockClock>,
 }
 
 impl WallBusState {
+    fn now(&self) -> Instant {
+        self.clock.as_ref().map_or_else(Instant::now, MockClock::now)
+    }
+
     fn push_all_feedback(&mut self) {
-        let now = Instant::now();
+        let now = self.now();
         for m in &self.motors {
             if !m.silent {
                 self.rx.push_back((m.feedback_frame(), Some(now)));
@@ -127,6 +132,14 @@ struct WallClockDelayedBus(Arc<Mutex<WallBusState>>);
 
 impl WallClockDelayedBus {
     fn new() -> Self {
+        Self::new_inner(None)
+    }
+
+    fn with_clock(clock: MockClock) -> Self {
+        Self::new_inner(Some(clock))
+    }
+
+    fn new_inner(clock: Option<MockClock>) -> Self {
         let limits = dm_limits();
         let motors = std::array::from_fn(|i| WallMotor::new((i + 1) as u16, limits[i]));
         Self(Arc::new(Mutex::new(WallBusState {
@@ -138,6 +151,7 @@ impl WallClockDelayedBus {
             fail_disable_tx: false,
             rx_delay_once: Duration::ZERO,
             enable_tx_instants: Vec::new(),
+            clock,
         })))
     }
 
@@ -165,6 +179,15 @@ impl WallClockDelayedBus {
 }
 
 impl CanTransport for WallClockDelayedBus {
+    fn clock(&self) -> Option<Arc<dyn DriverClock>> {
+        self.0
+            .lock()
+            .unwrap()
+            .clock
+            .as_ref()
+            .map(|c| Arc::new(c.clone()) as Arc<dyn DriverClock>)
+    }
+
     fn supports_bounded_flush(&self) -> bool {
         true
     }
@@ -174,8 +197,8 @@ impl CanTransport for WallClockDelayedBus {
     }
 
     fn transmit(&mut self, frame: &CanFrame) -> Result<(), TransportError> {
-        let now = Instant::now();
         let mut s = self.0.lock().unwrap();
+        let now = s.now();
         s.drain_matured(now);
         s.tx_log.push(*frame);
 
@@ -307,15 +330,22 @@ impl CanTransport for WallClockDelayedBus {
     }
 
     fn receive_timestamped(&mut self) -> Result<(CanFrame, Option<Instant>), TransportError> {
-        let sleep_once = {
+        let (sleep_once, mock_clock) = {
             let mut s = self.0.lock().unwrap();
-            std::mem::replace(&mut s.rx_delay_once, Duration::ZERO)
+            (
+                std::mem::replace(&mut s.rx_delay_once, Duration::ZERO),
+                s.clock.clone(),
+            )
         };
         if !sleep_once.is_zero() {
-            std::thread::sleep(sleep_once);
+            if let Some(clock) = &mock_clock {
+                clock.advance(sleep_once);
+            } else {
+                std::thread::sleep(sleep_once);
+            }
         }
-        let now = Instant::now();
         let mut s = self.0.lock().unwrap();
+        let now = s.now();
         s.drain_matured(now);
         if let Some(frame) = s.rx.pop_front() {
             return Ok(frame);
