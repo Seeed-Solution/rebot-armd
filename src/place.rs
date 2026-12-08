@@ -197,7 +197,12 @@ pub fn prepare_from_snapshot(
     }
     let input = snap.plan_input_in(GoalFrame::Tcp)?;
     let held_spill_safe = snap.owner.held.as_ref().is_some_and(|h| h.spill_safe);
-    let gs = snap.env.grasp_setup.as_ref();
+    let suction_gs = if is_suction && snap.env.grasp_setup.is_none() {
+        crate::grasp::suction_grasp_setup_from_config(&snap.env.config)
+    } else {
+        None
+    };
+    let gs = snap.env.grasp_setup.as_ref().or(suction_gs.as_ref());
     let spill_max_tilt_deg = gs.map_or(8.0, |s| s.spill_max_tilt_deg);
     let contact_end_m = snap.env.config.effective_physical_contact_end_m();
     let base_table_clearance = match (snap.env.workspace_policy.as_ref(), gs) {

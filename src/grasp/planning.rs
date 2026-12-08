@@ -162,6 +162,22 @@ pub struct PendingGrasp {
     pub log_ctx: crate::grasp_select::SelectionLogContext,
 }
 
+/// Resolve the runtime [`GraspSetup`] directly from an [`ArmConfig`] for a suction tool
+/// (`active_tool.kind == "suction"`), whose `gripper_policy` is `None` so `env.grasp_setup` is
+/// gated off when tool I/O is disabled in 1.6.7. Every suction entry point still fails closed via
+/// [`check_suction_tool_io_ready`] before planning or motion when tool I/O is unavailable.
+pub(crate) fn suction_grasp_setup_from_config(config: &crate::ArmConfig) -> Option<GraspSetup> {
+    if config.active_tool.kind != "suction"
+        || !config.has_cartesian_with_gripper()
+        || config.kinematics.is_none()
+    {
+        return None;
+    }
+    let mut s = config.grasp.clone()?;
+    s.camera_tilt_deg = f64::from(config.camera_mount.tilt_deg);
+    Some(s)
+}
+
 /// Fail-closed check ensuring a suction tool has an attached and `ready` external tool I/O runtime.
 pub fn check_suction_tool_io_ready(supervisor: &ArmSupervisor) -> Result<(), ArmError> {
     let Some(rt) = supervisor.tool_io() else {
@@ -437,7 +453,11 @@ fn prepare_from_env_parts(
         ));
     }
     let is_suction = env.config.active_tool.kind == "suction";
-    let Some(base) = env.grasp_setup.clone() else {
+    let Some(base) = env
+        .grasp_setup
+        .clone()
+        .or_else(|| suction_grasp_setup_from_config(&env.config))
+    else {
         return Err(wrap(
             "snapshot",
             MotionError::Unsupported(

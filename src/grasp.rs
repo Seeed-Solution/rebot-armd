@@ -85,7 +85,7 @@ pub use perception::{
 };
 use perception::{f, median, refusal_message};
 
-pub(crate) use planning::tilted_pregrasp;
+pub(crate) use planning::{suction_grasp_setup_from_config, tilted_pregrasp};
 pub use planning::{
     check_suction_tool_io_ready, dry_run, dry_run_task, dry_run_task_with_context,
     dry_run_task_with_request_id, expected_duration, legacy_expected_duration, parse_grasp, plan,

@@ -595,3 +595,128 @@ async fn non_suction_tool_hides_suction_calib_caps_and_refuses_endpoints() {
     assert_eq!(stale_err.status, 409, "{stale_err:?}");
     assert_eq!(stale_err.code, "TOOL_STALE", "{stale_err:?}");
 }
+
+#[tokio::test]
+async fn disabled_tool_io_refuses_suction_grasp_and_place_before_motion() {
+    // Suction tool commissioned, but tool_io is NOT attached (1.6.7 disabled_in_release state).
+    let cfg = commissioned_suction_config();
+    let sup = Arc::new(ArmSupervisor::new(cfg));
+    assert!(sup.tool_io().is_none());
+
+    let _exec = start_executor(&sup).await;
+    let app = create_router(sup.clone(), OperatorAuth::disabled());
+
+    // 1. Schema hides grasp/grasp_tasks/place alongside disabled_in_release.
+    let schema_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/observation/schema")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(schema_resp.status(), StatusCode::OK);
+    let schema = json_body(schema_resp).await;
+    let caps = &schema["capabilities"];
+    assert_eq!(caps["tool_io"], false, "{caps}");
+    assert_eq!(caps["tool_io_reason"], "disabled_in_release", "{caps}");
+    assert_eq!(caps["grasp"], false, "{caps}");
+    assert_eq!(caps["grasp_tasks"], false, "{caps}");
+    assert_eq!(caps["place"], false, "{caps}");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn({
+        let app = app.clone();
+        async move {
+            let _ = axum::serve(listener, app).await;
+        }
+    });
+
+    let (mut ws, _) = connect_async(format!("ws://{addr}/api/v1/ws"))
+        .await
+        .unwrap();
+    let (gen, epoch) = acquire_and_arm_ws(&mut ws, &sup, "suction-disabled-op").await;
+    let initial_pos = sup.observation().await.unwrap().positions;
+
+    // 2. WS live /api/v1/action/grasp refuses synchronously with 503 TOOL_IO_NOT_READY.
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "command",
+            "request_id": 2,
+            "generation": gen,
+            "epoch_id": epoch,
+            "path": "/api/v1/action/grasp",
+            "body": {"label": "pcb", "box_norm": [0.42, 0.42, 0.58, 0.58]}
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let grasp_rej = recv_ws_reply(&mut ws, &["command_ack", "command_reject"]).await;
+    assert_eq!(grasp_rej["type"], "command_reject", "{grasp_rej}");
+    assert_eq!(grasp_rej["status"], 503, "{grasp_rej}");
+    assert_eq!(grasp_rej["code"], "TOOL_IO_NOT_READY", "{grasp_rej}");
+
+    // 3. WS dry_run /api/v1/action/grasp reports reachable=false with TOOL_IO_NOT_READY.
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "command",
+            "request_id": 3,
+            "generation": gen,
+            "epoch_id": epoch,
+            "path": "/api/v1/action/grasp",
+            "body": {"label": "pcb", "box_norm": [0.42, 0.42, 0.58, 0.58], "dry_run": true}
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let dry_ack = recv_ws_reply(&mut ws, &["command_ack", "command_reject"]).await;
+    assert_eq!(dry_ack["type"], "command_ack", "{dry_ack}");
+    assert_eq!(dry_ack["reachable"], false, "{dry_ack}");
+    assert_eq!(dry_ack["code"], "TOOL_IO_NOT_READY", "{dry_ack}");
+
+    // 4. WS /api/v1/action/place refuses synchronously with 503 TOOL_IO_NOT_READY.
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "command",
+            "request_id": 4,
+            "generation": gen,
+            "epoch_id": epoch,
+            "path": "/api/v1/action/place",
+            "body": {"position": [0.22, 0.0, 0.05]}
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let place_rej = recv_ws_reply(&mut ws, &["command_ack", "command_reject"]).await;
+    assert_eq!(place_rej["type"], "command_reject", "{place_rej}");
+    assert_eq!(place_rej["status"], 503, "{place_rej}");
+    assert_eq!(place_rej["code"], "TOOL_IO_NOT_READY", "{place_rej}");
+
+    // 5. No action started and arm never moved.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let obs_after = sup.observation().await.unwrap();
+    assert!(
+        obs_after.action.is_none() && obs_after.previous_action.is_none(),
+        "refused suction actions must not start any action: action={:?} prev={:?}",
+        obs_after.action,
+        obs_after.previous_action
+    );
+    assert!(
+        initial_pos
+            .iter()
+            .zip(obs_after.positions.iter())
+            .all(|(a, b)| (a - b).abs() < 0.01),
+        "arm moved after refused suction grasp/place: {initial_pos:?} vs {:?}",
+        obs_after.positions
+    );
+    server.abort();
+}
