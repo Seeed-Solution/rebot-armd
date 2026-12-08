@@ -527,6 +527,17 @@ pub trait ArmDriver: Send {
         self.is_hardware_disarmed_confirmed()
     }
 
+    /// Variant of [`Self::probe_hardware_disarmed_until`] that re-queries `live_deadline`
+    /// dynamically so concurrent lifecycle escalations (e.g. `ProcessExit` or a tighter teardown
+    /// deadline) cut an in-progress probe short immediately.
+    fn probe_hardware_disarmed_with_live_deadline(
+        &mut self,
+        deadline: Instant,
+        live_deadline: &dyn Fn() -> Instant,
+    ) -> bool {
+        self.probe_hardware_disarmed_until(deadline.min(live_deadline()))
+    }
+
     /// Monotonic counter incremented strictly when a fresh causal hardware sample carrying
     /// non-enabled torque state (`enable_state != Enabled`) is decoded from the bus (R12 M2).
     /// Returns `None` for drivers without an explicit per-sample counter.

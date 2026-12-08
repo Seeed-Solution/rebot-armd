@@ -631,10 +631,11 @@ impl<T: Transport> ArmDriver for FeetechArmDriver<T> {
             && self.reported_enable.len() == self.servo_ids.len()
             && self.last_enable_confirmed.len() == self.servo_ids.len()
             && self.reported_enable.iter().all(|v| *v == Some(0))
-            && self
-                .last_enable_confirmed
-                .iter()
-                .all(|ts| ts.is_some_and(|t| self.elapsed_since(t) <= Duration::from_millis(600)))
+            && self.last_enable_confirmed.iter().all(|ts| ts.is_some_and(|t| self.elapsed_since(t) <= Duration::from_millis(600)))
+    }
+    fn probe_hardware_disarmed_until(&mut self, deadline: Instant) -> bool { self.rt_probe_hardware_disarmed_until(deadline, &|| deadline) }
+    fn probe_hardware_disarmed_with_live_deadline(&mut self, deadline: Instant, live_deadline: &dyn Fn() -> Instant) -> bool {
+        self.rt_probe_hardware_disarmed_until(deadline, live_deadline)
     }
 
     fn protective_enable_disarm_confirmed(&self) -> bool {

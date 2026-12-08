@@ -95,6 +95,14 @@ impl ArmDriver for ZeroOffsetDriver {
     fn probe_hardware_disarmed_until(&mut self, deadline: Instant) -> bool {
         self.inner.probe_hardware_disarmed_until(deadline)
     }
+    fn probe_hardware_disarmed_with_live_deadline(
+        &mut self,
+        deadline: Instant,
+        live_deadline: &dyn Fn() -> Instant,
+    ) -> bool {
+        self.inner
+            .probe_hardware_disarmed_with_live_deadline(deadline, live_deadline)
+    }
     fn reported_torque_loss_sample_seq(&self) -> Option<u64> {
         self.inner.reported_torque_loss_sample_seq()
     }

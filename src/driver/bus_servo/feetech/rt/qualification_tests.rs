@@ -7,9 +7,7 @@ use crate::rt_core::executor::{executor_admission, AdmissionRefusal};
 
 use super::*;
 
-#[path = "qualification_test_bus.rs"]
-mod test_bus;
-use test_bus::QualificationBus;
+use super::qualification_test_bus::QualificationBus;
 
 fn qualified<const N: usize>(
     present: [u16; N],
