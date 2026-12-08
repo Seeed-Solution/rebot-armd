@@ -374,6 +374,26 @@ impl SupervisorInner {
         self.request_shutdown_until(Instant::now() + crate::driver::SHUTDOWN_DISARM_PROOF_WINDOW)
     }
 
+    /// Admit a scheduled shutdown during an active RT release from already-fresh causal proof
+    /// without opening another bus exchange (returns `false` to fall through to refusal/probe).
+    pub(crate) fn request_shutdown_from_cached_proof(&mut self) -> bool {
+        if self.driver.is_none() || self.shutdown_ready() {
+            self.shutdown_refused_unknown = false;
+            self.estop_state.latch();
+            return true;
+        }
+        if self.eligible_for_readonly_disarm_proof()
+            && !self.shutdown_refused_unknown
+            && self.cached_disarm_proof_holds()
+        {
+            self.record_cold_boot_disarm_proof();
+            self.shutdown_refused_unknown = false;
+            self.estop_state.latch();
+            return true;
+        }
+        false
+    }
+
     /// Bounded variant of [`Self::request_shutdown`] carrying the caller's absolute `deadline`.
     pub fn request_shutdown_until(&mut self, deadline: Instant) -> bool {
         if self.driver.is_none() || self.shutdown_ready() {
