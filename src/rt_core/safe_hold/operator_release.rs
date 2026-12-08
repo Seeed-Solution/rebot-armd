@@ -294,11 +294,10 @@ fn valid_rest_geometry(
 }
 
 struct BusLossRecoveryProof {
-    last_failed_feedback_drv_at: Option<Instant>,
-    round_baseline_seqs: [u64; MAX_DOF],
-    round_baseline_poll_seq: u64,
-    has_round_baseline: bool,
-    partial_round_started_at: Option<Instant>,
+    initialized: bool,
+    baseline_complete: u64,
+    baseline_failed: u64,
+    cutoff_drv_at: Option<Instant>,
     consecutive_full_rounds: u8,
     off_valid_until_drv: Option<Instant>,
     off_valid_until_owner: Option<Instant>,
@@ -307,11 +306,10 @@ struct BusLossRecoveryProof {
 impl BusLossRecoveryProof {
     fn new() -> Self {
         Self {
-            last_failed_feedback_drv_at: None,
-            round_baseline_seqs: [0; MAX_DOF],
-            round_baseline_poll_seq: 0,
-            has_round_baseline: false,
-            partial_round_started_at: None,
+            initialized: false,
+            baseline_complete: 0,
+            baseline_failed: 0,
+            cutoff_drv_at: None,
             consecutive_full_rounds: 0,
             off_valid_until_drv: None,
             off_valid_until_owner: None,
@@ -351,6 +349,8 @@ impl OperatorRelease {
     }
 
     pub(super) fn clear_bus_loss_recovery(&mut self) {
+        self.bus_loss_recovery.initialized = false;
+        self.bus_loss_recovery.consecutive_full_rounds = 0;
         self.bus_loss_recovery.off_valid_until_drv = None;
         self.bus_loss_recovery.off_valid_until_owner = None;
     }
@@ -366,7 +366,6 @@ impl OperatorRelease {
         rx_exhausted: bool,
         rx_states: &[JointState],
         ages: &[Option<Duration>],
-        sequences: &[u64],
     ) {
         let dof = self.dof.min(MAX_DOF);
         let max_age = self
@@ -375,16 +374,10 @@ impl OperatorRelease {
             .map_or(STOPPED_DISABLE_FEEDBACK_MAX_AGE, |p| {
                 Duration::from_millis(p.feedback_max_age_ms).min(STOPPED_DISABLE_FEEDBACK_MAX_AGE)
             });
-        let has_seqs = dof > 0 && sequences.len() >= dof;
-        let round_seq = drv
-            .rt_ext()
-            .and_then(crate::driver::rt_contract::RtDriverExt::feedback_round_stats)
-            .map(|stats| stats.rounds_complete);
-        let round_feedback_ok = all_bus_fresh
+        let owner_feedback_ok = all_bus_fresh
             && rx_ok
             && !rx_exhausted
-            && has_seqs
-            && round_seq.is_some()
+            && dof > 0
             && drv.is_feedback_valid()
             && rx_states.len() >= dof
             && ages.len() >= dof
@@ -396,61 +389,53 @@ impl OperatorRelease {
         let drv_now = drv.clock_now();
         let tracker = &mut self.bus_loss_recovery;
 
-        let Some(round_seq) = round_seq.filter(|_| round_feedback_ok) else {
+        let Some(stats) = drv
+            .rt_ext()
+            .and_then(crate::driver::rt_contract::RtDriverExt::feedback_round_stats)
+        else {
+            tracker.initialized = false;
             tracker.consecutive_full_rounds = 0;
-            tracker.last_failed_feedback_drv_at = Some(drv_now);
-            tracker.partial_round_started_at = None;
-            tracker.has_round_baseline = has_seqs && round_seq.is_some();
-            if tracker.has_round_baseline {
-                tracker.round_baseline_seqs[..dof].copy_from_slice(&sequences[..dof]);
-                tracker.round_baseline_poll_seq = round_seq.unwrap_or(0);
-            }
             tracker.off_valid_until_drv = None;
             tracker.off_valid_until_owner = None;
             return;
         };
 
-        if !tracker.has_round_baseline {
-            tracker.round_baseline_seqs[..dof].copy_from_slice(&sequences[..dof]);
-            tracker.round_baseline_poll_seq = round_seq;
-            tracker.has_round_baseline = true;
-            tracker.partial_round_started_at = None;
+        if !tracker.initialized || !owner_feedback_ok {
+            tracker.initialized = true;
+            tracker.baseline_complete = stats.rounds_complete;
+            tracker.baseline_failed = stats.rounds_failed;
             tracker.consecutive_full_rounds = 0;
-        } else {
-            let any_regressed = (0..dof).any(|j| sequences[j] < tracker.round_baseline_seqs[j])
-                || round_seq < tracker.round_baseline_poll_seq;
-            let poll_round_advanced = round_seq > tracker.round_baseline_poll_seq;
-            let all_axes_advanced = (0..dof).all(|j| sequences[j] > tracker.round_baseline_seqs[j]);
-            let any_axis_advanced = (0..dof).any(|j| sequences[j] > tracker.round_baseline_seqs[j]);
+            tracker.off_valid_until_drv = None;
+            tracker.off_valid_until_owner = None;
+            tracker.cutoff_drv_at = Some(
+                stats
+                    .last_failure_at
+                    .map_or(drv_now, |failure_at| failure_at.max(drv_now)),
+            );
+            return;
+        }
 
-            if any_regressed {
-                tracker.consecutive_full_rounds = 0;
-                tracker.last_failed_feedback_drv_at = Some(drv_now);
-                tracker.partial_round_started_at = None;
-                tracker.round_baseline_seqs[..dof].copy_from_slice(&sequences[..dof]);
-                tracker.round_baseline_poll_seq = round_seq;
-            } else if poll_round_advanced && all_axes_advanced {
-                tracker.consecutive_full_rounds =
-                    tracker.consecutive_full_rounds.saturating_add(1).min(2);
-                tracker.round_baseline_seqs[..dof].copy_from_slice(&sequences[..dof]);
-                tracker.round_baseline_poll_seq = round_seq;
-                tracker.partial_round_started_at = None;
-            } else if any_axis_advanced || poll_round_advanced {
-                let started = *tracker.partial_round_started_at.get_or_insert(drv_now);
-                if drv_now.saturating_duration_since(started) > max_age {
-                    tracker.consecutive_full_rounds = 0;
-                    tracker.last_failed_feedback_drv_at = Some(drv_now);
-                    tracker.partial_round_started_at = None;
-                    tracker.round_baseline_seqs[..dof].copy_from_slice(&sequences[..dof]);
-                    tracker.round_baseline_poll_seq = round_seq;
-                }
-            }
+        if stats.rounds_failed != tracker.baseline_failed {
+            tracker.baseline_failed = stats.rounds_failed;
+            tracker.baseline_complete = stats.rounds_complete;
+            tracker.consecutive_full_rounds = 0;
+            tracker.off_valid_until_drv = None;
+            tracker.off_valid_until_owner = None;
+            tracker.cutoff_drv_at = Some(stats.last_failure_at.unwrap_or(drv_now));
+            return;
+        }
+
+        if stats.rounds_complete > tracker.baseline_complete {
+            let delta = (stats.rounds_complete - tracker.baseline_complete).min(2) as u8;
+            tracker.baseline_complete = stats.rounds_complete;
+            tracker.consecutive_full_rounds =
+                tracker.consecutive_full_rounds.saturating_add(delta).min(2);
         }
 
         let off_expiry_drv = if ctrl.bus_loss_latched() && tracker.consecutive_full_rounds >= 2 {
-            tracker.last_failed_feedback_drv_at.and_then(|since| {
+            tracker.cutoff_drv_at.and_then(|cutoff| {
                 drv.rt_ext()
-                    .and_then(|ext| ext.startup_all_off_verified_since(since))
+                    .and_then(|ext| ext.startup_all_off_verified_since(cutoff))
             })
         } else {
             None

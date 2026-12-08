@@ -316,3 +316,61 @@ fn recovered_bus_off_evidence_expiring_between_permit_and_send_refuses_with_zero
     assert_eq!(driver.submissions, 0, "must not dispatch when OFF evidence expired");
     assert!(!estop.release_dispatching());
 }
+
+#[test]
+fn recovered_bus_partial_failure_with_fresh_cache_and_coalesced_completion_resets_and_gates_cutoff() {
+    use OperatorReleaseStatus::BusLoss;
+
+    let (mut buffers, control, estop, mut driver, _auth, grant) =
+        startup_all_off_bus_loss_fixture();
+    driver.bus_ok = true;
+    // 1) Duplicate snapshots (rounds_complete unchanged) must not count twice.
+    advance_all_axes(&mut driver, Duration::from_millis(20));
+    driver.torque_off_verified_at = Some(driver.now);
+    tick(&mut buffers, &control, &mut driver);
+    assert!(control.operator_release_refusal(&estop, driver.now) == Some(BusLoss));
+    driver.now += Duration::from_millis(20);
+    // Repeat tick with same poll_round_seq (duplicate snapshot).
+    tick(&mut buffers, &control, &mut driver);
+    assert!(
+        control.operator_release_refusal(&estop, driver.now) == Some(BusLoss),
+        "duplicate snapshot must not count as 2nd completion"
+    );
+
+    // 2) Full -> partial failure (rounds_failed increments, even with fresh cache) + coalesced completion
+    // in the same tick -> must reset streak + expiries, discard coalesced completion, set cutoff := last_failure_at!
+    driver.now += Duration::from_millis(20);
+    let failure_at = driver.now;
+    driver.poll_failed_seq += 1;
+    driver.last_failure_at = Some(failure_at);
+    // Coalesced completion in the same observation: rounds_complete ALSO increments,
+    // and OFF proof straddles cutoff (at == failure_at, not strictly after).
+    driver.poll_round_seq += 1;
+    driver.torque_off_verified_at = Some(failure_at);
+    tick(&mut buffers, &control, &mut driver);
+    assert!(control.operator_release_refusal(&estop, driver.now) == Some(BusLoss));
+
+    // 3) First post-failure full round, but OFF proof still straddles cutoff (at == failure_at) -> BusLoss.
+    advance_all_axes(&mut driver, Duration::from_millis(20));
+    tick(&mut buffers, &control, &mut driver);
+    assert!(control.operator_release_refusal(&estop, driver.now) == Some(BusLoss));
+
+    // 4) Second post-failure full round, but OFF proof STILL straddles cutoff -> BusLoss, zero dispatch.
+    advance_all_axes(&mut driver, Duration::from_millis(20));
+    tick(&mut buffers, &control, &mut driver);
+    assert!(
+        control.operator_release_refusal(&estop, driver.now) == Some(BusLoss),
+        "OFF proof straddling cutoff must stay BusLoss"
+    );
+    let submitter = control.try_lock_operator_release().unwrap();
+    control.submit_operator_release(grant, &submitter);
+    tick(&mut buffers, &control, &mut driver);
+    assert!(control.operator_release_status() == BusLoss);
+    assert_eq!(driver.submissions, 0);
+
+    // 5) Now fresh OFF proof strictly after cutoff -> becomes available and dispatches!
+    driver.now += Duration::from_millis(20);
+    driver.torque_off_verified_at = Some(driver.now);
+    tick(&mut buffers, &control, &mut driver);
+    assert!(control.operator_release_refusal(&estop, driver.now).is_none());
+}

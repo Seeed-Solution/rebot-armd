@@ -965,11 +965,6 @@ impl SafeHoldBuffers {
             && ctrl.reason() == SafeHoldReason::StartupEnergized
             && self.startup_hold_mask == Some(0);
         if startup_all_off_detached {
-            if drv.rt_ext().is_some() {
-                drv.feedback_seqs_into(&mut self.feedback_sequences);
-            } else {
-                self.feedback_sequences.clear();
-            }
             self.operator_release.observe_bus_loss_recovery(
                 drv,
                 ctrl,
@@ -979,7 +974,6 @@ impl SafeHoldBuffers {
                 ledger.rx_exhausted(),
                 &self.rx_states,
                 &self.ages_buf,
-                &self.feedback_sequences,
             );
         } else {
             self.operator_release.clear_bus_loss_recovery();

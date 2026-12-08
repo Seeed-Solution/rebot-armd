@@ -23,6 +23,8 @@ struct ReleaseDriver {
     seqs: [u64; MAX_DOF],
     has_seqs: bool,
     poll_round_seq: u64,
+    poll_failed_seq: u64,
+    last_failure_at: Option<Instant>,
     feetech_startup_off_capable: bool,
     torque_off_verified_at: Option<Instant>,
     torque_off_fresh_window: Duration,
@@ -187,8 +189,8 @@ impl RtDriverExt for ReleaseDriver {
         self.has_seqs
             .then_some(crate::driver::rt_contract::FeedbackRoundStats {
                 rounds_complete: self.poll_round_seq,
-                rounds_failed: 0,
-                last_failure_at: None,
+                rounds_failed: self.poll_failed_seq,
+                last_failure_at: self.last_failure_at,
             })
     }
 
@@ -254,6 +256,8 @@ fn fixture() -> (
         seqs: [0; MAX_DOF],
         has_seqs: false,
         poll_round_seq: 0,
+        poll_failed_seq: 0,
+        last_failure_at: None,
         feetech_startup_off_capable: false,
         torque_off_verified_at: None,
         torque_off_fresh_window: Duration::from_millis(100),
