@@ -18,7 +18,15 @@ use super::torque_sequence::LENGTHS;
 const REPLY_WINDOW: Duration = Duration::from_millis(3);
 // At six axes: 30 × 5 ms + 5 × 15 ms = 225 ms, within the 250 ms owner survey.
 const EXCHANGE_BUDGET: Duration = Duration::from_millis(5);
+const READS_PER_AXIS: usize = 5;
+const MAX_SURVEY_RETRIES: u8 = 3;
 const RX_PROBES: u16 = 32;
+
+enum QualificationRead {
+    Frame(RxFrame),
+    CleanAllMissing,
+    Failed,
+}
 pub(super) const SETTINGS_START: u8 = feetech::REG_PROTECTION_CURRENT_L;
 pub(super) const SETTINGS_LEN: u8 = feetech::REG_OVERLOAD_TORQUE - SETTINGS_START + 1;
 const OFFSET_INDEX: usize = (feetech::REG_HOMING_OFFSET_L - SETTINGS_START) as usize;
@@ -91,15 +99,21 @@ impl<T: Transport> FeetechArmDriver<T> {
         }
         self.feetech_probe_ran = true;
         let mut limits = [None; MAX_DOF];
+        let total_axes = out.len();
+        let mut extra_exchanges = 0u8;
         for (axis, slot) in out.iter_mut().enumerate() {
             let id = self.servo_ids[axis];
             let result = (|| {
-                let model = self.qualification_read(
+                let model = self.qualification_read_with_retry(
+                    axis,
+                    total_axes,
+                    0,
                     id,
                     feetech::REG_MODEL_L,
                     2,
                     TxClass::Read,
                     deadline,
+                    &mut extra_exchanges,
                     &mut report,
                 )?;
                 if u16::from_le_bytes([model.params[0], model.params[1]])
@@ -107,20 +121,28 @@ impl<T: Transport> FeetechArmDriver<T> {
                 {
                     return None;
                 }
-                let range = self.qualification_read(
+                let range = self.qualification_read_with_retry(
+                    axis,
+                    total_axes,
+                    1,
                     id,
                     feetech::REG_MIN_ANGLE_LIMIT_L,
                     4,
                     TxClass::Read,
                     deadline,
+                    &mut extra_exchanges,
                     &mut report,
                 )?;
-                let settings = self.qualification_read(
+                let settings = self.qualification_read_with_retry(
+                    axis,
+                    total_axes,
+                    2,
                     id,
                     SETTINGS_START,
                     SETTINGS_LEN,
                     TxClass::Read,
                     deadline,
+                    &mut extra_exchanges,
                     &mut report,
                 )?;
                 let mode = settings.params[MODE_INDEX];
@@ -145,20 +167,16 @@ impl<T: Transport> FeetechArmDriver<T> {
                         "Feetech qualification startup setting mismatch"
                     );
                 }
-                let torque = self.qualification_read(
+                let torque = self.qualification_read_with_retry(
+                    axis,
+                    total_axes,
+                    3,
                     id,
                     feetech::REG_TORQUE_ENABLE,
                     LENGTHS[2],
                     TxClass::TorqueRead,
                     deadline,
-                    &mut report,
-                )?;
-                let pose = self.qualification_read(
-                    id,
-                    feetech::REG_PRESENT_POSITION,
-                    8,
-                    TxClass::AncillaryRead,
-                    deadline,
+                    &mut extra_exchanges,
                     &mut report,
                 )?;
                 let state = match torque.params[0] {
@@ -166,6 +184,33 @@ impl<T: Transport> FeetechArmDriver<T> {
                     1 => TorqueReg::On,
                     _ => return None,
                 };
+                let verified_mode = (mode == 0).then_some(VerifiedMode {
+                    value: 0,
+                    verified_at: settings.rx_at,
+                });
+                if state == TorqueReg::On {
+                    // An attributable On preempts retry-based admission even if the
+                    // following position read is missing or invalid.
+                    *slot = AxisProbe::Answered {
+                        torque: TorqueReg::On,
+                        fault: None,
+                        mode: verified_mode,
+                        position_fresh: false,
+                        at: torque.rx_at,
+                    };
+                }
+                let pose = self.qualification_read_with_retry(
+                    axis,
+                    total_axes,
+                    4,
+                    id,
+                    feetech::REG_PRESENT_POSITION,
+                    8,
+                    TxClass::AncillaryRead,
+                    deadline,
+                    &mut extra_exchanges,
+                    &mut report,
+                )?;
                 let mut telemetry = [0; 8];
                 telemetry.copy_from_slice(&pose.params[..8]);
                 if !self.apply_decoded_position_reply(
@@ -199,10 +244,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                 Some(AxisProbe::Answered {
                     torque: state,
                     fault: None,
-                    mode: (mode == 0).then_some(VerifiedMode {
-                        value: 0,
-                        verified_at: settings.rx_at,
-                    }),
+                    mode: verified_mode,
                     position_fresh: true,
                     at: torque.rx_at,
                 })
@@ -304,6 +346,47 @@ impl<T: Transport> FeetechArmDriver<T> {
         Ok((offset, settings.params[MODE_INDEX]))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn qualification_read_with_retry(
+        &mut self,
+        axis: usize,
+        total_axes: usize,
+        read_index: usize,
+        id: u8,
+        register: u8,
+        len: u8,
+        class: TxClass,
+        deadline: Instant,
+        extra_exchanges: &mut u8,
+        report: &mut ProbeReport,
+    ) -> Option<RxFrame> {
+        match self.qualification_read(id, register, len, class, deadline, report) {
+            QualificationRead::Frame(frame) => Some(frame),
+            QualificationRead::Failed => None,
+            QualificationRead::CleanAllMissing => {
+                if *extra_exchanges >= MAX_SURVEY_RETRIES {
+                    return None;
+                }
+                let remaining_axes = total_axes - 1 - axis;
+                let remaining_reads =
+                    (READS_PER_AXIS - 1 - read_index) + remaining_axes * READS_PER_AXIS;
+                let reserve = SHAPE_REUSE_GUARD
+                    + EXCHANGE_BUDGET
+                    + EXCHANGE_BUDGET * (remaining_reads as u32)
+                    + SHAPE_REUSE_GUARD * (remaining_axes as u32);
+                if deadline.saturating_duration_since(self.clock_now()) < reserve {
+                    return None;
+                }
+                *extra_exchanges += 1;
+                self.clock_pause(SHAPE_REUSE_GUARD);
+                match self.qualification_read(id, register, len, class, deadline, report) {
+                    QualificationRead::Frame(frame) => Some(frame),
+                    QualificationRead::CleanAllMissing | QualificationRead::Failed => None,
+                }
+            }
+        }
+    }
+
     fn qualification_read(
         &mut self,
         id: u8,
@@ -312,11 +395,11 @@ impl<T: Transport> FeetechArmDriver<T> {
         class: TxClass,
         deadline: Instant,
         report: &mut ProbeReport,
-    ) -> Option<RxFrame> {
+    ) -> QualificationRead {
         let now = self.clock_now();
         let cutoff = deadline.min(now + EXCHANGE_BUDGET);
         if cutoff.saturating_duration_since(now) <= REPLY_WINDOW {
-            return None;
+            return QualificationRead::Failed;
         }
         let mut packet = [0; 9];
         let len_tx = if class == TxClass::Read {
@@ -324,7 +407,10 @@ impl<T: Transport> FeetechArmDriver<T> {
             packet[..read.len()].copy_from_slice(&read);
             read.len()
         } else {
-            feetech::write_sync_read_slice(&[id], register, len, &mut packet).ok()?
+            let Ok(used) = feetech::write_sync_read_slice(&[id], register, len, &mut packet) else {
+                return QualificationRead::Failed;
+            };
+            used
         };
         let sources = FenceSources {
             abort_flag: self.abort_flag.as_deref(),
@@ -357,12 +443,11 @@ impl<T: Transport> FeetechArmDriver<T> {
                 deadline: cutoff,
                 allow_bounded_wait: false,
             };
-            let intake = self
-                .line
-                .pump_bounded(budget, &mut frames, &mut allowed)
-                .ok()?;
+            let Ok(intake) = self.line.pump_bounded(budget, &mut frames, &mut allowed) else {
+                return QualificationRead::Failed;
+            };
             if !intake.saw_empty || intake.saw_surplus || intake.fenced {
-                return None;
+                return QualificationRead::Failed;
             }
             report.queried = true;
             let tx = self.line.tx_exchange(
@@ -380,7 +465,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                 &sources,
             );
             if !matches!(tx.tx, Tx::Proven { .. }) || tx.overran_closure {
-                return None;
+                return QualificationRead::Failed;
             }
             let status = self.line.pump_bounded(
                 PumpBudget {
@@ -391,17 +476,26 @@ impl<T: Transport> FeetechArmDriver<T> {
                 &mut allowed,
             );
             let closure = self.line.close_exchange(Some(cutoff));
-            if status.ok()?.fenced || closure.outcome != ClosureOutcome::CleanComplete {
-                return None;
+            if status.ok().is_none_or(|s| s.fenced) {
+                return QualificationRead::Failed;
             }
-            let matching = frames.as_slice().iter().copied().find(|frame| {
+            match closure.outcome {
+                ClosureOutcome::CleanAllMissing if frames.as_slice().is_empty() => {
+                    return QualificationRead::CleanAllMissing;
+                }
+                ClosureOutcome::CleanComplete => {}
+                _ => return QualificationRead::Failed,
+            }
+            let Some(matching) = frames.as_slice().iter().copied().find(|frame| {
                 frame.attributed
                     && !frame.late
                     && frame.id == id
                     && frame.request_register == Some(register)
                     && frame.req_started_at == Some(tx.started_at)
                     && frame.params_len == len
-            })?;
+            }) else {
+                return QualificationRead::Failed;
+            };
             if matching.error != 0 {
                 tracing::warn!(
                     servo_id = id,
@@ -409,9 +503,9 @@ impl<T: Transport> FeetechArmDriver<T> {
                     status = matching.error,
                     "Feetech qualification read refused: nonzero servo status"
                 );
-                return None;
+                return QualificationRead::Failed;
             }
-            Some(matching)
+            QualificationRead::Frame(matching)
         })();
         let used = self.line.end_release();
         report.tx += used.tx;
