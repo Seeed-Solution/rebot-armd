@@ -668,3 +668,207 @@ async fn feetech_idle_stall_process_exit_during_probe_yields_and_disables() {
     assert_eq!(status_ok.safe_hold_state, "exited");
     assert_eq!(status_ok.safe_hold_reason, None);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn feetech_non_live_cancel_driver_skips_stall_probe_and_enters_safe_hold() {
+    use std::sync::atomic::AtomicUsize;
+    struct NoLiveCancelDriver {
+        probes: Arc<AtomicUsize>,
+        stale: Arc<AtomicBool>,
+        states: Vec<crate::model::JointState>,
+    }
+    impl ArmDriver for NoLiveCancelDriver {
+        fn enable_state(&self) -> crate::driver::EnableState { crate::driver::EnableState::Disabled }
+        fn is_feedback_valid(&self) -> bool { true }
+        fn is_hardware_disarmed_confirmed(&self) -> bool { !self.stale.load(Ordering::Acquire) }
+        fn probe_hardware_disarmed_until(&mut self, _deadline: Instant) -> bool {
+            self.probes.fetch_add(1, Ordering::AcqRel);
+            true
+        }
+        fn read_joint_states(&mut self) -> Result<Vec<crate::model::JointState>, crate::driver::ArmDriverError> {
+            Ok(self.states.clone())
+        }
+        fn read_joint_states_into(&mut self, out: &mut Vec<crate::model::JointState>) -> Result<(), crate::driver::ArmDriverError> {
+            out.clear();
+            out.extend_from_slice(&self.states);
+            Ok(())
+        }
+        fn set_torque(&mut self, _enabled: bool) -> Result<(), crate::driver::ArmDriverError> { Ok(()) }
+        fn write_joint_targets(&mut self, _targets: &[crate::JointTarget]) -> Result<(), crate::driver::ArmDriverError> { Ok(()) }
+        fn supports_rt_executor(&self) -> Result<(), &'static str> { Ok(()) }
+        fn rt_ext(&self) -> Option<&dyn crate::driver::rt_contract::RtDriverExt> { Some(self) }
+        fn rt_ext_mut(&mut self) -> Option<&mut dyn crate::driver::rt_contract::RtDriverExt> { Some(self) }
+        fn tx_ext(&self) -> Option<&dyn crate::driver::BoundedTxExt> { Some(self) }
+        fn tx_ext_mut(&mut self) -> Option<&mut dyn crate::driver::BoundedTxExt> { Some(self) }
+    }
+    impl crate::driver::rt_contract::RtDriverExt for NoLiveCancelDriver {
+        fn startup_probe(
+            &mut self,
+            _deadline: Instant,
+            out: &mut [crate::driver::rt_contract::AxisProbe],
+        ) -> crate::driver::rt_contract::ProbeReport {
+            out.fill(crate::driver::rt_contract::AxisProbe::Answered {
+                torque: crate::driver::rt_contract::TorqueReg::Off,
+                fault: None,
+                mode: None,
+                position_fresh: true,
+                at: Instant::now(),
+            });
+            crate::driver::rt_contract::ProbeReport {
+                complete: true,
+                ..crate::driver::rt_contract::ProbeReport::PASSIVE
+            }
+        }
+        fn rt_io_bounds(&self) -> crate::driver::rt_contract::RtIoBounds {
+            crate::driver::rt_contract::RtIoBounds {
+                unit: crate::driver::rt_contract::IoUnit::CanFrame,
+                max_tx_per_release: 16,
+                max_rx_per_release: 16,
+                worst_unit_time: Duration::from_micros(500),
+                axis_watchdog: None,
+                stall_limit: Duration::from_millis(100),
+                evidence_reads_required: 1,
+                exempt_tx: Default::default(),
+            }
+        }
+        fn begin_release(&mut self, _io: ReleaseIo) {}
+        fn service_post_output(&mut self) -> Result<(), crate::driver::ArmDriverError> { Ok(()) }
+        fn end_release(&mut self) -> crate::driver::rt_contract::ReleaseIoUsed {
+            crate::driver::rt_contract::ReleaseIoUsed { rx: 0, tx: 0, rx_drained: true }
+        }
+        fn torque_evidence_into(&self, _out: &mut [crate::driver::rt_contract::TorqueEvidence]) -> usize { 0 }
+        fn write_stop_hold(&mut self, _hold: &[crate::JointTarget]) -> Result<crate::driver::rt_contract::StopOutput, crate::driver::ArmDriverError> {
+            Ok(crate::driver::rt_contract::StopOutput::Sent { mask: 0 })
+        }
+        fn read_executor_step2_feedback(
+            &mut self, out: &mut Vec<crate::model::JointState>, _deadline: Instant,
+        ) -> Option<Result<(u16, bool), crate::driver::ArmDriverError>> {
+            out.clear();
+            out.extend_from_slice(&self.states);
+            Some(Ok((0, false)))
+        }
+    }
+    impl crate::driver::BoundedTxExt for NoLiveCancelDriver {}
+
+    let probes = Arc::new(AtomicUsize::new(0));
+    let stale = Arc::new(AtomicBool::new(false));
+    let config = ArmConfig::from_profile_file("profiles/so_arm101.json").unwrap();
+    let drv = NoLiveCancelDriver {
+        probes: Arc::clone(&probes),
+        stale: Arc::clone(&stale),
+        states: vec![crate::model::JointState::default(); config.dof],
+    };
+    let supervisor = ArmSupervisor::new(config).with_driver(Box::new(drv));
+    supervisor.set_lease_enabled(false).await;
+    let clock = SharedClock::new(Duration::from_millis(50));
+    let safe_hold_slot: Arc<OnceLock<Arc<SafeHoldControl>>> = Arc::new(OnceLock::new());
+    let tripped = Arc::new(AtomicBool::new(false));
+    let (sh_cb, tripped_cb, clock_cb, stale_cb) = (Arc::clone(&safe_hold_slot), Arc::clone(&tripped), Arc::clone(&clock), Arc::clone(&stale));
+    let hooks = PersistTestHooks {
+        clock: Some(clock.clone()),
+        after_release_fixture_setup: Some(Arc::new(move |core, _now| {
+            if tripped_cb.load(Ordering::Acquire) { return; }
+            let Some(ctrl) = sh_cb.get() else { return; };
+            assert!(core.eligible_for_readonly_disarm_proof());
+            stale_cb.store(true, Ordering::Release);
+            clock_cb.allow_more(Duration::from_millis(200));
+            assert!(ctrl.progress.trip_current_phase_for_test(&core.estop_state, &core.internal_fault_lane));
+            tripped_cb.store(true, Ordering::Release);
+        })),
+        ..PersistTestHooks::default()
+    };
+    let handle = supervisor.start_executor_with_hooks(ExecutorConfig::for_tests(Duration::from_millis(20)), hooks).await.unwrap();
+    safe_hold_slot.set(handle.safe_hold_control()).ok().unwrap();
+    clock.allow_more(Duration::from_millis(500));
+
+    let dl = Instant::now() + Duration::from_secs(3);
+    while !supervisor.is_detached_safe_hold_active() && Instant::now() < dl {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let probe_calls = probes.load(Ordering::Acquire);
+    let safe_hold_active = supervisor.is_detached_safe_hold_active();
+    let _ = tokio::task::spawn_blocking(move || handle.emergency_disable_and_join_until(Instant::now() + Duration::from_secs(1))).await;
+    assert_eq!(probe_calls, 0, "driver without live-cancel capability must never probe on writer stall");
+    assert!(safe_hold_active, "driver without live-cancel capability must enter SAFE-HOLD on stale stall");
+}
+
+#[test]
+fn feetech_disarm_probe_honours_live_deadline_within_one_2ms_slice() {
+    let clock = MockClock::new();
+    let (mut driver, handles) = seed_idle_rt_driver(&clock, false, Some(Duration::from_millis(50)));
+    let t0 = clock.now();
+    clock.advance(Duration::from_millis(360));
+    assert!(!driver.is_hardware_disarmed_confirmed());
+
+    // Now simulate a delayed/non-answering bus where live_deadline fires after 6 ms (mid-wait).
+    {
+        let mut bus = handles.bus.lock().unwrap_or_else(|e| e.into_inner());
+        bus.drop_read_fn = Some(Box::new(|_, _, _| true));
+    }
+    let start_drv = clock.now();
+    let start_wall = Instant::now();
+    let live_fire_at_drv = start_drv + Duration::from_millis(6);
+    let live_deadline = || {
+        if clock.now() >= live_fire_at_drv {
+            start_wall
+        } else {
+            start_wall + SHUTDOWN_DISARM_PROOF_WINDOW
+        }
+    };
+    let ok = driver.probe_hardware_disarmed_with_live_deadline(
+        start_wall + SHUTDOWN_DISARM_PROOF_WINDOW,
+        &live_deadline,
+    );
+    let elapsed_drv = clock.now().saturating_duration_since(start_drv);
+    assert!(!ok);
+    assert!(
+        elapsed_drv <= Duration::from_millis(6 + 3),
+        "probe must honour mid-wait live deadline within one <=2 ms slice (elapsed={elapsed_drv:?}, t0={t0:?})"
+    );
+}
+
+#[test]
+fn feetech_disarm_probe_failure_emits_no_tracing_on_calling_thread() {
+    use std::sync::atomic::AtomicUsize;
+    struct CountLayer(Arc<AtomicUsize>);
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CountLayer {
+        fn on_event(&self, _event: &tracing::Event<'_>, _ctx: tracing_subscriber::layer::Context<'_, S>) {
+            self.0.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let events = Arc::new(AtomicUsize::new(0));
+    let sub = tracing_subscriber::registry().with(CountLayer(Arc::clone(&events)));
+    let _guard = tracing::subscriber::set_default(sub);
+
+    let clock = MockClock::new();
+    let (mut driver, handles) = seed_idle_rt_driver(&clock, false, POSITIVE_REPLY_LATENCY);
+    {
+        let mut bus = handles.bus.lock().unwrap_or_else(|e| e.into_inner());
+        bus.drop_read_fn = Some(Box::new(|id, _, _| id == 6));
+    }
+    // 1) Zero-budget failure
+    assert!(!driver.probe_hardware_disarmed_until(Instant::now()));
+    // 2) Enabled-axis failure
+    {
+        let mut bus = handles.bus.lock().unwrap_or_else(|e| e.into_inner());
+        bus.drop_read_fn = None;
+        bus.torque[5] = 1;
+    }
+    assert!(!driver.probe_hardware_disarmed_until(Instant::now() + SHUTDOWN_DISARM_PROOF_WINDOW));
+    // 3) Adverse position status failure (age past 250 ms feedback window first)
+    clock.advance(Duration::from_millis(300));
+    {
+        let mut bus = handles.bus.lock().unwrap_or_else(|e| e.into_inner());
+        bus.torque[5] = 0;
+        bus.position_alarm = Some(1);
+    }
+    assert!(!driver.probe_hardware_disarmed_until(Instant::now() + SHUTDOWN_DISARM_PROOF_WINDOW));
+
+    assert_eq!(
+        events.load(Ordering::Acquire),
+        0,
+        "probe failure path must emit zero synchronous tracing events on the calling thread"
+    );
+}
