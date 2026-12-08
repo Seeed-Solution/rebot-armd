@@ -38,6 +38,7 @@ pub struct Line<T: Transport> {
     // A drain before observation expiry cannot establish a missing reply.
     pub(super) empty_probe_started_at: Option<Instant>,
     pub(super) exchange: Option<ExchangeSpec>,
+    exchange_seq: u64,
     pub(super) last_retired: Option<ExchangeClosure>,
     pub(super) quarantine_attempt_since: Option<Instant>,
     pub(super) quarantine_quiet_since: Option<Instant>,
@@ -85,6 +86,7 @@ impl<T: Transport> Line<T> {
             close_deadline: None,
             empty_probe_started_at: None,
             exchange: None,
+            exchange_seq: 0,
             last_retired: None,
             quarantine_attempt_since: None,
             quarantine_quiet_since: None,
@@ -407,7 +409,7 @@ impl<T: Transport> Line<T> {
                     self.echo_len = 0;
                     self.quarantine_baseline(at);
                 }
-                LineTxOutcome { tx: Tx::Unproven { at }, started_at, overran_deadline: at > deadline, overran_closure: req.close_deadline.is_some_and(|cd| at > cd), total_wire_bytes: total }
+                LineTxOutcome { tx: Tx::Unproven { at }, started_at, overran_deadline: at > deadline, overran_closure: req.close_deadline.is_some_and(|cd| at > cd), total_wire_bytes: total, exchange_id: 0 }
             }
             Err(BoundedIoError::BudgetExhausted) => not_sent(TxRefusal::WouldNotFit, started_at, total),
             Err(BoundedIoError::Fenced) => not_sent(TxRefusal::Fence, started_at, total),
@@ -486,7 +488,7 @@ impl<T: Transport> Line<T> {
                 self.echo[..packet.len()].copy_from_slice(packet);
                 self.echo_len = packet.len();
                 if !self.is_quarantined() { self.quarantine_baseline(at); }
-                return LineTxOutcome { tx: Tx::Unproven { at }, started_at, overran_deadline, overran_closure, total_wire_bytes };
+                return LineTxOutcome { tx: Tx::Unproven { at }, started_at, overran_deadline, overran_closure, total_wire_bytes, exchange_id: 0 };
             }
             self.pending_write_close = false;
             self.close_deadline = None;
@@ -494,7 +496,7 @@ impl<T: Transport> Line<T> {
             self.echo_matched = 0;
             if !self.is_quarantined() { self.enter_quarantine(started_at, at, QuarantineReason::ForeignActivity); }
             else { self.note_foreign_activity(at); }
-            return LineTxOutcome { tx: Tx::Unproven { at }, started_at, overran_deadline, overran_closure, total_wire_bytes };
+            return LineTxOutcome { tx: Tx::Unproven { at }, started_at, overran_deadline, overran_closure, total_wire_bytes, exchange_id: 0 };
         }
         self.echo_matched = 0;
         if !strict || self.echo_mode != EchoMode::Absent {
@@ -506,14 +508,18 @@ impl<T: Transport> Line<T> {
         if req.class == TxClass::Hold { self.set_hold_owed(false); }
         if overran_closure {
             self.enter_quarantine(started_at, at, QuarantineReason::ClosureDeadlineExceeded);
-            return LineTxOutcome { tx: Tx::Proven { at }, started_at, overran_deadline: true, overran_closure: true, total_wire_bytes };
+            return LineTxOutcome { tx: Tx::Proven { at }, started_at, overran_deadline: true, overran_closure: true, total_wire_bytes, exchange_id: 0 };
         }
+        let exchange_id = exchange.as_ref().map_or(0, |_| {
+            self.exchange_seq = self.exchange_seq.saturating_add(1).max(1);
+            self.exchange_seq
+        });
         self.exchange = exchange.map(|ex| {
             let origin = if strict { started_at } else { at };
             let expires = origin + req.reply_window.unwrap_or(REPLY_WINDOW);
-            ExchangeSpec::from_validated(ex, origin, req.positive_window.map(|w| origin + w), expires, explicit_close)
+            ExchangeSpec::from_validated(ex, exchange_id, at, origin, req.positive_window.map(|w| origin + w), expires, explicit_close)
         });
-        LineTxOutcome { tx: Tx::Proven { at }, started_at, overran_deadline, overran_closure: false, total_wire_bytes }
+        LineTxOutcome { tx: Tx::Proven { at }, started_at, overran_deadline, overran_closure: false, total_wire_bytes, exchange_id }
     }
 
     pub(super) fn retire_overdue(&mut self, now: Instant) -> bool {
@@ -644,5 +650,5 @@ impl<T: Transport> Line<T> {
 }
 
 fn not_sent(refusal: TxRefusal, started_at: Instant, total_wire_bytes: usize) -> LineTxOutcome {
-    LineTxOutcome { tx: Tx::NotSent(refusal), started_at, overran_deadline: false, overran_closure: false, total_wire_bytes }
+    LineTxOutcome { tx: Tx::NotSent(refusal), started_at, overran_deadline: false, overran_closure: false, total_wire_bytes, exchange_id: 0 }
 }

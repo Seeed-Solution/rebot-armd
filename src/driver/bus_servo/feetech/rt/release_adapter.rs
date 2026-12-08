@@ -312,6 +312,14 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
         count
     }
 
+    fn feedback_round_stats(&self) -> Option<rt_contract::FeedbackRoundStats> {
+        Some(self.rt.feedback_rounds)
+    }
+
+    fn startup_all_off_verified_since(&self, since: Instant) -> Option<Instant> {
+        self.rt_all_off_verified_since(since)
+    }
+
     fn write_stop_hold(&mut self, hold: &[JointTarget]) -> Result<StopOutput, ArmDriverError> {
         let mask = self.axis_mask();
         let report = self.rt_output(mask, hold, true)?;

@@ -207,16 +207,31 @@ pub struct SafeHoldReleasePermit<'a> {
     estop: &'a EstopState,
     grant: crate::auth::OperatorGrant,
     feedback_deadline: Option<std::time::Instant>,
+    off_evidence_deadline: Option<std::time::Instant>,
 }
 
 impl<'a> SafeHoldReleasePermit<'a> {
     pub(crate) fn new(estop: &'a EstopState, grant: crate::auth::OperatorGrant) -> Self {
-        Self { estop, grant, feedback_deadline: None }
+        Self {
+            estop,
+            grant,
+            feedback_deadline: None,
+            off_evidence_deadline: None,
+        }
     }
 
     pub(crate) fn with_feedback_deadline(mut self, deadline: std::time::Instant) -> Self {
         self.feedback_deadline = Some(deadline);
         self
+    }
+
+    pub(crate) fn with_off_evidence_deadline(mut self, deadline: std::time::Instant) -> Self {
+        self.off_evidence_deadline = Some(deadline);
+        self
+    }
+
+    pub(crate) fn off_evidence_deadline(&self) -> Option<std::time::Instant> {
+        self.off_evidence_deadline
     }
 
     pub(crate) fn feedback_still_fresh(&self) -> bool {

@@ -95,6 +95,7 @@ pub struct SafeHoldControl {
     thermal_tripped: AtomicBool,
     thermal_disable_confirmed: AtomicBool,
     bus_loss_latched: AtomicBool,
+    torque_unproven: AtomicBool,
     holding_unconfirmed: AtomicBool,
     startup_worker_overdue: AtomicBool,
     unheld_axis_mask: AtomicU64,
@@ -150,6 +151,7 @@ impl SafeHoldControl {
             thermal_tripped: AtomicBool::new(false),
             thermal_disable_confirmed: AtomicBool::new(false),
             bus_loss_latched: AtomicBool::new(false),
+            torque_unproven: AtomicBool::new(false),
             holding_unconfirmed: AtomicBool::new(false),
             startup_worker_overdue: AtomicBool::new(false),
             unheld_axis_mask: AtomicU64::new(0),
@@ -274,6 +276,16 @@ impl SafeHoldControl {
     #[inline]
     pub fn bus_loss_latched(&self) -> bool {
         self.bus_loss_latched.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn mark_torque_unproven(&self) {
+        self.torque_unproven.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn torque_unproven(&self) -> bool {
+        self.torque_unproven.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -418,6 +430,7 @@ pub struct SafeHoldBuffers {
     pub last_fresh_positions: [Option<f32>; MAX_DOF],
     hold_targets: [JointTarget; MAX_DOF],
     startup_hold_mask: Option<u64>,
+    startup_all_off_entry: bool,
     periodic_driver_io_allowed: bool,
     startup_first_release: bool,
     feedback_sequences: Vec<u64>,
@@ -459,6 +472,7 @@ impl SafeHoldBuffers {
             gripper_index,
             last_fresh_positions: [None; MAX_DOF],
             startup_hold_mask: None,
+            startup_all_off_entry: false,
             periodic_driver_io_allowed: true,
             startup_first_release: true,
             hold_targets: std::array::from_fn(|_| JointTarget::position(0.0)),
@@ -495,6 +509,7 @@ impl SafeHoldBuffers {
 
     pub(crate) fn allow_regular_hold(&mut self) {
         self.startup_hold_mask = None;
+        self.startup_all_off_entry = false;
     }
 
     pub(crate) fn set_periodic_driver_io_allowed(&mut self, allowed: bool) {
@@ -503,6 +518,7 @@ impl SafeHoldBuffers {
 
     pub(crate) fn restrict_startup_hold(&mut self, ctrl: &SafeHoldControl, mask: u64) {
         self.startup_hold_mask = Some(mask);
+        self.startup_all_off_entry = mask == 0;
         self.publish_startup_hold_unconfirmed(ctrl);
     }
 
@@ -728,7 +744,13 @@ impl SafeHoldBuffers {
             drv_now,
             &mut release.adapter_release,
         );
-        self.schedule_stager.stage(release.driver, release_seq, drv_now, drv_cap);
+        self.schedule_stager.stage(
+            release.driver,
+            release_seq,
+            drv_now,
+            drv_cap,
+            self.startup_all_off_entry,
+        );
         release.legacy_deadline_staged = !adapter_meters_io;
         let drv = &mut *release.driver;
         if !adapter_meters_io {
@@ -938,6 +960,23 @@ impl SafeHoldBuffers {
                     });
                 }
             }
+        }
+        let startup_all_off_detached = self.startup_all_off_entry
+            && ctrl.reason() == SafeHoldReason::StartupEnergized
+            && self.startup_hold_mask == Some(0);
+        if startup_all_off_detached {
+            self.operator_release.observe_bus_loss_recovery(
+                drv,
+                ctrl,
+                captured_at,
+                all_bus_fresh,
+                rx_ok,
+                ledger.rx_exhausted(),
+                &self.rx_states,
+                &self.ages_buf,
+            );
+        } else {
+            self.operator_release.clear_bus_loss_recovery();
         }
 
         let release_status = ctrl.operator_release_status();

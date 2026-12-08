@@ -20,6 +20,16 @@ struct ReleaseDriver {
     qualified: bool,
     blocked_by_hold_cadence: bool,
     rest_pose_gate: RestPoseGateStatus,
+    seqs: [u64; MAX_DOF],
+    has_seqs: bool,
+    poll_round_seq: u64,
+    poll_failed_seq: u64,
+    last_failure_at: Option<Instant>,
+    feetech_startup_off_capable: bool,
+    torque_off_verified_at: Option<Instant>,
+    torque_off_fresh_window: Duration,
+    torque_any_on: bool,
+    advance_on_begin_release: Option<Duration>,
 }
 
 impl ArmDriver for ReleaseDriver {
@@ -68,6 +78,13 @@ impl ArmDriver for ReleaseDriver {
         }
     }
 
+    fn feedback_seqs_into(&self, out: &mut Vec<u64>) {
+        out.clear();
+        if self.has_seqs {
+            out.extend_from_slice(&self.seqs[..7]);
+        }
+    }
+
     fn capabilities(&self) -> DriverCapabilities {
         DriverCapabilities {
             velocity_feedback: true,
@@ -99,6 +116,14 @@ impl ArmDriver for ReleaseDriver {
         _: Instant,
         _: Instant,
     ) -> Result<TorqueProgress, ArmDriverError> {
+        if let Some(advance) = self.advance_on_begin_release {
+            self.now += advance;
+        }
+        if let Some(off_deadline) = estop.off_evidence_deadline() {
+            if self.now >= off_deadline {
+                return Err(ArmDriverError::ProtocolStatic("FEETECH_OFF_EVIDENCE_EXPIRED"));
+            }
+        }
         if !estop.authorize_release_dispatch() {
             return Err(ArmDriverError::EstopInhibited);
         }
@@ -160,6 +185,26 @@ impl RtDriverExt for ReleaseDriver {
         0
     }
 
+    fn feedback_round_stats(&self) -> Option<crate::driver::rt_contract::FeedbackRoundStats> {
+        self.has_seqs
+            .then_some(crate::driver::rt_contract::FeedbackRoundStats {
+                rounds_complete: self.poll_round_seq,
+                rounds_failed: self.poll_failed_seq,
+                last_failure_at: self.last_failure_at,
+            })
+    }
+
+    fn startup_all_off_verified_since(&self, since: Instant) -> Option<Instant> {
+        if self.feetech_startup_off_capable && !self.torque_any_on {
+            self.torque_off_verified_at.and_then(|at| {
+                let exp = at + self.torque_off_fresh_window;
+                (at > since && self.now < exp).then_some(exp)
+            })
+        } else {
+            None
+        }
+    }
+
     fn write_stop_hold(&mut self, _: &[JointTarget]) -> Result<StopOutput, ArmDriverError> {
         unreachable!()
     }
@@ -208,6 +253,16 @@ fn fixture() -> (
         qualified: true,
         blocked_by_hold_cadence: false,
         rest_pose_gate: RestPoseGateStatus::Confirmed,
+        seqs: [0; MAX_DOF],
+        has_seqs: false,
+        poll_round_seq: 0,
+        poll_failed_seq: 0,
+        last_failure_at: None,
+        feetech_startup_off_capable: false,
+        torque_off_verified_at: None,
+        torque_off_fresh_window: Duration::from_millis(100),
+        torque_any_on: false,
+        advance_on_begin_release: None,
     };
     (buffers, control, estop, driver, auth, grant)
 }
@@ -436,3 +491,6 @@ fn partial_dispatch_continues_holding_untouched_axes_and_requires_j7_rest() {
     assert_eq!(driver.last_hold, 0b111_1110);
     assert_eq!(driver.submissions, 1);
 }
+
+#[path = "operator_release_recovery_tests.rs"]
+mod recovery_tests;

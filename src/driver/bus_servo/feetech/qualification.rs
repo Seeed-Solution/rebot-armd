@@ -19,6 +19,22 @@ const REPLY_WINDOW: Duration = Duration::from_millis(3);
 // At six axes: 30 × 5 ms + 5 × 15 ms = 225 ms, within the 250 ms owner survey.
 const EXCHANGE_BUDGET: Duration = Duration::from_millis(5);
 const RX_PROBES: u16 = 32;
+/// Feetech reply-lifetime bound: 100 ms.
+///
+/// Measured basis: worst-case first reply on reCamera `ttySC0` with vision on is 13.6 ms
+/// (2026-11-30 bench), giving >7x margin. The SC16IS752 RX FIFO is drained by bounded
+/// clean intake before every TX, and no request with the same `(servo ID, register
+/// span / reply width)` key is transmitted again until `REPLY_LIFETIME` has elapsed.
+///
+/// Documented assumption: cross-survey same-key attribution beyond `REPLY_LIFETIME` is
+/// accepted rather than guarded further, because (a) during startup surveys `armd` only
+/// reads, holds the bus exclusively, and performs no torque write between surveys, and
+/// (b) a reply becoming host-visible >100 ms after its TX and after the pre-TX clean
+/// intake requires a whole-SoC stall, which also trips the 340 ms writer watchdog.
+/// Residual risk: a stale position sample after a >100 ms host-visibility stall that does
+/// not trip the 340 ms writer watchdog. Torque credit is unaffected because no torque
+/// write occurs between startup surveys, so a stale torque-OFF reply remains true.
+pub(super) const REPLY_LIFETIME: Duration = Duration::from_millis(100);
 pub(super) const SETTINGS_START: u8 = feetech::REG_PROTECTION_CURRENT_L;
 pub(super) const SETTINGS_LEN: u8 = feetech::REG_OVERLOAD_TORQUE - SETTINGS_START + 1;
 const OFFSET_INDEX: usize = (feetech::REG_HOMING_OFFSET_L - SETTINGS_START) as usize;
@@ -95,6 +111,8 @@ impl<T: Transport> FeetechArmDriver<T> {
             let id = self.servo_ids[axis];
             let result = (|| {
                 let model = self.qualification_read(
+                    axis,
+                    0,
                     id,
                     feetech::REG_MODEL_L,
                     2,
@@ -108,6 +126,8 @@ impl<T: Transport> FeetechArmDriver<T> {
                     return None;
                 }
                 let range = self.qualification_read(
+                    axis,
+                    1,
                     id,
                     feetech::REG_MIN_ANGLE_LIMIT_L,
                     4,
@@ -116,6 +136,8 @@ impl<T: Transport> FeetechArmDriver<T> {
                     &mut report,
                 )?;
                 let settings = self.qualification_read(
+                    axis,
+                    2,
                     id,
                     SETTINGS_START,
                     SETTINGS_LEN,
@@ -146,18 +168,12 @@ impl<T: Transport> FeetechArmDriver<T> {
                     );
                 }
                 let torque = self.qualification_read(
+                    axis,
+                    3,
                     id,
                     feetech::REG_TORQUE_ENABLE,
                     LENGTHS[2],
                     TxClass::TorqueRead,
-                    deadline,
-                    &mut report,
-                )?;
-                let pose = self.qualification_read(
-                    id,
-                    feetech::REG_PRESENT_POSITION,
-                    8,
-                    TxClass::AncillaryRead,
                     deadline,
                     &mut report,
                 )?;
@@ -166,6 +182,31 @@ impl<T: Transport> FeetechArmDriver<T> {
                     1 => TorqueReg::On,
                     _ => return None,
                 };
+                let verified_mode = (mode == 0).then_some(VerifiedMode {
+                    value: 0,
+                    verified_at: settings.rx_at,
+                });
+                if state == TorqueReg::On {
+                    // An attributable On preempts retry-based admission even if the
+                    // following position read is missing or invalid.
+                    *slot = AxisProbe::Answered {
+                        torque: TorqueReg::On,
+                        fault: None,
+                        mode: verified_mode,
+                        position_fresh: false,
+                        at: torque.rx_at,
+                    };
+                }
+                let pose = self.qualification_read(
+                    axis,
+                    4,
+                    id,
+                    feetech::REG_PRESENT_POSITION,
+                    8,
+                    TxClass::AncillaryRead,
+                    deadline,
+                    &mut report,
+                )?;
                 let mut telemetry = [0; 8];
                 telemetry.copy_from_slice(&pose.params[..8]);
                 if !self.apply_decoded_position_reply(
@@ -199,10 +240,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                 Some(AxisProbe::Answered {
                     torque: state,
                     fault: None,
-                    mode: (mode == 0).then_some(VerifiedMode {
-                        value: 0,
-                        verified_at: settings.rx_at,
-                    }),
+                    mode: verified_mode,
                     position_fresh: true,
                     at: torque.rx_at,
                 })
@@ -304,8 +342,11 @@ impl<T: Transport> FeetechArmDriver<T> {
         Ok((offset, settings.params[MODE_INDEX]))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn qualification_read(
         &mut self,
+        axis: usize,
+        key_idx: usize,
         id: u8,
         register: u8,
         len: u8,
@@ -314,6 +355,11 @@ impl<T: Transport> FeetechArmDriver<T> {
         report: &mut ProbeReport,
     ) -> Option<RxFrame> {
         let now = self.clock_now();
+        if self.feetech_survey_last_tx[axis][key_idx]
+            .is_some_and(|prev| now.saturating_duration_since(prev) < REPLY_LIFETIME)
+        {
+            return None;
+        }
         let cutoff = deadline.min(now + EXCHANGE_BUDGET);
         if cutoff.saturating_duration_since(now) <= REPLY_WINDOW {
             return None;
@@ -361,7 +407,11 @@ impl<T: Transport> FeetechArmDriver<T> {
                 .line
                 .pump_bounded(budget, &mut frames, &mut allowed)
                 .ok()?;
-            if !intake.saw_empty || intake.saw_surplus || intake.fenced {
+            if !intake.saw_empty
+                || intake.saw_surplus
+                || intake.fenced
+                || intake.budget_exhausted
+            {
                 return None;
             }
             report.queried = true;
@@ -379,7 +429,13 @@ impl<T: Transport> FeetechArmDriver<T> {
                 &fence,
                 &sources,
             );
-            if !matches!(tx.tx, Tx::Proven { .. }) || tx.overran_closure {
+            if !matches!(tx.tx, Tx::NotSent(_)) {
+                self.feetech_survey_last_tx[axis][key_idx] = Some(tx.started_at);
+            }
+            let Tx::Proven { at: tx_complete_at } = tx.tx else {
+                return None;
+            };
+            if tx.overran_closure || tx.exchange_id == 0 {
                 return None;
             }
             let status = self.line.pump_bounded(
@@ -394,14 +450,24 @@ impl<T: Transport> FeetechArmDriver<T> {
             if status.ok()?.fenced || closure.outcome != ClosureOutcome::CleanComplete {
                 return None;
             }
-            let matching = frames.as_slice().iter().copied().find(|frame| {
-                frame.attributed
+            let mut matching: Option<RxFrame> = None;
+            for &frame in frames.as_slice() {
+                if frame.attributed
                     && !frame.late
+                    && frame.exchange_id == tx.exchange_id
+                    && frame.rx_at >= tx_complete_at
                     && frame.id == id
                     && frame.request_register == Some(register)
                     && frame.req_started_at == Some(tx.started_at)
                     && frame.params_len == len
-            })?;
+                {
+                    if matching.is_some() {
+                        return None;
+                    }
+                    matching = Some(frame);
+                }
+            }
+            let matching = matching?;
             if matching.error != 0 {
                 tracing::warn!(
                     servo_id = id,

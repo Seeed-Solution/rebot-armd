@@ -447,7 +447,13 @@ impl<T: Transport> Line<T> {
         let Some(exchange) = self.exchange.as_mut() else {
             return false;
         };
-        if now >= exchange.expires_at || frame.params_len != exchange.params_len {
+        if (exchange.explicit_close
+            && (now < exchange.tx_complete_at
+                || now.saturating_duration_since(exchange.started_at)
+                    > super::qualification::REPLY_LIFETIME))
+            || now >= exchange.expires_at
+            || frame.params_len != exchange.params_len
+        {
             return false;
         }
         let Some(index) = exchange
@@ -470,6 +476,7 @@ impl<T: Transport> Line<T> {
         frame.request_params_len = exchange.params_len;
         frame.target_index = Some(index as u8);
         frame.req_started_at = Some(exchange.started_at);
+        frame.exchange_id = exchange.exchange_id;
         frame.request_register = exchange.register;
         if exchange.remaining == 0 {
             result.exchange_complete = true;

@@ -186,7 +186,15 @@ impl TorqueEvidence {
     };
 }
 
-/// Bounded, zero-allocation driver snapshot of one per-axis position inhibit latch.
+/// Per-adapter scheduled all-axis feedback round accounting (zero allocation).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FeedbackRoundStats {
+    pub rounds_complete: u64,
+    pub rounds_failed: u64,
+    pub last_failure_at: Option<Instant>,
+}
+
+/// Bounded, zero-allocation driver snapshot of one position inhibit latch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AxisPositionInhibit {
     pub joint: u8,
@@ -323,6 +331,19 @@ pub trait RtDriverExt {
     /// Copies evidence for the axes that fit in the caller's buffer.
     /// This method performs no I/O and does not allocate.
     fn torque_evidence_into(&self, out: &mut [TorqueEvidence]) -> usize;
+
+    /// Scheduled all-axis feedback round accounting snapshot (zero allocation).
+    /// Unscheduled polls and intentional subsets are neutral and do not update this.
+    fn feedback_round_stats(&self) -> Option<FeedbackRoundStats> {
+        None
+    }
+
+    /// If every axis has fresh attributable torque-off evidence received strictly
+    /// after `since` (in the driver's monotonic clock domain), returns the
+    /// earliest expiry (`min_axis(at + TORQUE_FRESH)`) in the driver's clock domain.
+    fn startup_all_off_verified_since(&self, _since: Instant) -> Option<Instant> {
+        None
+    }
 
     /// Axes that meet any adapter-specific survey witness requirements for hold.
     fn startup_survey_hold_mask(&self) -> u64 {

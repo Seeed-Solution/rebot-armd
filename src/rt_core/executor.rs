@@ -628,7 +628,10 @@ fn control_thread_main_inner(
         Failed(startup::StartupFailure),
         TimedOut,
         CancelledSilent,
-        StartupHold(u64),
+        StartupHold {
+            hold_mask: u64,
+            torque_unproven: bool,
+        },
     }
 
     // Complete ALL driver preflight, executor routing, driver RT mode handoff, and private
@@ -745,7 +748,10 @@ fn control_thread_main_inner(
             Commissioning::TimedOut => return StartupStepOutcome::TimedOut,
             Commissioning::Classified(survey) => match survey.state {
                 StartState::Energized | StartState::Contradictory => {
-                    return StartupStepOutcome::StartupHold(survey.hold_mask);
+                    return StartupStepOutcome::StartupHold {
+                        hold_mask: survey.hold_mask,
+                        torque_unproven: survey.incomplete_evidence,
+                    };
                 }
                 StartState::Disarmed => {
                     start_state::report_off_rest(core, &startup_gate.startup_status());
@@ -908,10 +914,16 @@ fn control_thread_main_inner(
             mark_control_exited(&exited, &control_exited_cv, &hub);
             return;
         }
-        Ok(StartupStepOutcome::StartupHold(mask)) => {
+        Ok(StartupStepOutcome::StartupHold {
+            hold_mask: mask,
+            torque_unproven,
+        }) => {
             let reason = super::safe_hold::SafeHoldReason::StartupEnergized;
             let buffers = safe_hold_bufs_slot.as_mut().expect("SAFE-HOLD buffers initialized");
             buffers.restrict_startup_hold(&lifecycle.safe_hold, mask);
+            if torque_unproven {
+                lifecycle.safe_hold.mark_torque_unproven();
+            }
             estop_state.latch_safe_hold_entry();
             internal_fault_lane.latch_control_safe_hold_fence();
             lifecycle.safe_hold.mark_active(reason);

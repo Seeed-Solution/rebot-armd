@@ -64,6 +64,7 @@ pub(super) struct Survey {
     pub state: StartState,
     pub hold_mask: u64,
     pub fault: Option<(usize, u8)>,
+    pub incomplete_evidence: bool,
     partial: bool,
     /// Every axis proved torque off, but at least one reported motion (for example a
     /// joint still drooping under gravity after a torque-off park).
@@ -78,6 +79,7 @@ fn classify(axes: &[AxisProbe], report: ProbeReport, unqualified: bool) -> Surve
         state: StartState::Contradictory,
         hold_mask: 0,
         fault: None,
+        incomplete_evidence: false,
         partial: false,
         settling: false,
         unanswered: 0,
@@ -128,6 +130,8 @@ fn classify(axes: &[AxisProbe], report: ProbeReport, unqualified: bool) -> Surve
     {
         survey.unanswered = report.unanswered;
     }
+    survey.incomplete_evidence =
+        !report.complete || report.failure.is_some() || answered != axes.len() || unknown != 0;
     if !report.complete || report.failure.is_some() {
         // Failed proof cannot license output, even if some slots were written.
         survey.hold_mask = 0;

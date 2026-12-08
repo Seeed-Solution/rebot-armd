@@ -34,7 +34,7 @@ const MAX_RX: u16 = 64;
 const UNIT: Duration = Duration::from_micros(3500);
 pub(super) const STALL: Duration = Duration::from_millis(100);
 const TORQUE_POLL: Duration = Duration::from_millis(40);
-pub(super) const SCHEDULED_TORQUE_POLL: Duration = Duration::from_millis(80);
+pub(super) const SCHEDULED_TORQUE_POLL: Duration = Duration::from_millis(60);
 const TORQUE_FRESH: Duration = Duration::from_millis(100);
 const FIRST_PROOF_WINDOW: Duration = Duration::from_millis(40);
 const TORQUE_WINDOW: Duration = Duration::from_millis(500);
@@ -124,6 +124,7 @@ pub(in crate::driver::bus_servo) struct FeetechRt {
     pub(super) output_lease: Option<u64>,
     pub(in crate::driver::bus_servo) target_sent: u64,
     pub(in crate::driver::bus_servo) safe_hold_release_affected: u64,
+    pub(super) feedback_rounds: crate::driver::rt_contract::FeedbackRoundStats,
     pub(super) last_goal_steps: [Option<u16>; MAX_DOF],
     motion_wait_since: Option<Instant>,
     hold_wait_since: Option<Instant>,
@@ -173,6 +174,7 @@ impl FeetechRt {
             output_lease: None,
             target_sent: 0,
             safe_hold_release_affected: 0,
+            feedback_rounds: crate::driver::rt_contract::FeedbackRoundStats::default(),
             last_goal_steps: [None; MAX_DOF],
             motion_wait_since: None,
             hold_wait_since: None,

@@ -606,6 +606,8 @@ pub struct OwnerStatusResponse {
     pub safe_hold_release: Option<&'static str>,
     pub hold_unconfirmed: bool,
     pub bus_loss_latched: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub torque_unproven: bool,
     pub thermal_state: &'static str,
     pub unheld_axis_mask: u64,
     pub hung_worker: bool,
@@ -687,6 +689,7 @@ pub async fn get_owner_status(
         hold_unconfirmed: writer_hung || hold.holding_unconfirmed()
             || starting_writer.as_ref().is_some_and(|progress| progress.hold_unconfirmed()),
         bus_loss_latched: hold.bus_loss_latched(),
+        torque_unproven: hold.torque_unproven(),
         thermal_state: if hold.thermal_disable_confirmed() {
             "disable_confirmed"
         } else if hold.thermal_tripped() {
