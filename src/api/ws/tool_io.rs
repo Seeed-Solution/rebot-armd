@@ -223,6 +223,32 @@ fn handle_tool_io_ws<'a>(ctx: CommandAsyncCtx<'a>) -> CommandAsyncFuture<'a> {
     })
 }
 
+async fn check_ws_operator_auth(
+    ctx: &CommandAsyncCtx<'_>,
+    req_id: &Value,
+    epoch_id: u64,
+    default_path: &'static str,
+) -> Result<(), Value> {
+    if let crate::rt_core::requests::lease::OwnerAuthPolicy::Operator(label) = ctx.auth_policy {
+        let owner_auth_enforced = ctx
+            .supervisor
+            .published_config()
+            .await
+            .map_or(true, |c| c.operator_auth_enforced);
+        if !ctx
+            .operator
+            .is_valid_at(std::time::Instant::now(), owner_auth_enforced)
+        {
+            return Err(super::lease::format_command_reject_api(
+                req_id,
+                crate::api::rest::ApiError::operator_required(label.unwrap_or(default_path)),
+                epoch_id,
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn handle_tool_io_release_ws<'a>(ctx: CommandAsyncCtx<'a>) -> CommandAsyncFuture<'a> {
     Box::pin(async move {
         let req_id = match check_request_id(ctx.value, ctx.last_ordinary_request) {
@@ -230,6 +256,11 @@ fn handle_tool_io_release_ws<'a>(ctx: CommandAsyncCtx<'a>) -> CommandAsyncFuture
             Err(rej) => return rej,
         };
         let epoch_id = super::lease::current_reject_epoch(ctx.supervisor).await;
+        if let Err(rej) =
+            check_ws_operator_auth(&ctx, &req_id, epoch_id, PATH_TOOL_IO_RELEASE).await
+        {
+            return rej;
+        }
 
         let Some(rt) = ctx.supervisor.tool_io() else {
             return reject_json(

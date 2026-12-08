@@ -10,8 +10,11 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use serde_json::Value;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
 use tokio::sync::watch;
+use tokio_tungstenite::{connect_async, tungstenite::Message as WsMessage};
 use tower::ServiceExt;
 
 use armd::tool_io::{
@@ -439,4 +442,108 @@ fn v1_tool_config_digest_matches_origin_main_canonical_contract() {
     assert!(applied.damiao_gripper.is_none());
     assert!(applied.gripper_policy.is_none());
     assert!(applied.grasp.is_none());
+}
+
+async fn recv_ws_reply(
+    ws: &mut (impl StreamExt<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>> + Unpin),
+    want_types: &[&str],
+) -> Value {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(Ok(frame)) = ws.next().await {
+            if let WsMessage::Text(txt) = frame {
+                if let Ok(v) = serde_json::from_str::<Value>(txt.as_str()) {
+                    if let Some(ty) = v.get("type").and_then(Value::as_str) {
+                        if want_types.contains(&ty) {
+                            return v;
+                        }
+                    }
+                }
+            }
+        }
+        panic!("WS stream closed before receiving one of {want_types:?}");
+    })
+    .await
+    .expect("timed out waiting for WS reply")
+}
+
+#[tokio::test]
+async fn ws_tool_io_release_escape_hatch_requires_operator_auth() {
+    let sup = Arc::new(ArmSupervisor::new(suction_config()));
+    let fake = FakeSuction::new();
+    let rt = ToolIoRuntime::new(fake.clone(), ToolIoSafetyConfig::default());
+    sup.set_tool_io(rt.clone());
+    let auth = OperatorAuth::enforced("1234", 600);
+    sup.set_operator_auth_enforced(true).await;
+
+    rt.engage(EndEffectorZone::All, Some(0)).await.unwrap();
+    let _ = sup.trigger_e_stop().await;
+    rt.step_interlock(
+        ArmSafetyView {
+            e_stop_latched: true,
+            is_torqued: true,
+            ..Default::default()
+        },
+        Instant::now(),
+    )
+    .await;
+
+    let app = create_router(sup.clone(), auth.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (mut ws, _) = connect_async(format!("ws://{addr}/api/v1/ws")).await.unwrap();
+
+    // Unauthenticated WS client MUST be refused with 403 OPERATOR_REQUIRED (matching REST).
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "command",
+            "request_id": 1,
+            "path": "/api/v1/tool/io/release",
+            "body": {"zone": "all", "vent_ms": 800}
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let rej = recv_ws_reply(&mut ws, &["command_ack", "command_reject"]).await;
+    assert_eq!(rej["type"], "command_reject", "unauthenticated release must be rejected: {rej}");
+    assert_eq!(rej["status"], 403, "expected 403 status: {rej}");
+    assert_eq!(rej["code"], "OPERATOR_REQUIRED", "expected OPERATOR_REQUIRED: {rej}");
+    assert_eq!(fake.calls(), vec!["engage:All:Some(0)"]);
+
+    // Authenticate WS session as operator, then retry -> must succeed.
+    let (token, _) = auth.unlock("1234").unwrap();
+    ws.send(WsMessage::Text(
+        json!({"type": "auth", "token": token}).to_string().into(),
+    ))
+    .await
+    .unwrap();
+    let auth_ack = recv_ws_reply(&mut ws, &["auth_ack"]).await;
+    assert_eq!(auth_ack["role"], "operator", "expected operator role: {auth_ack}");
+
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "command",
+            "request_id": 2,
+            "path": "/api/v1/tool/io/release",
+            "body": {"zone": "all", "vent_ms": 800}
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let ack = recv_ws_reply(&mut ws, &["command_ack", "command_reject"]).await;
+    assert_eq!(ack["type"], "command_ack", "operator release must succeed: {ack}");
+    assert_eq!(ack["ok"], true);
+    assert_eq!(
+        fake.calls(),
+        vec!["engage:All:Some(0)", "release:All:Some(800)"]
+    );
+
+    server.abort();
 }
