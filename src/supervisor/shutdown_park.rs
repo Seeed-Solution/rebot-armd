@@ -326,6 +326,16 @@ impl SupervisorInner {
     /// Actively probe causal hardware disarm proof within `deadline` using ONLY read-only
     /// driver status polls (`0xCC` on Damiao; never enables or disables motors).
     pub(crate) fn probe_driver_disarmed_until(&mut self, deadline: Instant) -> bool {
+        self.probe_driver_disarmed_with_live_deadline(deadline, &|| deadline)
+    }
+
+    /// Actively probe causal hardware disarm proof while re-checking `live_deadline` dynamically
+    /// so concurrent `ProcessExit` or tighter teardown deadlines cut the probe short immediately.
+    pub(crate) fn probe_driver_disarmed_with_live_deadline(
+        &mut self,
+        deadline: Instant,
+        live_deadline: &dyn Fn() -> Instant,
+    ) -> bool {
         if self.driver.is_none() {
             return true;
         }
@@ -337,7 +347,9 @@ impl SupervisorInner {
         };
         matches!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                slot.try_with_mut(|drv| drv.probe_hardware_disarmed_until(deadline))
+                slot.try_with_mut(|drv| {
+                    drv.probe_hardware_disarmed_with_live_deadline(deadline, live_deadline)
+                })
             })),
             Ok(Ok(true))
         )

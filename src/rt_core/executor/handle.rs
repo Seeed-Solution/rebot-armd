@@ -1304,7 +1304,13 @@ impl RtExecutorHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-            .unwrap_or(crate::supervisor::PanicDisableOutcome::TimedOut)
+            .unwrap_or_else(|| {
+                if self.shared.lifecycle.owner_state() == LC_OWNER_DISARMED_EXITED {
+                    crate::supervisor::PanicDisableOutcome::Confirmed
+                } else {
+                    crate::supervisor::PanicDisableOutcome::TimedOut
+                }
+            })
     }
 
     /// Requests the RT owner thread (`armd-control`) to perform one bounded hardware torque

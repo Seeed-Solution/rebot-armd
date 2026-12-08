@@ -586,7 +586,11 @@ impl RtExecutorShared {
         if is_process_exit {
             let rem = deadline.saturating_duration_since(Instant::now());
             if !rem.is_zero() {
-                let _ = self.teardown_disable.wait_outcome(rem);
+                let _ = self.teardown_disable.wait_outcome_or_disarmed_exit(
+                    rem,
+                    &self.lifecycle,
+                    &self.exited,
+                );
             }
         }
         let mut entered_safe_hold = false;

@@ -37,19 +37,27 @@ impl TeardownDisable {
         true
     }
 
-    pub(super) fn wait_outcome(&self, timeout: Duration) -> Option<crate::supervisor::PanicDisableOutcome> {
+    pub(super) fn wait_outcome_or_disarmed_exit(
+        &self,
+        timeout: Duration,
+        lifecycle: &LifecycleControl,
+        exited: &AtomicBool,
+    ) -> Option<crate::supervisor::PanicDisableOutcome> {
         let deadline = Instant::now() + timeout;
         let mut g = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
-        while g.is_none() {
+        while g.is_none()
+            && lifecycle.owner_state() != LC_OWNER_DISARMED_EXITED
+            && !exited.load(Ordering::Acquire)
+        {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 break;
             }
-            let (next, res) = self.done.wait_timeout(g, rem).unwrap_or_else(|e| e.into_inner());
+            let (next, _) = self
+                .done
+                .wait_timeout(g, rem.min(Duration::from_millis(2)))
+                .unwrap_or_else(|e| e.into_inner());
             g = next;
-            if res.timed_out() {
-                break;
-            }
         }
         g.clone()
     }
@@ -94,17 +102,73 @@ pub(crate) fn core_is_confirmed_disarmed_or_probe_until(
     core: &mut SupervisorInner,
     deadline: Instant,
 ) -> bool {
+    core_is_confirmed_disarmed_or_probe_with_live_deadline(core, deadline, &|| deadline)
+}
+
+pub(crate) fn core_is_confirmed_disarmed_or_probe_with_live_deadline(
+    core: &mut SupervisorInner,
+    deadline: Instant,
+    live_deadline: &dyn Fn() -> Instant,
+) -> bool {
     if core_is_confirmed_disarmed(core) {
         return true;
     }
     if !core.eligible_for_readonly_disarm_proof() {
         return false;
     }
-    if core.probe_driver_disarmed_until(deadline) && core_is_confirmed_disarmed(core) {
+    if core.probe_driver_disarmed_with_live_deadline(deadline, live_deadline)
+        && core_is_confirmed_disarmed(core)
+    {
         core.record_cold_boot_disarm_proof();
         return true;
     }
     false
+}
+
+/// Probes an idle/never-enabled driver read-only on writer-stall teardown after advancing the
+/// writer monitor into `Phase::DisarmProof`, cutting the probe short immediately if
+/// `ProcessExit` or a tighter teardown deadline arrives concurrently.
+pub(super) fn probe_stalled_writer_disarmed(
+    core: &mut SupervisorInner,
+    lifecycle: &LifecycleControl,
+    teardown_disable: &TeardownDisable,
+    progress: &crate::rt_core::writer_monitor::WriterProgress,
+) -> bool {
+    progress.enter(crate::rt_core::writer_monitor::Phase::DisarmProof);
+    let probe_start = Instant::now();
+    let base_window = probe_start + crate::driver::SHUTDOWN_DISARM_PROOF_WINDOW;
+    let live_deadline = || {
+        if lifecycle.current_request() == LC_REQ_PROCESS_EXIT
+            || teardown_disable.requested.load(Ordering::Acquire)
+            || lifecycle.safe_hold.process_exit_requested()
+        {
+            probe_start
+        } else {
+            lifecycle
+                .teardown_deadline()
+                .map_or(base_window, |td| base_window.min(td))
+        }
+    };
+    core_is_confirmed_disarmed_or_probe_with_live_deadline(core, base_window, &live_deadline)
+}
+
+pub(super) fn finish_disarmed_exit(
+    core_slot: &mut Option<Box<SupervisorInner>>,
+    lifecycle: &LifecycleControl,
+    mark_safe_hold_exited: bool,
+    exited: &AtomicBool,
+    control_exited_cv: &(Mutex<ControlExitState>, Condvar),
+    hub: &StateHub,
+) {
+    lifecycle.set_owner_state(LC_OWNER_DISARMED_EXITED);
+    if let Some(mut c) = core_slot.take() {
+        c.shutdown_committed = true;
+        drop(c);
+    }
+    if mark_safe_hold_exited {
+        lifecycle.safe_hold.mark_exited();
+    }
+    mark_control_exited(exited, control_exited_cv, hub);
 }
 
 /// Bounded `DisableProtective { ProcessExit }` helper reserved strictly for deliberate
