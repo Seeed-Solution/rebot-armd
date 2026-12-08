@@ -596,7 +596,7 @@ pub(super) async fn handle_executor_ws_policy(
                     crate::policy_runtime::WARMUP_INFERENCES,
                     crate::policy_runtime::WARMUP_MAX_TOTAL,
                 )
-                .map_err(ArmError::from)?;
+                .map_err(crate::policy_runtime::runner::warmup_error_to_arm_error)?;
             if is_cancelled() {
                 return Err(ArmError::Safety(SafetyError::Stopped));
             }

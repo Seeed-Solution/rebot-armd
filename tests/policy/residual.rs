@@ -949,6 +949,40 @@ async fn residual_vision_lease_loss_before_first_frame_carries_residual_enabled_
     assert_eq!(stats_slot["residual_enabled"], true, "observation policy_stats must carry residual_enabled=true: {obs}");
 }
 
+#[tokio::test]
+async fn residual_warmup_non_finite_surfaces_as_non_finite_at_ws_start() {
+    let cfg = make_6dof_config();
+    // Valid finite RMLP weights, but scale * residual overflows f32 during warmup before motion.
+    let base_rmlp = encode_rmlp_bytes(&[const_layer(6, 6, vec![0.02; 6])]).unwrap();
+    let res_rmlp = encode_rmlp_bytes(&[const_layer(6, 6, vec![1e20, 0.0, 0.0, 0.0, 0.0, 0.0])]).unwrap();
+    let manifest = valid_residual_manifest("model.rmlp", "res.rmlp", json!(1e20), json!(0.05), false);
+
+    let sandbox_dir = tempdir().unwrap();
+    let pack_dir = sandbox_dir.path().join("policies").join("warmup_nf_res");
+    fs::create_dir_all(&pack_dir).unwrap();
+    write_residual_pack(&pack_dir, "model.rmlp", &base_rmlp, "res.rmlp", &res_rmlp, &manifest);
+
+    let sup = Arc::new(ArmSupervisor::new(cfg));
+    sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
+    let _exec = sup.start_executor(ExecutorConfig::for_tests(Duration::from_millis(10))).await.expect("start executor");
+    let sandbox = Arc::new(SandboxState::new(sandbox_dir.path().to_path_buf()));
+    let addr = start_ws_server(sup, sandbox, OperatorAuth::disabled()).await;
+    let (mut ws, _) = connect_async(format!("ws://{addr}/api/v1/ws")).await.unwrap();
+    let (gen, ep) = ws_acquire_lease(&mut ws, "m2-c").await;
+
+    let rej = ws_send_cmd(&mut ws, 2, "m2-c", gen, ep, "/api/v1/action/policy/start",
+        json!({"policy_id": "warmup_nf_res", "mode": "live", "fps": 20.0})).await;
+    assert_eq!(rej["type"], "command_reject", "{rej}");
+    assert_eq!(rej["status"], 422, "{rej}");
+    assert_eq!(rej["code"], "NON_FINITE", "warmup NonFinite must surface as NON_FINITE, got: {rej}");
+
+    let obs: Value = reqwest::Client::new()
+        .get(format!("http://{addr}/api/v1/observation"))
+        .send().await.unwrap().json().await.unwrap();
+    assert!(obs["policy"].is_null(), "refused warmup must not start a policy run: {obs}");
+    assert!(obs["positions"].as_array().unwrap().iter().all(|v| v.as_f64().unwrap().abs() < 1e-6));
+}
+
 /// Deterministic generator for `tests/fixtures/policy_residual_golden.json` (mirrored by RDP-2C).
 ///
 /// Regenerate with:

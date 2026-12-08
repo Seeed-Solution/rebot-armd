@@ -685,3 +685,16 @@ impl From<PolicyError> for ArmError {
         }
     }
 }
+
+/// Map warmup inference errors to WS start rejections, surfacing runtime `NonFinite` as
+/// `NON_FINITE` (while manifest/artifact non-finite errors remain `INVALID_POLICY`).
+pub fn warmup_error_to_arm_error(err: PolicyError) -> ArmError {
+    match err {
+        PolicyError::NonFinite(msg) => ArmError::Rejected {
+            status: 422,
+            code: "NON_FINITE".into(),
+            message: PolicyError::NonFinite(msg).to_string(),
+        },
+        other => ArmError::from(other),
+    }
+}
