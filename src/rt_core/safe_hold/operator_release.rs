@@ -155,7 +155,9 @@ impl SafeHoldControl {
         let sample = self.endpoint.latest();
         let fresh_sample =
             sample.filter(|s| now.saturating_duration_since(s.at) <= s.period * 2);
-        let bus_loss_recovered = fresh_sample.is_some_and(|s| s.bus_loss_release_proven);
+        let bus_loss_recovered = fresh_sample.is_some_and(|s| {
+            s.bus_loss_off_valid_until.is_some_and(|exp| now < exp)
+        });
         if let Some(refusal) = self.operator_release_common_refusal(estop, bus_loss_recovered) {
             return Some(refusal);
         }
@@ -294,9 +296,12 @@ fn valid_rest_geometry(
 struct BusLossRecoveryProof {
     last_failed_feedback_drv_at: Option<Instant>,
     round_baseline_seqs: [u64; MAX_DOF],
+    round_baseline_poll_seq: u64,
     has_round_baseline: bool,
+    partial_round_started_at: Option<Instant>,
     consecutive_full_rounds: u8,
-    proven: bool,
+    off_valid_until_drv: Option<Instant>,
+    off_valid_until_owner: Option<Instant>,
 }
 
 impl BusLossRecoveryProof {
@@ -304,9 +309,12 @@ impl BusLossRecoveryProof {
         Self {
             last_failed_feedback_drv_at: None,
             round_baseline_seqs: [0; MAX_DOF],
+            round_baseline_poll_seq: 0,
             has_round_baseline: false,
+            partial_round_started_at: None,
             consecutive_full_rounds: 0,
-            proven: false,
+            off_valid_until_drv: None,
+            off_valid_until_owner: None,
         }
     }
 }
@@ -338,12 +346,13 @@ impl OperatorRelease {
         }
     }
 
-    pub(super) fn bus_loss_release_proven(&self) -> bool {
-        self.bus_loss_recovery.proven
+    pub(super) fn bus_loss_off_valid_until(&self) -> Option<Instant> {
+        self.bus_loss_recovery.off_valid_until_owner
     }
 
     pub(super) fn clear_bus_loss_recovery(&mut self) {
-        self.bus_loss_recovery.proven = false;
+        self.bus_loss_recovery.off_valid_until_drv = None;
+        self.bus_loss_recovery.off_valid_until_owner = None;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -351,6 +360,7 @@ impl OperatorRelease {
         &mut self,
         drv: &dyn ArmDriver,
         ctrl: &SafeHoldControl,
+        owner_now: Instant,
         all_bus_fresh: bool,
         rx_ok: bool,
         rx_exhausted: bool,
@@ -366,10 +376,14 @@ impl OperatorRelease {
                 Duration::from_millis(p.feedback_max_age_ms).min(STOPPED_DISABLE_FEEDBACK_MAX_AGE)
             });
         let has_seqs = dof > 0 && sequences.len() >= dof;
+        let round_seq = drv
+            .rt_ext()
+            .and_then(crate::driver::rt_contract::RtDriverExt::complete_feedback_round_seq);
         let round_feedback_ok = all_bus_fresh
             && rx_ok
             && !rx_exhausted
             && has_seqs
+            && round_seq.is_some()
             && drv.is_feedback_valid()
             && rx_states.len() >= dof
             && ages.len() >= dof
@@ -381,43 +395,68 @@ impl OperatorRelease {
         let drv_now = drv.clock_now();
         let tracker = &mut self.bus_loss_recovery;
 
-        if !round_feedback_ok {
+        let Some(round_seq) = round_seq.filter(|_| round_feedback_ok) else {
             tracker.consecutive_full_rounds = 0;
             tracker.last_failed_feedback_drv_at = Some(drv_now);
-            tracker.has_round_baseline = has_seqs;
-            if has_seqs {
+            tracker.partial_round_started_at = None;
+            tracker.has_round_baseline = has_seqs && round_seq.is_some();
+            if tracker.has_round_baseline {
                 tracker.round_baseline_seqs[..dof].copy_from_slice(&sequences[..dof]);
+                tracker.round_baseline_poll_seq = round_seq.unwrap_or(0);
             }
-            tracker.proven = false;
+            tracker.off_valid_until_drv = None;
+            tracker.off_valid_until_owner = None;
             return;
-        }
+        };
 
         if !tracker.has_round_baseline {
             tracker.round_baseline_seqs[..dof].copy_from_slice(&sequences[..dof]);
+            tracker.round_baseline_poll_seq = round_seq;
             tracker.has_round_baseline = true;
+            tracker.partial_round_started_at = None;
             tracker.consecutive_full_rounds = 0;
         } else {
-            let any_regressed = (0..dof).any(|j| sequences[j] < tracker.round_baseline_seqs[j]);
-            let any_skipped_round = (0..dof)
-                .any(|j| sequences[j] >= tracker.round_baseline_seqs[j].saturating_add(2))
-                && (0..dof).any(|j| sequences[j] <= tracker.round_baseline_seqs[j]);
-            if any_regressed || any_skipped_round {
+            let any_regressed = (0..dof).any(|j| sequences[j] < tracker.round_baseline_seqs[j])
+                || round_seq < tracker.round_baseline_poll_seq;
+            let poll_round_advanced = round_seq > tracker.round_baseline_poll_seq;
+            let all_axes_advanced = (0..dof).all(|j| sequences[j] > tracker.round_baseline_seqs[j]);
+            let any_axis_advanced = (0..dof).any(|j| sequences[j] > tracker.round_baseline_seqs[j]);
+
+            if any_regressed {
                 tracker.consecutive_full_rounds = 0;
                 tracker.last_failed_feedback_drv_at = Some(drv_now);
+                tracker.partial_round_started_at = None;
                 tracker.round_baseline_seqs[..dof].copy_from_slice(&sequences[..dof]);
-            } else if (0..dof).all(|j| sequences[j] > tracker.round_baseline_seqs[j]) {
+                tracker.round_baseline_poll_seq = round_seq;
+            } else if poll_round_advanced && all_axes_advanced {
                 tracker.consecutive_full_rounds =
                     tracker.consecutive_full_rounds.saturating_add(1).min(2);
                 tracker.round_baseline_seqs[..dof].copy_from_slice(&sequences[..dof]);
+                tracker.round_baseline_poll_seq = round_seq;
+                tracker.partial_round_started_at = None;
+            } else if any_axis_advanced || poll_round_advanced {
+                let started = *tracker.partial_round_started_at.get_or_insert(drv_now);
+                if drv_now.saturating_duration_since(started) > max_age {
+                    tracker.consecutive_full_rounds = 0;
+                    tracker.last_failed_feedback_drv_at = Some(drv_now);
+                    tracker.partial_round_started_at = None;
+                    tracker.round_baseline_seqs[..dof].copy_from_slice(&sequences[..dof]);
+                    tracker.round_baseline_poll_seq = round_seq;
+                }
             }
         }
 
-        tracker.proven = ctrl.bus_loss_latched()
-            && tracker.consecutive_full_rounds >= 2
-            && tracker.last_failed_feedback_drv_at.is_some_and(|since| {
+        let off_expiry_drv = if ctrl.bus_loss_latched() && tracker.consecutive_full_rounds >= 2 {
+            tracker.last_failed_feedback_drv_at.and_then(|since| {
                 drv.rt_ext()
-                    .is_some_and(|ext| ext.startup_all_off_verified_since(since))
-            });
+                    .and_then(|ext| ext.startup_all_off_verified_since(since))
+            })
+        } else {
+            None
+        };
+        tracker.off_valid_until_drv = off_expiry_drv;
+        tracker.off_valid_until_owner =
+            off_expiry_drv.map(|exp| owner_now + exp.saturating_duration_since(drv_now));
     }
 }
 
@@ -522,8 +561,11 @@ impl SafeHoldBuffers {
         // SAFETY: no submitter can change the grant while this state is Pending.
         let grant = unsafe { *ctrl.operator_release.grant.get() };
         if !estop.release_dispatching() {
+            let bus_loss_recovered = sample
+                .bus_loss_off_valid_until
+                .is_some_and(|exp| owner_now < exp);
             let refusal = ctrl
-                .operator_release_common_refusal(estop, sample.bus_loss_release_proven)
+                .operator_release_common_refusal(estop, bus_loss_recovered)
                 .or_else(|| (!grant.is_valid_at(Instant::now(), true)).then_some(AuthRequired))
                 .or_else(|| release.check_initial_rest(sample, owner_now))
                 .or_else(|| {
@@ -556,6 +598,11 @@ impl SafeHoldBuffers {
             return;
         }
         let mut permit = crate::rt_core::urgent::SafeHoldReleasePermit::new(estop, grant);
+        if ctrl.bus_loss_latched() {
+            if let Some(off_deadline) = release.bus_loss_recovery.off_valid_until_drv {
+                permit = permit.with_off_evidence_deadline(off_deadline);
+            }
+        }
         if remaining != 0 {
             let valid_for = release
                 .feedback_valid_until(sample, remaining)
@@ -599,7 +646,17 @@ impl SafeHoldBuffers {
             Err(ArmDriverError::Transport(error)) if error.is_tx_backpressure() => {}
             Err(_) if !estop.release_dispatching() => {
                 release.started_at = None;
-                ctrl.operator_release.set_status(Unavailable);
+                let status = if ctrl.bus_loss_latched()
+                    && release
+                        .bus_loss_recovery
+                        .off_valid_until_drv
+                        .is_some_and(|exp| drv.clock_now() >= exp)
+                {
+                    BusLoss
+                } else {
+                    Unavailable
+                };
+                ctrl.operator_release.set_status(status);
             }
             Err(_) => ctrl.operator_release.set_status(DisableUnconfirmed),
             _ => {}

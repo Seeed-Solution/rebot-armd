@@ -74,6 +74,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                     params.copy_from_slice(&frame.params[..8]);
                     if self.apply_decoded_position_reply(frame.id, frame.error, &params, frame.rx_at, frame.req_started_at) {
                         self.rt_check_enable_drift(axis, self.cached_raw_steps[axis], frame.req_started_at, frame.rx_at);
+                        self.rt.pose_round_mask |= 1 << axis;
                     }
                     self.motor_status[axis] |= self.rt.torque_status[axis];
                 }

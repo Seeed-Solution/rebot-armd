@@ -523,6 +523,9 @@ impl<T: Transport> FeetechArmDriver<T> {
                 return false;
             }
         }
+        if include_gripper {
+            self.rt.complete_poll_rounds = self.rt.complete_poll_rounds.wrapping_add(1);
+        }
         true
     }
 

@@ -203,6 +203,8 @@ pub struct RxFrame {
     pub target_index: Option<u8>,
     /// Open-exchange start instant (pre-syscall request start) when `attributed == true`.
     pub req_started_at: Option<Instant>,
+    /// Monotonic line exchange ID of the matching open exchange (0 if unattributed).
+    pub exchange_id: u64,
     /// True iff `attributed == true` and `rx_at >= positive_cutoff` (diagnostic/negative only).
     pub late: bool,
     /// True iff this frame matched the open exchange's single expected reply.
@@ -226,6 +228,7 @@ impl RxFrame {
             request_params_len: 0,
             target_index: None,
             req_started_at: None,
+            exchange_id: 0,
             late: false,
             attributed: false,
             surplus: false,
@@ -280,6 +283,7 @@ pub struct PumpOutcome {
 
 #[derive(Clone, Copy)]
 pub(super) struct ExchangeSpec {
+    pub exchange_id: u64, pub tx_complete_at: Instant,
     pub class: TxClass, pub kind: ExchangeKind, pub ids: [u8; 8], pub count: u8,
     pub targets: u8, pub remaining: u8, pub timely_replied: u8, pub late_replied: u8,
     pub register: Option<u8>, pub params_len: u8, pub started_at: Instant,
@@ -287,8 +291,13 @@ pub(super) struct ExchangeSpec {
 }
 
 impl ExchangeSpec {
-    pub fn from_validated(v: ValidatedExchange, started_at: Instant, positive_cutoff: Option<Instant>, expires_at: Instant, explicit_close: bool) -> Self {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_validated(
+        v: ValidatedExchange, exchange_id: u64, tx_complete_at: Instant,
+        started_at: Instant, positive_cutoff: Option<Instant>, expires_at: Instant, explicit_close: bool,
+    ) -> Self {
         Self {
+            exchange_id, tx_complete_at,
             class: v.class, kind: v.kind, ids: v.ids, count: v.count, targets: v.targets, remaining: v.targets,
             timely_replied: 0, late_replied: 0, register: v.register, params_len: v.params_len,
             started_at, positive_cutoff, expires_at, explicit_close,

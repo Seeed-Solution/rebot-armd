@@ -124,6 +124,8 @@ pub(in crate::driver::bus_servo) struct FeetechRt {
     pub(super) output_lease: Option<u64>,
     pub(in crate::driver::bus_servo) target_sent: u64,
     pub(in crate::driver::bus_servo) safe_hold_release_affected: u64,
+    pub(super) complete_poll_rounds: u64,
+    pub(super) pose_round_mask: u64,
     pub(super) last_goal_steps: [Option<u16>; MAX_DOF],
     motion_wait_since: Option<Instant>,
     hold_wait_since: Option<Instant>,
@@ -173,6 +175,8 @@ impl FeetechRt {
             output_lease: None,
             target_sent: 0,
             safe_hold_release_affected: 0,
+            complete_poll_rounds: 0,
+            pose_round_mask: 0,
             last_goal_steps: [None; MAX_DOF],
             motion_wait_since: None,
             hold_wait_since: None,
@@ -333,6 +337,10 @@ impl<T: Transport> FeetechArmDriver<T> {
         let invalid = result.as_ref().map_or(true, |out| out.saw_surplus);
         if invalid || self.line.is_quarantined() {
             self.reset_rest_evidence();
+            self.rt.pose_round_mask = 0;
+        } else if !self.line.has_exchange() && self.rt.pose_round_mask == self.axis_mask() && self.axis_mask() != 0 {
+            self.rt.complete_poll_rounds = self.rt.complete_poll_rounds.wrapping_add(1);
+            self.rt.pose_round_mask = 0;
         }
         let drained = result.as_ref().is_ok_and(|out| out.saw_empty);
         if self.rt.read_active && (invalid || (!self.line.has_exchange() && drained)) {
@@ -983,6 +991,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         let result = self.rt_query(feetech::REG_PRESENT_POSITION, 8, self.axis_mask());
         if self.line.usage().1 != before {
             self.rt.pose_owed = false;
+            self.rt.pose_round_mask = 0;
         }
         result?;
         if self.line.has_exchange() {

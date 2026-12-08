@@ -80,6 +80,10 @@ impl<T: Transport> FeetechArmDriver<T> {
             return Err(ArmDriverError::ProtocolStatic("FEETECH_NO_AXES"));
         }
         let now = self.clock_now();
+        let off_deadline = estop.off_evidence_deadline();
+        if off_deadline.is_some_and(|exp| now >= exp) {
+            return Err(ArmDriverError::ProtocolStatic("FEETECH_OFF_EVIDENCE_EXPIRED"));
+        }
         let request_expires = started_at + STOPPED_DISABLE_REQUEST_LIFETIME;
 
         if self.rt.safe_hold_release_affected != 0 {
@@ -112,8 +116,13 @@ impl<T: Transport> FeetechArmDriver<T> {
                 }
                 _ => return Ok(TorqueProgress::Pending { wake: self.clock_now() }),
             };
-            let write_deadline = rest_cutoff.min(rest_expiry);
+            let write_deadline = off_deadline.map_or(rest_cutoff.min(rest_expiry), |off| {
+                rest_cutoff.min(rest_expiry).min(off)
+            });
             if self.clock_now() >= write_deadline {
+                if off_deadline.is_some_and(|off| self.clock_now() >= off) {
+                    return Err(ArmDriverError::ProtocolStatic("FEETECH_OFF_EVIDENCE_EXPIRED"));
+                }
                 return Ok(TorqueProgress::Pending { wake: self.clock_now() });
             }
             let (packet, len) = disable_packet(&self.servo_ids, mask);
@@ -154,8 +163,13 @@ impl<T: Transport> FeetechArmDriver<T> {
                 }
                 _ => return Ok(TorqueProgress::Pending { wake: now }),
             };
-            let write_deadline = deadline.min(request_expires).min(rest_expiry);
+            let write_deadline = off_deadline.map_or(deadline.min(request_expires).min(rest_expiry), |off| {
+                deadline.min(request_expires).min(rest_expiry).min(off)
+            });
             if now >= write_deadline {
+                if off_deadline.is_some_and(|off| now >= off) {
+                    return Err(ArmDriverError::ProtocolStatic("FEETECH_OFF_EVIDENCE_EXPIRED"));
+                }
                 return Ok(TorqueProgress::Pending { wake: now });
             }
             if !self.rt_intake()? || self.line.has_exchange() {
@@ -268,21 +282,28 @@ impl<T: Transport> FeetechArmDriver<T> {
                 .all(|axis| self.rt_torque_verified(axis, TorqueReg::Off, now))
     }
 
-    pub(super) fn rt_all_off_verified_since(&self, since: Instant) -> bool {
+    pub(super) fn rt_all_off_verified_since(&self, since: Instant) -> Option<Instant> {
         let now = self.clock_now();
-        self.rt.active
-            && !self.rt.enable_dispatched
-            && !self.torque_enable_commanded
-            && !self.servo_ids.is_empty()
-            && (0..self.servo_ids.len()).all(|axis| {
-                self.rt_torque_verified(axis, TorqueReg::Off, now)
-                    && self
-                        .rt
-                        .sequence
-                        .evidence(axis)
-                        .at
-                        .is_some_and(|at| at > since)
-            })
+        if !self.rt.active
+            || self.rt.enable_dispatched
+            || self.torque_enable_commanded
+            || self.servo_ids.is_empty()
+        {
+            return None;
+        }
+        let mut earliest_expiry: Option<Instant> = None;
+        for axis in 0..self.servo_ids.len() {
+            if !self.rt_torque_verified(axis, TorqueReg::Off, now) {
+                return None;
+            }
+            let at = self.rt.sequence.evidence(axis).at?;
+            if at <= since {
+                return None;
+            }
+            let exp = at + TORQUE_FRESH;
+            earliest_expiry = Some(earliest_expiry.map_or(exp, |cur| cur.min(exp)));
+        }
+        earliest_expiry
     }
 
     fn rt_finish_safe_hold_release_disarmed(&mut self) {

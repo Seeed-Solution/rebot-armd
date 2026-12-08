@@ -60,7 +60,7 @@ pub struct TxRequest {
 
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LineTxOutcome { pub tx: Tx, pub started_at: Instant, pub overran_deadline: bool, pub overran_closure: bool, pub total_wire_bytes: usize }
+pub struct LineTxOutcome { pub tx: Tx, pub started_at: Instant, pub overran_deadline: bool, pub overran_closure: bool, pub total_wire_bytes: usize, pub exchange_id: u64 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct PumpBudget { pub max_probes: u16, pub deadline: Instant, pub allow_bounded_wait: bool }

@@ -750,7 +750,7 @@ fn control_thread_main_inner(
                 StartState::Energized | StartState::Contradictory => {
                     return StartupStepOutcome::StartupHold {
                         hold_mask: survey.hold_mask,
-                        torque_unproven: survey.state == StartState::Contradictory,
+                        torque_unproven: survey.incomplete_evidence,
                     };
                 }
                 StartState::Disarmed => {

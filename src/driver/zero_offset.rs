@@ -873,10 +873,16 @@ impl rt_contract::RtDriverExt for ZeroOffsetDriver {
         self.inner.rt_ext().expect("RT adapter").torque_evidence_into(out)
     }
 
-    fn startup_all_off_verified_since(&self, since: Instant) -> bool {
+    fn complete_feedback_round_seq(&self) -> Option<u64> {
         self.inner
             .rt_ext()
-            .is_some_and(|rt| rt.startup_all_off_verified_since(since))
+            .and_then(rt_contract::RtDriverExt::complete_feedback_round_seq)
+    }
+
+    fn startup_all_off_verified_since(&self, since: Instant) -> Option<Instant> {
+        self.inner
+            .rt_ext()
+            .and_then(|rt| rt.startup_all_off_verified_since(since))
     }
 
     fn startup_survey_hold_mask(&self) -> u64 {

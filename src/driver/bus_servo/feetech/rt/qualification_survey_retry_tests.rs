@@ -270,6 +270,38 @@ async fn feetech_survey_persistent_motion_enters_safe_hold() {
     assert_eq!(status.start_state, "contradictory");
     assert_eq!(status.safe_hold_state, "active");
     assert_eq!(status.safe_hold_reason, Some("startup_energized"));
+    assert!(
+        !status.torque_unproven,
+        "persistent motion with all axes proven OFF must not set torque_unproven"
+    );
+}
+
+/// I3: First reply delayed into the retry guard/window while retry's own reply is dropped ->
+/// must NOT be misattributed as a valid reply (axis stays unproven / SAFE-HOLD path, no OFF credit).
+#[test]
+fn feetech_survey_late_first_reply_in_retry_window_is_rejected_without_off_credit() {
+    let mut driver = qualified([2048; 6], [0; 6]);
+    {
+        let bus = driver.line.transport_mut();
+        // Simulate 500 us TX wire time so tx_complete_at > started_at.
+        bus.tx_wire_delay = Duration::from_micros(500);
+        // First REG_TORQUE_ENABLE read for servo 3 (at t=0) is delayed 10ms (arrives
+        // during the 15ms guard interval [3ms, 18ms] before retry), while the retry's
+        // own reply is dropped.
+        bus.delay_read_once = Some((3, feetech::REG_TORQUE_ENABLE, Duration::from_millis(10)));
+        bus.drop_read_fn = Some(Box::new(|id, reg, count| {
+            id == 3 && reg == feetech::REG_TORQUE_ENABLE && count == 2
+        }));
+    }
+    let mut axes = [AxisProbe::Unknown; 6];
+    let report = driver.startup_probe(driver.clock_now() + SURVEY_BUDGET, &mut axes);
+    assert!(!report.complete && report.failure.is_some(), "{report:?}");
+    assert!(
+        matches!(axes[2], AxisProbe::Unknown),
+        "late first reply must not grant OFF credit on retry: {:?}",
+        axes[2]
+    );
+    assert!(driver.transport().writes.is_empty());
 }
 
 /// Executor level: once detached SAFE-HOLD is entered, later all-Disabled samples

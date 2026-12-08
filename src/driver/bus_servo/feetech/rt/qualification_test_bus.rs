@@ -27,6 +27,7 @@ pub(super) struct QualificationBus {
     pub mode: Vec<u8>,
     pub reply_delay: Duration,
     pub reply_latency: Option<Duration>,
+    pub tx_wire_delay: Duration,
     pub short_goal_write: bool,
     pub torque_after_short_write: Option<Vec<u8>>,
     pub rx: Vec<u8>,
@@ -39,6 +40,7 @@ pub(super) struct QualificationBus {
     pub read_counts: HashMap<(u8, u8), usize>,
     pub truncate_read_once: Option<(u8, u8)>,
     pub late_read_once: Option<(u8, u8, Duration)>,
+    pub delay_read_once: Option<(u8, u8, Duration)>,
     pending_read_delay: Option<Duration>,
     pub delay_next_range_reply: Option<Duration>,
     pub delayed_reply: Option<(Instant, Vec<u8>)>,
@@ -75,6 +77,7 @@ impl QualificationBus {
             mode: mode.to_vec(),
             reply_delay: Duration::ZERO,
             reply_latency: None,
+            tx_wire_delay: Duration::ZERO,
             short_goal_write: false,
             torque_after_short_write: None,
             rx: Vec::new(),
@@ -86,6 +89,7 @@ impl QualificationBus {
             read_counts: HashMap::new(),
             truncate_read_once: None,
             late_read_once: None,
+            delay_read_once: None,
             pending_read_delay: None,
             delay_next_range_reply: None,
             delayed_reply: None,
@@ -171,6 +175,13 @@ impl QualificationBus {
                 self.pending_read_delay = Some(delay);
             }
         }
+        if let Some((delay_id, delay_reg, delay)) = self.delay_read_once {
+            if delay_id == id && delay_reg == register {
+                self.delay_read_once = None;
+                self.delayed_reply = Some((self.clock.now() + delay, self.rx.split_off(start)));
+                return;
+            }
+        }
         if register == feetech::REG_MIN_ANGLE_LIMIT_L {
             self.last_range_reply.clear();
             self.last_range_reply.extend_from_slice(&self.rx[start..]);
@@ -220,6 +231,7 @@ impl Transport for QualificationBus {
         if !check() {
             return Err(BoundedIoError::Fenced);
         }
+        self.clock.advance(self.tx_wire_delay);
         if matches!(packet[4], feetech::INST_SYNC_WRITE | feetech::INST_WRITE) {
             if matches!(
                 packet[5],
@@ -319,6 +331,7 @@ impl Transport for QualificationBus {
         if !check() {
             return Err(BoundedIoError::Fenced);
         }
+        self.clock.advance(self.tx_wire_delay);
         if self.rx.is_empty() {
             if let Some((at, _)) = &self.delayed_reply {
                 if *at < deadline {

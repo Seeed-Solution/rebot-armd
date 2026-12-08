@@ -378,7 +378,18 @@ impl<T: Transport> FeetechArmDriver<T> {
                     return None;
                 }
                 *extra_exchanges += 1;
-                self.clock_pause(SHAPE_REUSE_GUARD);
+                let guard_until = self.clock_now() + SHAPE_REUSE_GUARD;
+                let clock = self.clock.clone();
+                self.line.drain_discard_rx_until(guard_until, &mut |d| {
+                    if let Some(c) = &clock {
+                        c.sleep(d);
+                    } else {
+                        std::thread::sleep(d);
+                    }
+                });
+                if self.line.is_quarantined() {
+                    return None;
+                }
                 match self.qualification_read(id, register, len, class, deadline, report) {
                     QualificationRead::Frame(frame) => Some(frame),
                     QualificationRead::CleanAllMissing | QualificationRead::Failed => None,
@@ -464,7 +475,10 @@ impl<T: Transport> FeetechArmDriver<T> {
                 &fence,
                 &sources,
             );
-            if !matches!(tx.tx, Tx::Proven { .. }) || tx.overran_closure {
+            let Tx::Proven { at: tx_complete_at } = tx.tx else {
+                return QualificationRead::Failed;
+            };
+            if tx.overran_closure || tx.exchange_id == 0 {
                 return QualificationRead::Failed;
             }
             let status = self.line.pump_bounded(
@@ -486,14 +500,25 @@ impl<T: Transport> FeetechArmDriver<T> {
                 ClosureOutcome::CleanComplete => {}
                 _ => return QualificationRead::Failed,
             }
-            let Some(matching) = frames.as_slice().iter().copied().find(|frame| {
-                frame.attributed
+            let mut matching: Option<RxFrame> = None;
+            for &frame in frames.as_slice() {
+                if frame.attributed
                     && !frame.late
+                    && frame.exchange_id == tx.exchange_id
+                    && frame.rx_at >= tx_complete_at
                     && frame.id == id
                     && frame.request_register == Some(register)
                     && frame.req_started_at == Some(tx.started_at)
                     && frame.params_len == len
-            }) else {
+                {
+                    if matching.is_some() {
+                        // Ambiguous attribution: fail closed.
+                        return QualificationRead::Failed;
+                    }
+                    matching = Some(frame);
+                }
+            }
+            let Some(matching) = matching else {
                 return QualificationRead::Failed;
             };
             if matching.error != 0 {

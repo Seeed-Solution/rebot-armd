@@ -132,3 +132,48 @@ async fn feetech_recovered_bus_all_off_away_from_rest_refuses_off_rest_with_zero
     assert_eq!(writes.load(Ordering::Acquire), 0);
     assert!(!dropped.load(Ordering::Acquire));
 }
+
+/// N2: HTTP-level test of POST /api/v1/safety/safe_hold_release for recovered all-OFF case
+/// (token extraction + 204 mapping).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn feetech_recovered_bus_all_off_startup_safe_hold_releases_via_http_router_204() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    let (mut bus, writes, dropped) = resting_wall_bus();
+    bus.drop_read_fn = Some(Box::new(|id, reg, count| {
+        id == 6 && reg == feetech::REG_TORQUE_ENABLE && count <= 8
+    }));
+    let (supervisor, started) = start_drooped(bus).await;
+    assert!(started.is_err());
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        let status = crate::api::rest::get_owner_status(State(Arc::clone(&supervisor)))
+            .await
+            .0;
+        if status.bus_loss_latched && status.safe_hold_release == Some("available") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let auth = crate::auth::OperatorAuth::enforced("123456", 30);
+    let (token, _) = auth.unlock("123456").unwrap();
+    let router = crate::api::create_router_with_auth(Arc::clone(&supervisor), auth);
+    let req = Request::post("/api/v1/safety/safe_hold_release")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = tokio::time::timeout(Duration::from_secs(3), router.oneshot(req))
+        .await
+        .expect("POST /api/v1/safety/safe_hold_release timed out")
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert_eq!(writes.load(Ordering::Acquire), 1);
+    assert!(dropped.load(Ordering::Acquire));
+    let ctrl = supervisor.active_safe_hold_control();
+    assert!(ctrl.bus_loss_latched(), "bus_loss_latched fault history retained");
+    assert!(!ctrl.process_exit_requested(), "no ProcessExit");
+}

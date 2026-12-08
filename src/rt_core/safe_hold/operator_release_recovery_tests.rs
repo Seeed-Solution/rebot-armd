@@ -25,6 +25,7 @@ fn startup_all_off_bus_loss_fixture() -> (
 
 fn advance_all_axes(driver: &mut ReleaseDriver, step: Duration) {
     driver.now += step;
+    driver.poll_round_seq += 1;
     for seq in &mut driver.seqs[..7] {
         *seq += 1;
     }
@@ -259,4 +260,59 @@ fn recovered_bus_all_off_dispatches_zero_alloc_confirms_and_retains_fault_histor
     assert!(control.operator_release_confirmed());
     assert!(control.bus_loss_latched(), "fault history retained");
     assert!(!control.process_exit_requested(), "no ProcessExit");
+}
+
+#[test]
+fn recovered_bus_alternating_single_axis_advances_never_reach_available() {
+    use OperatorReleaseStatus::BusLoss;
+
+    let (mut buffers, control, estop, mut driver, _auth, _grant) =
+        startup_all_off_bus_loss_fixture();
+    driver.bus_ok = true;
+    // Alternating partial advances: even axes on odd ticks, odd axes on even ticks.
+    // Baseline [0,0,...] -> [1,0,...] -> [1,1,...] -> [2,1,...] -> [2,2,...]
+    // without a complete full-arm poll round.
+    for round in 0..4 {
+        driver.now += Duration::from_millis(20);
+        for axis in (round % 2..7).step_by(2) {
+            driver.seqs[axis] += 1;
+        }
+        driver.torque_off_verified_at = Some(driver.now);
+        tick(&mut buffers, &control, &mut driver);
+        assert!(
+            control.operator_release_refusal(&estop, driver.now) == Some(BusLoss),
+            "partial alternating round {round} must never make release available"
+        );
+    }
+    assert_eq!(driver.submissions, 0);
+}
+
+#[test]
+fn recovered_bus_off_evidence_expiring_between_permit_and_send_refuses_with_zero_writes() {
+    use OperatorReleaseStatus::BusLoss;
+
+    let (mut buffers, control, estop, mut driver, _auth, grant) =
+        startup_all_off_bus_loss_fixture();
+    driver.bus_ok = true;
+    advance_all_axes(&mut driver, Duration::from_millis(20));
+    tick(&mut buffers, &control, &mut driver);
+    advance_all_axes(&mut driver, Duration::from_millis(20));
+    // OFF evidence valid for 100ms from driver.now (expires at now + 100ms).
+    driver.torque_off_verified_at = Some(driver.now);
+    tick(&mut buffers, &control, &mut driver);
+    assert!(control.operator_release_refusal(&estop, driver.now).is_none());
+
+    // Advance 90ms (still valid at permit creation: 90ms < 100ms), but advance 20ms
+    // right before send inside begin_safe_hold_release (110ms > 100ms) -> send fence must refuse.
+    advance_all_axes(&mut driver, Duration::from_millis(90));
+    driver.advance_on_begin_release = Some(Duration::from_millis(20));
+    let submitter = control.try_lock_operator_release().unwrap();
+    control.submit_operator_release(grant, &submitter);
+    tick(&mut buffers, &control, &mut driver);
+    assert!(
+        control.operator_release_status() == BusLoss,
+        "expired OFF evidence at send must refuse with BusLoss"
+    );
+    assert_eq!(driver.submissions, 0, "must not dispatch when OFF evidence expired");
+    assert!(!estop.release_dispatching());
 }

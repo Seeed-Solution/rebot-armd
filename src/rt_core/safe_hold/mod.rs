@@ -967,6 +967,7 @@ impl SafeHoldBuffers {
             self.operator_release.observe_bus_loss_recovery(
                 drv,
                 ctrl,
+                captured_at,
                 all_bus_fresh,
                 rx_ok,
                 ledger.rx_exhausted(),

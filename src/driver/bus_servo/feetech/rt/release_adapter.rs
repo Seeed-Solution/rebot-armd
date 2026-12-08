@@ -312,7 +312,11 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
         count
     }
 
-    fn startup_all_off_verified_since(&self, since: Instant) -> bool {
+    fn complete_feedback_round_seq(&self) -> Option<u64> {
+        Some(self.rt.complete_poll_rounds)
+    }
+
+    fn startup_all_off_verified_since(&self, since: Instant) -> Option<Instant> {
         self.rt_all_off_verified_since(since)
     }
 
