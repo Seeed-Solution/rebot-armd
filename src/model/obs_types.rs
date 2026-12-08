@@ -298,9 +298,11 @@ pub struct PolicyObservation {
     /// Inline (no allocation or free when the tick sets or clears it).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_reason: Option<HolderLabel>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub residual_enabled: bool,
 }
 
-crate::fieldwise_clone!(PolicyObservation { active, action_id, policy_id, artifact_digest, backend, mode, steps, last_input_age_ms, last_vision_age_ms, vision_frame_id, last_shadow_target, stop_reason });
+crate::fieldwise_clone!(PolicyObservation { active, action_id, policy_id, artifact_digest, backend, mode, steps, last_input_age_ms, last_vision_age_ms, vision_frame_id, last_shadow_target, stop_reason, residual_enabled });
 
 impl PolicyObservation {
     /// Preallocated empty `PolicyObservation` reused by `armd-control` spares (0 RT alloc/free).
@@ -318,6 +320,7 @@ impl PolicyObservation {
             vision_frame_id: None,
             last_shadow_target: None,
             stop_reason: None,
+            residual_enabled: false,
         }
     }
 }

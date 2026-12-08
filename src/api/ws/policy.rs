@@ -797,6 +797,7 @@ pub(super) async fn handle_executor_ws_policy(
                                     gate_max_speed_scale,
                                     gate_is_production_release,
                                     production_qualified_verified,
+                                    residual_enabled: prepared_policy.residual_enabled(),
                                 };
                                 let begin_res = handle
                                     .submit_policy_command_async(

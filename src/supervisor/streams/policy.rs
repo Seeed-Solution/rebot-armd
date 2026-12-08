@@ -399,6 +399,7 @@ impl SupervisorInner {
             authorization: crate::policy_runtime::PolicyAuthorization::default(),
             max_vision_age_ms: None,
             vision_stale_hold: false,
+            residual_enabled: false,
         };
         self.last_policy_obs = Some(run.to_observation(true));
         self.set_action_policy_stats(action_id, run.step_stats.report());
@@ -1208,9 +1209,14 @@ impl SupervisorInner {
     /// Set the run's period (`policy_stats.period_us`).
     pub fn set_policy_period_us(&mut self, action_id: u64, period_us: u64) {
         let Some(run) = self.policy_run.as_mut().filter(|r| r.action_id == action_id) else { return; };
-        run.step_stats.set_period_us(period_us);
-        let stats = run.step_stats.report();
+        run.step_stats.set_period_us(period_us); let stats = run.step_stats.report();
         self.set_action_policy_stats(action_id, stats);
+    }
+    pub fn set_policy_residual_enabled(&mut self, action_id: u64, enabled: bool) {
+        let Some(run) = self.policy_run.as_mut().filter(|r| r.action_id == action_id) else { return; };
+        run.residual_enabled = enabled; run.step_stats.set_residual_enabled(enabled);
+        let stats = run.step_stats.report(); self.set_action_policy_stats(action_id, stats);
+        if let Some(obs) = self.last_policy_obs.as_mut().filter(|o| o.action_id == action_id) { obs.residual_enabled = enabled; }
     }
 
     /// Record one inference of the run (see [`crate::policy_runtime::PolicyStepStats::record`])
@@ -1359,7 +1365,7 @@ impl SupervisorInner {
         run.rt_gate_binding = None;
         run.load_token = 0;
         run.cancel_slot = 0;
-        run.deadline = None;
+        run.deadline = None; run.residual_enabled = false;
         #[cfg(all(not(target_arch = "wasm32"), feature = "policy-runtime"))]
         self.policy_cancel_slots.set_active_run_token(0);
         if run.rt_owned && self.policy_run_spare.is_none() {
@@ -1397,7 +1403,7 @@ impl SupervisorInner {
         };
         let action_id = run.action_id;
         if self.rt_executor_owned {
-            let final_steps = run.steps;
+            let (final_steps, fallback_stats) = (run.steps, run.step_stats.report());
             // Only write `policy_stats` when explicitly supplied (e.g. `EndPolicy::{Finish, Fail}`);
             // leave `None` on RT-initiated termination so `StateHub` attaches the frozen runner stats.
             if let Some(stats) = final_stats {
@@ -1419,7 +1425,7 @@ impl SupervisorInner {
                 final_steps,
                 stop_reason,
                 action_state,
-                final_stats.unwrap_or_default(),
+                final_stats.unwrap_or(fallback_stats),
             );
             return;
         }

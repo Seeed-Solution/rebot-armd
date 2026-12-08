@@ -486,6 +486,7 @@ pub struct BeginPolicySpec {
     pub gate_max_speed_scale: f64,
     pub gate_is_production_release: bool,
     pub production_qualified_verified: bool,
+    pub residual_enabled: bool,
 }
 
 /// `Copy` spec for `PolicyCommand::EndPolicy`.
@@ -879,10 +880,12 @@ fn install_begin_policy_body(
     run.max_input_age_ms = spec.max_input_age_ms;
     run.step_stats = crate::policy_runtime::PolicyStepStats::default();
     run.step_stats.set_period_us(spec.period_us);
+    run.step_stats.set_residual_enabled(spec.residual_enabled);
     run.deadline = spec.deadline;
     run.authorization.bind_action(action_id);
     run.max_vision_age_ms = spec.max_vision_age_ms;
     run.vision_stale_hold = spec.vision_stale_hold;
+    run.residual_enabled = spec.residual_enabled;
 
     if this.last_policy_obs.is_none() {
         this.last_policy_obs = this.last_policy_obs_spare.take();

@@ -128,6 +128,7 @@ pub struct PolicyRun {
     /// and whether an older one holds the run (`on_stale: hold`) instead of ending it.
     pub max_vision_age_ms: Option<u64>,
     pub vision_stale_hold: bool,
+    pub residual_enabled: bool,
 }
 
 /// Output authorization generation of one policy run, shared between the run's state in the
@@ -249,6 +250,7 @@ impl PolicyRun {
             authorization,
             max_vision_age_ms: None,
             vision_stale_hold: false,
+            residual_enabled: false,
         }
     }
 
@@ -310,6 +312,7 @@ impl PolicyRun {
             }
         }
         out.stop_reason = self.stop_reason.as_deref().map(crate::model::HolderLabel::new);
+        out.residual_enabled = self.residual_enabled;
     }
 
     /// [`Self::to_observation`] into `out`, reusing its memory.
@@ -327,6 +330,7 @@ impl PolicyRun {
         out.vision_frame_id = self.vision_frame_id;
         set_opt(&mut out.last_shadow_target, self.last_shadow_target.as_ref());
         out.stop_reason = self.stop_reason.as_deref().map(crate::model::HolderLabel::new);
+        out.residual_enabled = self.residual_enabled;
     }
 
     pub fn to_observation(&self, active: bool) -> PolicyObservation {
@@ -343,6 +347,7 @@ impl PolicyRun {
             vision_frame_id: self.vision_frame_id,
             last_shadow_target: self.last_shadow_target.clone(),
             stop_reason: self.stop_reason.as_deref().map(crate::model::HolderLabel::new),
+            residual_enabled: self.residual_enabled,
         }
     }
 }
@@ -421,17 +426,31 @@ pub struct PolicyStepStats {
     overruns: u64,
     skipped: u64,
     period_us: u64,
+    residual_enabled: bool,
 }
 
 impl Default for PolicyStepStats {
     fn default() -> Self {
-        Self { ring: [0; POLICY_STATS_RING], len: 0, head: 0, steps: 0, overruns: 0, skipped: 0, period_us: 0 }
+        Self {
+            ring: [0; POLICY_STATS_RING],
+            len: 0,
+            head: 0,
+            steps: 0,
+            overruns: 0,
+            skipped: 0,
+            period_us: 0,
+            residual_enabled: false,
+        }
     }
 }
 
 impl PolicyStepStats {
     pub fn set_period_us(&mut self, period_us: u64) {
         self.period_us = period_us;
+    }
+
+    pub fn set_residual_enabled(&mut self, enabled: bool) {
+        self.residual_enabled = enabled;
     }
 
     /// One inference done. `infer_us` is the inference alone; `step_us` runs from the period
@@ -475,6 +494,7 @@ impl PolicyStepStats {
                 max: if n == 0 { 0 } else { sorted[n - 1] as u64 },
             },
             period_us: self.period_us,
+            residual_enabled: self.residual_enabled,
         }
     }
 }

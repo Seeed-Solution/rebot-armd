@@ -710,6 +710,7 @@ fn rt_policy_lifecycle_reserve_begin_step_hold_supersede_and_terminate_zero_allo
         gate_max_speed_scale: 1.0,
         gate_is_production_release: false,
         production_qualified_verified: false,
+        residual_enabled: false,
     };
     let bad_epoch_auth = Authority {
         epoch: ep + 99,
@@ -723,6 +724,7 @@ fn rt_policy_lifecycle_reserve_begin_step_hold_supersede_and_terminate_zero_allo
     let begin_2 = BeginPolicySpec {
         load_token: 2,
         admission_request_id: 1002,
+        residual_enabled: true,
         ..begin_fail
     };
 
@@ -851,6 +853,10 @@ fn rt_policy_lifecycle_reserve_begin_step_hold_supersede_and_terminate_zero_allo
                 .as_ref()
                 .and_then(|p| p.stop_reason.as_deref()),
             Some("LEASE_LOST")
+        );
+        assert_eq!(
+            after_lease_snap.obs.policy.as_ref().map(|p| p.residual_enabled),
+            Some(true)
         );
     }
 

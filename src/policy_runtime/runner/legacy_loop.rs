@@ -101,6 +101,7 @@ pub fn spawn_policy_runner(
             }
             inner.set_policy_max_input_age(action_id, max_policy_input_age_ms(clamped_fps));
             inner.set_policy_period_us(action_id, period_us_for_fps(clamped_fps));
+            inner.set_policy_residual_enabled(action_id, prepared.residual_enabled());
             let (max_vision_age_ms, hold_on_stale) = match (&video_embedding_spec, &vision_spec) {
                 (Some(emb), _) => (Some(emb.effective_staleness_ms_for_fps(clamped_fps)), emb.on_stale == VisionStalePolicy::Hold),
                 (None, Some(spec)) => (Some(spec.max_staleness_ms), spec.on_stale == VisionStalePolicy::Hold),

@@ -96,6 +96,7 @@ pub fn spawn_executor_policy_runner(params: ExecutorPolicyRunParams) -> tokio::t
         let mut client_seq: u64 = 1u64 << 60;
         let mut step_stats = PolicyStepStats::default();
         step_stats.set_period_us(period_us_for_fps(clamped_fps));
+        step_stats.set_residual_enabled(prepared.residual_enabled());
         let mut shadow_steps: u64 = 0;
 
         let video_embedding_spec = prepared.contract().video_embedding.clone();
