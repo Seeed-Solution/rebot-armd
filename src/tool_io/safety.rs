@@ -161,12 +161,23 @@ fn zone_mask(zone: EndEffectorZone) -> u32 {
     }
 }
 
+fn mask_to_zone(mask: u32) -> EndEffectorZone {
+    match mask {
+        0b01 => EndEffectorZone::Zone(1),
+        0b10 => EndEffectorZone::Zone(2),
+        _ => EndEffectorZone::All,
+    }
+}
+
 #[derive(Debug)]
 struct SafetyInner {
     mode: SafetyMode,
     /// Zones commanded ON and not explicitly released; preserved across link drops as
     /// unknown/holding so disconnects never collapse into idle or latch Released.
     commanded_mask: u32,
+    /// Zones explicitly released during the current safety episode so releasing one zone
+    /// leaves other holding zones under retention + keepalive (B6).
+    released_mask: u32,
     idle_estop_cut_sent: bool,
     /// Tracks previous `view.is_torqued` to detect the `true -> false` falling edge when an
     /// operator clicks Unload / Park while keeping the browser tab (and lease) open.
@@ -178,6 +189,7 @@ impl Default for SafetyInner {
         Self {
             mode: SafetyMode::Normal,
             commanded_mask: 0,
+            released_mask: 0,
             idle_estop_cut_sent: false,
             was_torqued: false,
         }
@@ -209,7 +221,11 @@ enum InterlockAction {
     /// Stop pump immediately (only when NOT holding on E-Stop/Fault).
     EmergencyCutIdle,
     /// Release vacuum with vent pulse and wait `vent_ms` (park settled or retention expired).
-    ReleaseAndWaitVent { vent_ms: u32, reason: &'static str },
+    ReleaseAndWaitVent {
+        zone: EndEffectorZone,
+        vent_ms: u32,
+        reason: &'static str,
+    },
 }
 
 /// Runtime owner wrapping an [`EndEffectorHandle`] together with its safety retention state.
@@ -380,6 +396,7 @@ impl ToolIoRuntime {
         {
             let mut guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
             guard.mode = SafetyMode::Normal;
+            guard.released_mask &= !mask;
             guard.idle_estop_cut_sent = false;
         }
         self.ee.set_keepalive_enabled(true);
@@ -490,20 +507,46 @@ impl ToolIoRuntime {
         zone: EndEffectorZone,
         vent_ms: Option<u32>,
     ) -> Result<(), EndEffectorError> {
-        {
-            let mut guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
-            guard.mode = SafetyMode::Released;
-            guard.commanded_mask &= !zone_mask(zone);
-        }
-        self.ee.set_keepalive_enabled(false);
+        let zmask = zone_mask(zone);
         let ms = vent_ms.unwrap_or(self.cfg.vent_ms).max(1);
-        match self.ee.release(zone, Some(ms)).await {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                warn!("Explicit suction release failed ({e}); issuing emergency_cut fallback");
-                self.ee.emergency_cut().await
+        if zone == EndEffectorZone::All {
+            {
+                let mut guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
+                guard.mode = SafetyMode::Released;
+                guard.commanded_mask = 0;
+                guard.released_mask = ALL_ZONES_MASK;
             }
+            self.ee.set_keepalive_enabled(false);
+            return match self.ee.release(EndEffectorZone::All, Some(ms)).await {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    warn!("Explicit suction release failed ({e}); issuing emergency_cut fallback");
+                    self.ee.emergency_cut().await
+                }
+            };
         }
+
+        // Single-zone escape release (B6): never fall back to whole-tool emergency_cut on failure,
+        // and only latch whole-tool Released / disable keepalive once no other zone remains holding.
+        self.ee.release(zone, Some(ms)).await?;
+        let state = self.ee.state();
+        let remaining_mask = {
+            let mut guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
+            guard.commanded_mask &= !zmask;
+            guard.released_mask |= zmask;
+            let live_mask = if state.link == EndEffectorLinkState::Ready {
+                state.actuating_mask
+            } else {
+                state.actuating_mask | guard.commanded_mask
+            };
+            let remaining = live_mask & !guard.released_mask;
+            if remaining == 0 {
+                guard.mode = SafetyMode::Released;
+            }
+            remaining
+        };
+        self.ee.set_keepalive_enabled(remaining_mask != 0);
+        Ok(())
     }
 
     /// Failure cleanup samples current safety state synchronously: the 20 Hz task may
@@ -539,7 +582,12 @@ impl ToolIoRuntime {
         if zone == EndEffectorZone::All {
             return self.release_all_and_wait_vent_locked(vent_ms).await;
         }
-        release_and_wait_vent(self.ee.as_ref(), zone, vent_ms.max(1)).await
+        let res = release_and_wait_vent(self.ee.as_ref(), zone, vent_ms.max(1)).await;
+        if res.is_ok() {
+            let mut guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
+            guard.commanded_mask &= !zone_mask(zone);
+        }
+        res
     }
 
     async fn release_all_and_wait_vent_locked(&self, vent_ms: u32) -> Result<(), EndEffectorError> {
@@ -547,6 +595,7 @@ impl ToolIoRuntime {
             let mut guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
             guard.mode = SafetyMode::Released;
             guard.commanded_mask = 0;
+            guard.released_mask = ALL_ZONES_MASK;
         }
         self.ee.set_keepalive_enabled(false);
         release_and_wait_vent(self.ee.as_ref(), EndEffectorZone::All, vent_ms.max(1)).await
@@ -577,6 +626,7 @@ impl ToolIoRuntime {
             let mut guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
             guard.mode = SafetyMode::Released;
             guard.commanded_mask = 0;
+            guard.released_mask = ALL_ZONES_MASK;
         }
         self.ee.set_keepalive_enabled(false);
         self.ee.emergency_cut().await
@@ -625,15 +675,22 @@ impl ToolIoRuntime {
     async fn apply_interlock(&self, view: ArmSafetyView, now: Instant) {
         let state = self.ee.state();
         let link_ready = state.link == EndEffectorLinkState::Ready;
-        let commanded_holding = {
+        let (commanded_mask, released_mask) = {
             let guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
-            guard.commanded_mask != 0
+            (guard.commanded_mask, guard.released_mask)
         };
-        let holding = state.is_holding_output() || (!link_ready && commanded_holding);
+        let raw_mask = if link_ready {
+            state.actuating_mask
+        } else {
+            state.actuating_mask | commanded_mask
+        };
+        let active_holding_mask = raw_mask & !released_mask;
+        let holding = active_holding_mask != 0 || (state.vacuum && released_mask == 0);
         // An acknowledged drop may still be venting. Leave its physical pulse intact,
         // including a normal release immediately followed by a safety stop.
         if !holding && state.venting_mask != 0 { return; }
-        let (action, keepalive_target) = self.evaluate_transition(view, holding, link_ready, now);
+        let (action, keepalive_target) =
+            self.evaluate_transition(view, holding, active_holding_mask, link_ready, now);
         self.ee.set_keepalive_enabled(keepalive_target);
 
         match action {
@@ -643,13 +700,14 @@ impl ToolIoRuntime {
                     warn!("Tool I/O idle E-Stop emergency_cut failed: {e}");
                 }
             }
-            InterlockAction::ReleaseAndWaitVent { vent_ms, reason } => {
-                info!("Tool I/O safety interlock releasing vacuum ({reason}, vent={vent_ms} ms)");
+            InterlockAction::ReleaseAndWaitVent { zone, vent_ms, reason } => {
+                info!("Tool I/O safety interlock releasing vacuum ({reason}, zone={zone:?}, vent={vent_ms} ms)");
                 {
                     let mut guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
                     guard.commanded_mask = 0;
+                    guard.released_mask = ALL_ZONES_MASK;
                 }
-                if let Err(e) = release_and_wait_vent(self.ee.as_ref(), EndEffectorZone::All, vent_ms).await {
+                if let Err(e) = release_and_wait_vent(self.ee.as_ref(), zone, vent_ms).await {
                     warn!("Tool I/O safety release failed ({reason}: {e}); falling back to emergency_cut");
                     let _ = self.ee.emergency_cut().await;
                 }
@@ -661,12 +719,14 @@ impl ToolIoRuntime {
         &self,
         view: ArmSafetyView,
         holding: bool,
+        active_holding_mask: u32,
         link_ready: bool,
         now: Instant,
     ) -> (InterlockAction, bool) {
         let mut guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
         let prev_torqued = guard.was_torqued;
         guard.was_torqued = view.is_torqued;
+        let release_zone = mask_to_zone(active_holding_mask);
 
         if view.is_estop_or_fault() {
             // Released already guarantees pump-off (or a pending release). Do not close
@@ -697,6 +757,7 @@ impl ToolIoRuntime {
                         guard.mode = SafetyMode::Released;
                         (
                             InterlockAction::ReleaseAndWaitVent {
+                                zone: release_zone,
                                 vent_ms: self.cfg.vent_ms,
                                 reason: "estop_bounded_retention_expired",
                             },
@@ -732,13 +793,21 @@ impl ToolIoRuntime {
                     let reason = if view.lease_active { "unload_disarmed_release" } else { "park_disarmed_release" };
                     if view.at_rest {
                         guard.mode = SafetyMode::Released;
-                        return (InterlockAction::ReleaseAndWaitVent { vent_ms: self.cfg.vent_ms, reason }, false);
+                        return (
+                            InterlockAction::ReleaseAndWaitVent {
+                                zone: release_zone,
+                                vent_ms: self.cfg.vent_ms,
+                                reason,
+                            },
+                            false,
+                        );
                     }
                     return match guard.mode {
                         SafetyMode::EStopRetention { deadline } if now >= deadline => {
                             guard.mode = SafetyMode::Released;
                             (
                                 InterlockAction::ReleaseAndWaitVent {
+                                    zone: release_zone,
                                     vent_ms: self.cfg.vent_ms,
                                     reason: "disarmed_off_rest_retention_expired",
                                 },
@@ -761,6 +830,9 @@ impl ToolIoRuntime {
             if view.lease_active {
                 if !holding || guard.mode != SafetyMode::Released {
                     guard.mode = SafetyMode::Normal;
+                    if !holding {
+                        guard.released_mask = 0;
+                    }
                 }
                 return (InterlockAction::None, guard.mode != SafetyMode::Released);
             }
@@ -768,6 +840,7 @@ impl ToolIoRuntime {
             // No active lease (browser closed / lease timeout / watchdog_park / unload).
             if !holding {
                 guard.mode = SafetyMode::Normal;
+                guard.released_mask = 0;
                 return (InterlockAction::None, true);
             }
 
@@ -784,6 +857,7 @@ impl ToolIoRuntime {
                         guard.mode = SafetyMode::Released;
                         (
                             InterlockAction::ReleaseAndWaitVent {
+                                zone: release_zone,
                                 vent_ms: self.cfg.vent_ms,
                                 reason: "park_retention_max_expired",
                             },
@@ -815,6 +889,7 @@ mod tests {
     struct MockEndEffector {
         state_tx: watch::Sender<EndEffectorIoState>,
         keepalive: AtomicBool,
+        fail_next_release: AtomicBool,
         calls: Mutex<Vec<String>>,
     }
 
@@ -830,6 +905,7 @@ mod tests {
             Arc::new(Self {
                 state_tx,
                 keepalive: AtomicBool::new(true),
+                fail_next_release: AtomicBool::new(false),
                 calls: Mutex::new(Vec::new()),
             })
         }
@@ -859,9 +935,11 @@ mod tests {
         ) -> BoxFuture<'_, Result<(), EndEffectorError>> {
             Box::pin(async move {
                 self.calls.lock().unwrap().push(format!("engage:{zone:?}:{hold_ms:?}"));
+                let mask = zone_mask(zone);
                 self.state_tx.send_modify(|s| {
-                    s.vacuum = true;
-                    s.actuating_mask = 0b11;
+                    s.actuating_mask |= mask;
+                    s.venting_mask &= !mask;
+                    s.vacuum = s.actuating_mask != 0;
                 });
                 Ok(())
             })
@@ -874,10 +952,14 @@ mod tests {
         ) -> BoxFuture<'_, Result<(), EndEffectorError>> {
             Box::pin(async move {
                 self.calls.lock().unwrap().push(format!("release:{zone:?}:{vent_ms:?}"));
+                if self.fail_next_release.swap(false, Ordering::AcqRel) {
+                    return Err(EndEffectorError::Transport("simulated vent failure".into()));
+                }
+                let mask = zone_mask(zone);
                 self.state_tx.send_modify(|s| {
-                    s.vacuum = false;
-                    s.actuating_mask = 0;
-                    s.venting_mask = 0b11;
+                    s.actuating_mask &= !mask;
+                    s.venting_mask |= mask;
+                    s.vacuum = s.actuating_mask != 0;
                 });
                 Ok(())
             })
@@ -1191,5 +1273,58 @@ mod tests {
         rt.step_interlock(safe_hold, t0 + Duration::from_secs(30)).await;
         assert!(!mock.keepalive());
         assert_eq!(mock.calls(), vec!["release:All:Some(10)"]);
+    }
+
+    #[tokio::test]
+    async fn single_zone_escape_release_preserves_other_zone_keepalive_and_never_cuts_both_on_failure() {
+        let mock = MockEndEffector::new(true);
+        let rt = ToolIoRuntime::new(mock.clone(), test_cfg());
+        let t0 = Instant::now();
+        let estop = ArmSafetyView {
+            e_stop_latched: true,
+            is_torqued: true,
+            ..Default::default()
+        };
+
+        // Enter E-Stop bounded retention while both zones (1 & 2) are holding.
+        rt.step_interlock(estop, t0).await;
+        assert!(rt.observation().retention_active);
+        assert!(mock.keepalive());
+
+        // 1. Failed single-zone vent of Zone 1 MUST NOT trigger a both-zone emergency_cut,
+        //    and MUST keep keepalive + retention active for Zone 2.
+        mock.fail_next_release.store(true, Ordering::Release);
+        let err = rt.explicit_release(EndEffectorZone::Zone(1), Some(800)).await;
+        assert!(err.is_err(), "failed single-zone release must return error");
+        assert_eq!(
+            mock.calls(),
+            vec!["release:Zone(1):Some(800)"],
+            "failed vent of Zone 1 must NOT trigger emergency_cut"
+        );
+        assert!(mock.keepalive(), "keepalive must stay enabled after failed Zone 1 vent");
+        assert!(rt.observation().retention_active, "retention must stay active after failed Zone 1 vent");
+
+        // 2. Successful single-zone vent of Zone 1 while Zone 2 still holds:
+        //    Zone 2 MUST keep keepalive and remain in retention across subsequent safety polls.
+        rt.explicit_release(EndEffectorZone::Zone(1), Some(800)).await.unwrap();
+        assert!(mock.keepalive(), "Zone 2 must keep keepalive after Zone 1 explicit release");
+        assert!(rt.observation().retention_active, "retention must stay active for Zone 2");
+
+        rt.step_interlock(estop, t0 + Duration::from_secs(5)).await;
+        assert!(mock.keepalive(), "Zone 2 keepalive must survive safety polls");
+        assert!(rt.observation().retention_active);
+
+        // 3. When retention expires at 30 s, only remaining Zone 2 is vented, then keepalive stops.
+        rt.step_interlock(estop, t0 + Duration::from_secs(30)).await;
+        assert!(!mock.keepalive(), "keepalive must stop once last holding zone expires");
+        assert!(!rt.observation().retention_active);
+        assert_eq!(
+            mock.calls(),
+            vec![
+                "release:Zone(1):Some(800)",
+                "release:Zone(1):Some(800)",
+                "release:Zone(2):Some(10)",
+            ]
+        );
     }
 }
