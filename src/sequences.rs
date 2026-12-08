@@ -662,7 +662,9 @@ pub async fn prepare_run_from_snapshot_with_recorder(
         sup.ensure_episodes_loaded().await?;
     }
     let idle = sup.check_recorder_idle().await;
-    prepare_run_from_snapshot_inner(snap, body, epoch, Some(idle))
+    let plan = prepare_run_from_snapshot_inner(snap, body, epoch, Some(idle))?;
+    tool_io_steps::check_attached_for_run(sup, &plan.steps)?;
+    Ok(plan)
 }
 
 fn prepare_run_from_snapshot_inner(
@@ -1042,6 +1044,7 @@ async fn begin_executor_inner(
     wire_tracker: Option<Arc<crate::rt_core::reply_router::WsWireAckTracker>>,
 ) -> Result<((u64, f64), crate::rt_core::reply_router::AckCommitGuard), ArmError> {
     use crate::rt_core::requests::actions::{ActionStamp, DEFAULT_ACTION_DEADLINE};
+    tool_io_steps::check_attached_for_run(sup, &plan.steps)?;
     if let Some((dataset, _)) = &plan.request.record {
         sup.ensure_episodes_loaded().await?;
         let st = sup.try_episode_store().await?;

@@ -140,6 +140,30 @@ pub(super) fn step_duration_s(action: ToolIoAction, vent_ms: Option<u32>) -> f64
     }
 }
 
+/// Fail closed at admission before starting an action or moving the arm when a sequence contains
+/// `Step::ToolIo` and external tool I/O is not attached / disabled in this release.
+pub(super) fn check_attached_for_run(
+    sup: &ArmSupervisor,
+    steps: &[(usize, PinnedStep)],
+) -> Result<(), crate::supervisor::ArmError> {
+    if sup.tool_io().is_none() {
+        if let Some((idx, _)) = steps
+            .iter()
+            .find(|(_, s)| matches!(s, PinnedStep::ToolIo { .. }))
+        {
+            return Err(crate::supervisor::ArmError::detailed(
+                400,
+                "UNSUPPORTED",
+                format!(
+                    "step {idx}: external tool I/O is unavailable (disabled in this release or not attached)"
+                ),
+                serde_json::json!({"step": idx}),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Fail closed before step 0 if the plan uses `Step::ToolIo` and the adapter is unattached or not ready.
 pub(super) fn check_ready_for_run(
     sup: &ArmSupervisor,

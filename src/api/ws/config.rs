@@ -185,7 +185,11 @@ fn check_pose_revision_pub(
     Ok(pub_cfg.poses.revision)
 }
 
-fn check_sequence_steps_pub(pub_cfg: &PublishedConfig, steps: &Value) -> Result<Vec<crate::sequences::Step>, ArmError> {
+fn check_sequence_steps_pub(
+    pub_cfg: &PublishedConfig,
+    steps: &Value,
+    tool_io_available: bool,
+) -> Result<Vec<crate::sequences::Step>, ArmError> {
     use crate::sequences::{GripperAction, Step, MAX_STEPS, MAX_WAIT_S};
     let invalid = |msg: String| ArmError::Rejected {
         status: 400,
@@ -239,6 +243,14 @@ fn check_sequence_steps_pub(pub_cfg: &PublishedConfig, steps: &Value) -> Result<
                     *vent_ms,
                 )
                 .map_err(bad)?;
+                if !tool_io_available {
+                    return Err(ArmError::detailed(
+                        400,
+                        "UNSUPPORTED",
+                        format!("step {i}: external tool I/O is unavailable (disabled in this release or not attached)"),
+                        json!({"step": i}),
+                    ));
+                }
             }
             Step::Wait { s } => {
                 if !s.is_finite() || !(0.0..=MAX_WAIT_S).contains(s) {
@@ -712,7 +724,11 @@ async fn prepare_config_write_off_thread(
                         .ok_or_else(|| invalid("rev must be a non-negative integer".into()))?,
                 ),
             };
-            let steps = check_sequence_steps_pub(&pub_cfg, body.get("steps").unwrap_or(&Value::Null))?;
+            let steps = check_sequence_steps_pub(
+                &pub_cfg,
+                body.get("steps").unwrap_or(&Value::Null),
+                sup.tool_io().is_some(),
+            )?;
             if let Some(id) = &id {
                 let current = pub_cfg.sequences.get(id).ok_or_else(|| ArmError::Rejected {
                     status: 404,
