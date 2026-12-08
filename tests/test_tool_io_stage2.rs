@@ -547,3 +547,243 @@ async fn ws_tool_io_release_escape_hatch_requires_operator_auth() {
 
     server.abort();
 }
+
+/// Fake suction effector that can block one command while holding `ToolIoRuntime::commands`,
+/// allowing deterministic reproduction of check-before-wait TOCTOU races.
+struct GatedSuction {
+    state_tx: watch::Sender<EndEffectorIoState>,
+    calls: Mutex<Vec<String>>,
+    gate_next: AtomicBool,
+    entered: tokio::sync::Notify,
+    proceed: tokio::sync::Notify,
+}
+
+impl GatedSuction {
+    fn new() -> Arc<Self> {
+        let mut st = EndEffectorIoState::disconnected("suction");
+        st.link = EndEffectorLinkState::Ready;
+        let (state_tx, _) = watch::channel(st);
+        Arc::new(Self {
+            state_tx,
+            calls: Mutex::new(Vec::new()),
+            gate_next: AtomicBool::new(false),
+            entered: tokio::sync::Notify::new(),
+            proceed: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn arm_gate(&self) {
+        self.gate_next.store(true, Ordering::Release);
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl EndEffectorIo for GatedSuction {
+    fn kind(&self) -> &'static str { "suction" }
+    fn state_watch(&self) -> watch::Receiver<EndEffectorIoState> { self.state_tx.subscribe() }
+    fn engage(&self, zone: EndEffectorZone, hold_ms: Option<u32>) -> BoxFuture<'_, Result<(), EndEffectorError>> {
+        Box::pin(async move {
+            if self.gate_next.swap(false, Ordering::AcqRel) {
+                self.entered.notify_one();
+                self.proceed.notified().await;
+            }
+            self.calls.lock().unwrap().push(format!("engage:{zone:?}:{hold_ms:?}"));
+            self.state_tx.send_modify(|s| {
+                s.vacuum = true;
+                s.actuating_mask = 0b11;
+            });
+            Ok(())
+        })
+    }
+    fn release(&self, zone: EndEffectorZone, vent_ms: Option<u32>) -> BoxFuture<'_, Result<(), EndEffectorError>> {
+        Box::pin(async move {
+            if self.gate_next.swap(false, Ordering::AcqRel) {
+                self.entered.notify_one();
+                self.proceed.notified().await;
+            }
+            self.calls.lock().unwrap().push(format!("release:{zone:?}:{vent_ms:?}"));
+            self.state_tx.send_modify(|s| {
+                s.vacuum = false;
+                s.actuating_mask = 0;
+                s.venting_mask = 0b11;
+            });
+            Ok(())
+        })
+    }
+    fn emergency_cut(&self) -> BoxFuture<'_, Result<(), EndEffectorError>> {
+        Box::pin(async move {
+            self.calls.lock().unwrap().push("emergency_cut".into());
+            Ok(())
+        })
+    }
+    fn takeover(&self) -> BoxFuture<'_, Result<(), EndEffectorError>> { Box::pin(async { Ok(()) }) }
+    fn set_keepalive_enabled(&self, _enabled: bool) {}
+    fn shutdown(&self) -> BoxFuture<'_, ()> { Box::pin(async {}) }
+}
+
+#[tokio::test]
+async fn tool_io_rechecks_safety_lease_and_escape_hatch_after_acquiring_command_mutex() {
+    // Part 1: WS /api/v1/tool/io engage admitted while safe, then E-Stop latches while awaiting mutex.
+    {
+        let sup = Arc::new(ArmSupervisor::new(suction_config()));
+        let gated = GatedSuction::new();
+        let rt = ToolIoRuntime::new(gated.clone(), ToolIoSafetyConfig::default());
+        sup.set_tool_io(rt.clone());
+        let app = create_router(sup.clone(), OperatorAuth::disabled());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+
+        let (mut ws, _) = connect_async(format!("ws://{addr}/api/v1/ws")).await.unwrap();
+        ws.send(WsMessage::Text(json!({"type": "acquire_lease", "client_id": "op-1"}).to_string().into()))
+            .await
+            .unwrap();
+        let granted = recv_ws_reply(&mut ws, &["lease_granted"]).await;
+        let gen = granted["generation"].as_u64().unwrap();
+
+        // Hold ToolIoRuntime::commands via an in-flight release.
+        gated.arm_gate();
+        let rt_blocker = rt.clone();
+        let blocker = tokio::spawn(async move { rt_blocker.release(EndEffectorZone::All, Some(10)).await });
+        gated.entered.notified().await;
+
+        // Send engage while arm is still safe (passes pre-wait check, blocks on commands mutex).
+        ws.send(WsMessage::Text(
+            json!({
+                "type": "command",
+                "request_id": 1,
+                "generation": gen,
+                "path": "/api/v1/tool/io",
+                "body": {"action": "engage", "zone": "all", "hold_ms": 0}
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Latch E-Stop while engage is awaiting the command mutex, then release the blocker.
+        let _ = sup.trigger_e_stop().await;
+        gated.proceed.notify_waiters();
+        blocker.await.unwrap().unwrap();
+
+        let reply = recv_ws_reply(&mut ws, &["command_ack", "command_reject"]).await;
+        assert_eq!(reply["type"], "command_reject", "engage after E-Stop during mutex wait must reject: {reply}");
+        assert_eq!(reply["code"], "ESTOP_OR_FAULT", "expected ESTOP_OR_FAULT: {reply}");
+        assert!(
+            !gated.calls().iter().any(|c| c.starts_with("engage:")),
+            "engage must NOT be sent after E-Stop: {:?}",
+            gated.calls()
+        );
+        server.abort();
+    }
+
+    // Part 2: WS /api/v1/tool/io engage admitted with lease gen G, lease lost while awaiting mutex.
+    {
+        let sup = Arc::new(ArmSupervisor::new(suction_config()));
+        let gated = GatedSuction::new();
+        let rt = ToolIoRuntime::new(gated.clone(), ToolIoSafetyConfig::default());
+        sup.set_tool_io(rt.clone());
+        let app = create_router(sup.clone(), OperatorAuth::disabled());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+
+        let (mut ws, _) = connect_async(format!("ws://{addr}/api/v1/ws")).await.unwrap();
+        ws.send(WsMessage::Text(json!({"type": "acquire_lease", "client_id": "op-2"}).to_string().into()))
+            .await
+            .unwrap();
+        let granted = recv_ws_reply(&mut ws, &["lease_granted"]).await;
+        let gen = granted["generation"].as_u64().unwrap();
+
+        gated.arm_gate();
+        let rt_blocker = rt.clone();
+        let blocker = tokio::spawn(async move { rt_blocker.release(EndEffectorZone::All, Some(10)).await });
+        gated.entered.notified().await;
+
+        ws.send(WsMessage::Text(
+            json!({
+                "type": "command",
+                "request_id": 1,
+                "generation": gen,
+                "path": "/api/v1/tool/io",
+                "body": {"action": "engage", "zone": "all", "hold_ms": 0}
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Preempt lease from another holder while engage is waiting on commands mutex.
+        {
+            let mut inner = sup.inner().write().await;
+            inner.preempt_lease("other-holder", "other-holder").unwrap();
+        }
+        gated.proceed.notify_waiters();
+        blocker.await.unwrap().unwrap();
+
+        let reply = recv_ws_reply(&mut ws, &["command_ack", "command_reject"]).await;
+        assert_eq!(reply["type"], "command_reject", "engage after lease loss during mutex wait must reject: {reply}");
+        assert_eq!(reply["code"], "LEASE_LOST", "expected LEASE_LOST: {reply}");
+        assert!(
+            !gated.calls().iter().any(|c| c.starts_with("engage:")),
+            "engage must NOT be sent after lease loss: {:?}",
+            gated.calls()
+        );
+        server.abort();
+    }
+
+    // Part 3: REST POST /api/v1/tool/io/release escape hatch admitted while disarmed+unleased,
+    // then a lease is acquired & arm torqued while awaiting commands mutex -> must refuse LEASE_REQUIRED.
+    {
+        let sup = Arc::new(ArmSupervisor::new(suction_config()));
+        let gated = GatedSuction::new();
+        let rt = ToolIoRuntime::new(gated.clone(), ToolIoSafetyConfig::default());
+        sup.set_tool_io(rt.clone());
+        let app = create_router(sup.clone(), OperatorAuth::disabled());
+
+        gated.arm_gate();
+        let rt_blocker = rt.clone();
+        let blocker = tokio::spawn(async move { rt_blocker.engage(EndEffectorZone::All, Some(0)).await });
+        gated.entered.notified().await;
+
+        let req_task = tokio::spawn(async move {
+            app.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/tool/io/release")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"zone":"all","vent_ms":800}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Normal leased operation begins while REST release is awaiting commands mutex.
+        {
+            let mut inner = sup.inner().write().await;
+            inner.acquire_lease("operator-c").unwrap();
+            inner.is_torqued = true;
+        }
+        gated.proceed.notify_waiters();
+        blocker.await.unwrap().unwrap();
+
+        let resp = req_task.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::CONFLICT, "stale escape-hatch release must be refused");
+        let body = json_body(resp).await;
+        assert_eq!(body["code"], "LEASE_REQUIRED", "expected LEASE_REQUIRED: {body}");
+        assert!(
+            !gated.calls().iter().any(|c| c.starts_with("release:")),
+            "stale escape-hatch release must NOT send release: {:?}",
+            gated.calls()
+        );
+    }
+}

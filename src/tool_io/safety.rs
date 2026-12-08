@@ -40,6 +40,10 @@ pub struct ArmSafetyView {
     /// Arm is held by the 1.6.3 SAFE-HOLD route (e.g. `StartupEnergized` or detached SAFE-HOLD).
     pub in_safe_hold: bool,
     pub lease_active: bool,
+    /// Active lease generation (`0` when no lease is held or lease has expired).
+    pub lease_generation: u64,
+    /// Monotonic safety/E-stop epoch observed at sampling time.
+    pub epoch: u64,
     pub is_torqued: bool,
     /// Arm joints are within the resting-pose position tolerances (position only).
     pub at_rest: bool,
@@ -53,6 +57,7 @@ impl ArmSafetyView {
             .load(std::sync::atomic::Ordering::Acquire);
         let route_safe_hold = supervisor.safety_route().is_some();
         let mirror_gen = supervisor.lease_generation();
+        let atomic_epoch = supervisor.estop_epoch();
         if let Some(snap) = supervisor.hub().latest() {
             let now = Instant::now();
             let is_fault = matches!(snap.obs.safety_state, SafetyState::Fault(_));
@@ -63,24 +68,52 @@ impl ArmSafetyView {
                 .is_some_and(|sh| sh.reason != crate::model::SafeHoldReason::None);
             // Use `is_lease_active_at(now)` so expired leases drop immediately, while also
             // noticing a freshly-acquired lease (`mirror_gen > snap.owner.lease_generation`)
-            // before the next tick publishes.
-            let lease_active = snap.owner.is_lease_active_at(now)
-                || (mirror_gen != 0 && mirror_gen > snap.owner.lease_generation);
+            // or freshly-released lease (`mirror_gen == 0`) before the next tick publishes.
+            let lease_active = if mirror_gen == 0 {
+                false
+            } else if mirror_gen > snap.owner.lease_generation {
+                true
+            } else {
+                snap.owner.is_lease_active_at(now) && mirror_gen == snap.owner.lease_generation
+            };
+            let lease_generation = if lease_active { mirror_gen } else { 0 };
+            let epoch = atomic_epoch.max(snap.owner.epoch);
             Self {
                 e_stop_latched: e_stop_latched || snap.owner.e_stop_latched,
                 is_fault,
                 in_safe_hold: route_safe_hold || obs_safe_hold,
                 lease_active,
+                lease_generation,
+                epoch,
                 is_torqued: snap.owner.is_torqued,
                 at_rest: supervisor.is_at_rest_position_from(&snap),
             }
         } else {
+            let (legacy_fault, legacy_epoch, legacy_torqued) =
+                if supervisor.owner_mode() == crate::supervisor::OWNER_LEGACY {
+                    supervisor
+                        .inner()
+                        .try_read()
+                        .ok()
+                        .filter(|inner| !inner.detached)
+                        .map_or((false, atomic_epoch, false), |inner| {
+                            (
+                                matches!(inner.safety.state(), SafetyState::Fault(_)),
+                                atomic_epoch.max(inner.safety.epoch_id()),
+                                inner.is_torqued,
+                            )
+                        })
+                } else {
+                    (false, atomic_epoch, false)
+                };
             Self {
                 e_stop_latched,
-                is_fault: false,
+                is_fault: legacy_fault,
                 in_safe_hold: route_safe_hold,
                 lease_active: mirror_gen != 0,
-                is_torqued: false,
+                lease_generation: mirror_gen,
+                epoch: legacy_epoch,
+                is_torqued: legacy_torqued,
                 at_rest: false,
             }
         }
@@ -90,6 +123,24 @@ impl ArmSafetyView {
     pub fn is_estop_or_fault(self) -> bool {
         self.e_stop_latched || self.is_fault || self.in_safe_hold
     }
+}
+
+/// Admission-time safety epoch and lease generation captured before awaiting `ToolIoRuntime::commands`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolIoAdmission {
+    pub epoch: u64,
+    pub lease_generation: u64,
+}
+
+/// Typed refusal returned by admission-guarded [`ToolIoRuntime`] commands after acquiring `commands`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolIoCommandError {
+    EStopOrFault { epoch: u64, message: &'static str },
+    LeaseLost { epoch: u64 },
+    EpochMismatch { epoch: u64 },
+    LeaseRequired { epoch: u64, message: &'static str },
+    OperatorRequired { epoch: u64, operation: &'static str },
+    EndEffector(EndEffectorError),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,8 +263,7 @@ impl ToolIoRuntime {
                 tokio::select! {
                     _ = rt.stop_notify.notified() => break,
                     _ = ticker.tick() => {
-                        let view = ArmSafetyView::sample_from(&supervisor);
-                        rt.step_interlock(view, Instant::now()).await;
+                        rt.step_interlock_from(&supervisor).await;
                     }
                 }
             }
@@ -259,6 +309,26 @@ impl ToolIoRuntime {
         }
     }
 
+    fn verify_leased_admission(
+        live: ArmSafetyView,
+        admission: ToolIoAdmission,
+        forbid_estop_or_fault: bool,
+    ) -> Result<(), ToolIoCommandError> {
+        if forbid_estop_or_fault && live.is_estop_or_fault() {
+            return Err(ToolIoCommandError::EStopOrFault {
+                epoch: live.epoch,
+                message: "cannot engage suction while arm is in E-Stop or Fault",
+            });
+        }
+        if live.epoch != admission.epoch {
+            return Err(ToolIoCommandError::EpochMismatch { epoch: live.epoch });
+        }
+        if !live.lease_active || live.lease_generation != admission.lease_generation {
+            return Err(ToolIoCommandError::LeaseLost { epoch: live.epoch });
+        }
+        Ok(())
+    }
+
     /// Engage suction (normal lease-gated operation). Resets any previous `Released` latch and
     /// enables watchdog keepalive.
     pub async fn engage(
@@ -267,6 +337,31 @@ impl ToolIoRuntime {
         hold_ms: Option<u32>,
     ) -> Result<(), EndEffectorError> {
         let _command = self.commands.lock().await;
+        self.engage_locked(zone, hold_ms).await
+    }
+
+    /// Admission-guarded engage: rechecks safety state, epoch, and lease generation AFTER
+    /// acquiring `commands` and immediately before sending to the effector.
+    pub async fn engage_guarded(
+        &self,
+        zone: EndEffectorZone,
+        hold_ms: Option<u32>,
+        admission: ToolIoAdmission,
+        supervisor: &ArmSupervisor,
+    ) -> Result<(), ToolIoCommandError> {
+        let _command = self.commands.lock().await;
+        let live = ArmSafetyView::sample_from(supervisor);
+        Self::verify_leased_admission(live, admission, true)?;
+        self.engage_locked(zone, hold_ms)
+            .await
+            .map_err(ToolIoCommandError::EndEffector)
+    }
+
+    async fn engage_locked(
+        &self,
+        zone: EndEffectorZone,
+        hold_ms: Option<u32>,
+    ) -> Result<(), EndEffectorError> {
         {
             let mut guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
             guard.mode = SafetyMode::Normal;
@@ -287,6 +382,24 @@ impl ToolIoRuntime {
         self.ee.release(zone, Some(ms)).await
     }
 
+    /// Admission-guarded standard release: rechecks epoch and lease generation after locking.
+    pub async fn release_guarded(
+        &self,
+        zone: EndEffectorZone,
+        vent_ms: Option<u32>,
+        admission: ToolIoAdmission,
+        supervisor: &ArmSupervisor,
+    ) -> Result<(), ToolIoCommandError> {
+        let _command = self.commands.lock().await;
+        let live = ArmSafetyView::sample_from(supervisor);
+        Self::verify_leased_admission(live, admission, false)?;
+        let ms = vent_ms.unwrap_or(self.cfg.vent_ms).max(1);
+        self.ee
+            .release(zone, Some(ms))
+            .await
+            .map_err(ToolIoCommandError::EndEffector)
+    }
+
     /// Explicit operator vacuum-break override (allowed during `EStop`, `Fault`, `BoundedRetention`,
     /// or without a motion lease). Clears any active retention window, disables keepalive, and
     /// sends `drop` (falling back to `emergency_cut` ONLY if `release` itself fails).
@@ -296,6 +409,56 @@ impl ToolIoRuntime {
         vent_ms: Option<u32>,
     ) -> Result<(), EndEffectorError> {
         let _command = self.commands.lock().await;
+        self.explicit_release_locked(zone, vent_ms).await
+    }
+
+    /// Admission-guarded explicit release escape hatch: after acquiring `commands`, rechecks
+    /// operator authorization, `allow_lease_free_release`, safety epoch, and absence of a newly
+    /// acquired lease before sending.
+    pub async fn explicit_release_guarded<F>(
+        &self,
+        zone: EndEffectorZone,
+        vent_ms: Option<u32>,
+        admission: ToolIoAdmission,
+        supervisor: &ArmSupervisor,
+        recheck_auth: F,
+    ) -> Result<(), ToolIoCommandError>
+    where
+        F: FnOnce() -> Result<(), &'static str>,
+    {
+        let _command = self.commands.lock().await;
+        let live = ArmSafetyView::sample_from(supervisor);
+        if let Err(operation) = recheck_auth() {
+            return Err(ToolIoCommandError::OperatorRequired {
+                epoch: live.epoch,
+                operation,
+            });
+        }
+        if !self.allow_lease_free_release(live) {
+            return Err(ToolIoCommandError::LeaseRequired {
+                epoch: live.epoch,
+                message: "lease-free vacuum release is only permitted during E-Stop/Fault, bounded retention, or when no lease is held and the arm is disarmed; use leased /api/v1/tool/io",
+            });
+        }
+        if live.epoch != admission.epoch {
+            return Err(ToolIoCommandError::EpochMismatch { epoch: live.epoch });
+        }
+        if live.lease_generation != 0 && live.lease_generation != admission.lease_generation {
+            return Err(ToolIoCommandError::LeaseRequired {
+                epoch: live.epoch,
+                message: "lease ownership changed while awaiting release; retry with current state",
+            });
+        }
+        self.explicit_release_locked(zone, vent_ms)
+            .await
+            .map_err(ToolIoCommandError::EndEffector)
+    }
+
+    async fn explicit_release_locked(
+        &self,
+        zone: EndEffectorZone,
+        vent_ms: Option<u32>,
+    ) -> Result<(), EndEffectorError> {
         {
             let mut guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
             guard.mode = SafetyMode::Released;
@@ -356,6 +519,24 @@ impl ToolIoRuntime {
     /// Immediate pump cut (no vent pulse).
     pub async fn emergency_cut(&self) -> Result<(), EndEffectorError> {
         let _command = self.commands.lock().await;
+        self.emergency_cut_locked().await
+    }
+
+    /// Admission-guarded immediate pump cut: rechecks epoch and lease generation after locking.
+    pub async fn emergency_cut_guarded(
+        &self,
+        admission: ToolIoAdmission,
+        supervisor: &ArmSupervisor,
+    ) -> Result<(), ToolIoCommandError> {
+        let _command = self.commands.lock().await;
+        let live = ArmSafetyView::sample_from(supervisor);
+        Self::verify_leased_admission(live, admission, false)?;
+        self.emergency_cut_locked()
+            .await
+            .map_err(ToolIoCommandError::EndEffector)
+    }
+
+    async fn emergency_cut_locked(&self) -> Result<(), EndEffectorError> {
         {
             let mut guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
             guard.mode = SafetyMode::Released;
@@ -369,13 +550,36 @@ impl ToolIoRuntime {
         self.ee.takeover().await
     }
 
+    /// Admission-guarded takeover: rechecks epoch and lease generation after locking.
+    pub async fn takeover_guarded(
+        &self,
+        admission: ToolIoAdmission,
+        supervisor: &ArmSupervisor,
+    ) -> Result<(), ToolIoCommandError> {
+        let _command = self.commands.lock().await;
+        let live = ArmSafetyView::sample_from(supervisor);
+        Self::verify_leased_admission(live, admission, false)?;
+        self.ee
+            .takeover()
+            .await
+            .map_err(ToolIoCommandError::EndEffector)
+    }
+
     /// Stop the background safety interlock task and cleanly shut down the underlying adapter.
     pub async fn shutdown(&self) {
         self.stop_notify.notify_waiters();
         self.ee.shutdown().await;
     }
 
-    /// Execute one deterministic interlock transition step.
+    /// Sample live safety state AFTER acquiring the command mutex so interlock actions never run
+    /// on a pre-wait stale snapshot.
+    pub async fn step_interlock_from(&self, supervisor: &ArmSupervisor) {
+        let _command = self.commands.lock().await;
+        let view = ArmSafetyView::sample_from(supervisor);
+        self.apply_interlock(view, Instant::now()).await;
+    }
+
+    /// Execute one deterministic interlock transition step (used by unit tests with synthetic views).
     pub async fn step_interlock(&self, view: ArmSafetyView, now: Instant) {
         let _command = self.commands.lock().await;
         self.apply_interlock(view, now).await;
@@ -834,6 +1038,8 @@ mod tests {
             is_fault: false,
             in_safe_hold: false,
             lease_active,
+            lease_generation: u64::from(lease_active),
+            epoch: 0,
             is_torqued,
             at_rest,
         }

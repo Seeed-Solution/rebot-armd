@@ -21,8 +21,8 @@ use tokio::sync::watch;
 
 pub use electronic_sucker::{ElectronicSuckerConfig, ElectronicSuckerWsAdapter};
 pub use safety::{
-    ArmSafetyView, ToolIoRuntime, ToolIoSafetyConfig, DEFAULT_ESTOP_RETENTION,
-    DEFAULT_PARK_RETENTION_MAX,
+    ArmSafetyView, ToolIoAdmission, ToolIoCommandError, ToolIoRuntime, ToolIoSafetyConfig,
+    DEFAULT_ESTOP_RETENTION, DEFAULT_PARK_RETENTION_MAX,
 };
 pub use sim_io::{SimIoAdapter, SimIoConfig};
 

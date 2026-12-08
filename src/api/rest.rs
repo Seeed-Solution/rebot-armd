@@ -1439,49 +1439,13 @@ pub async fn get_tool_io(
 }
 
 /// `POST /api/v1/tool/io/release`: safety escape hatch for explicit vacuum-break release.
-///
-/// Permitted ONLY during E-Stop / Fault, active `BoundedRetention`, or when no motion lease is
-/// held. Refused with `409 LEASE_REQUIRED` during normal leased operation so bystanders cannot
-/// drop a held workpiece mid-air.
 pub async fn post_tool_io_release(
     State(supervisor): State<Arc<ArmSupervisor>>,
+    axum::Extension(auth): axum::Extension<crate::auth::OperatorAuth>,
+    headers: axum::http::HeaderMap,
     body: Option<Json<serde_json::Value>>,
 ) -> Result<Response, ApiError> {
-    let Some(rt) = supervisor.tool_io() else {
-        return Err(ApiError(
-            StatusCode::BAD_REQUEST,
-            "no external end-effector I/O is attached".into(),
-            "UNSUPPORTED".into(),
-        ));
-    };
-    let view = crate::tool_io::ArmSafetyView::sample_from(&supervisor);
-    if !rt.allow_lease_free_release(view) {
-        return Err(ApiError(
-            StatusCode::CONFLICT,
-            "lease-free vacuum release is only permitted during E-Stop/Fault, bounded retention, or when no lease is held and the arm is disarmed; use leased WS /api/v1/tool/io".into(),
-            "LEASE_REQUIRED".into(),
-        ));
-    }
-    let val = body.map(|Json(v)| v).unwrap_or(serde_json::Value::Null);
-    let zone = super::ws::tool_io::parse_zone_value(val.get("zone")).map_err(|e| {
-        ApiError(StatusCode::BAD_REQUEST, e, "INVALID_COMMAND".into())
-    })?;
-    let vent_ms = super::ws::tool_io::parse_opt_u32(val.get("vent_ms"), "vent_ms").map_err(|e| {
-        ApiError(StatusCode::BAD_REQUEST, e, "INVALID_COMMAND".into())
-    })?;
-    rt.explicit_release(zone, vent_ms).await.map_err(|e| {
-        let (status, code, msg) = super::ws::tool_io::map_ee_error(e);
-        ApiError(
-            StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-            msg,
-            code.into(),
-        )
-    })?;
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "tool_io": rt.observation(),
-    }))
-    .into_response())
+    super::ws::tool_io::handle_post_tool_io_release_rest(supervisor, auth, headers, body).await
 }
 
 #[derive(Debug, Deserialize)]
