@@ -949,6 +949,7 @@ async fn chunking_executor_replan_cadence_overrun_commit_gate_and_vision_hold_cl
         policy_json_bytes: pj_bytes_d,
         model_rel_posix: "model.rmlp".into(),
         model_bytes: vec![1, 2, 3, 4],
+        residual_model: None,
         release_digest: "deadbeef".into(),
     };
     let c_d0 = make_constant_chunk(cfg_d.dof, &[0.11; 16]);

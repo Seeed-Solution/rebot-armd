@@ -20,7 +20,7 @@ pub use parse::{validate_chunking_horizon, validate_chunking_spec};
 pub use residual::{
     is_rmlp_path, validate_residual_contract, ResidualActionNorm, ResidualPolicySpec,
 };
-pub use snapshot::compute_release_digest;
+pub use snapshot::{compute_release_digest, compute_residual_release_digest};
 
 pub const POLICY_FORMAT_V1: &str = "rebot-onnx-policy/v1";
 pub const MAX_POLICY_JSON_BYTES: usize = 4 * 1024 * 1024;
@@ -231,12 +231,19 @@ pub struct StrictPolicyContract {
     pub residual: Option<ResidualPolicySpec>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResidualModelSnapshot {
+    pub model_rel_posix: String,
+    pub model_bytes: Vec<u8>,
+}
+
 #[derive(Debug, Clone)]
 pub struct PolicySnapshot {
     pub dir_path: PathBuf,
     pub policy_json_bytes: Vec<u8>,
     pub model_rel_posix: String,
     pub model_bytes: Vec<u8>,
+    pub residual_model: Option<ResidualModelSnapshot>,
     pub release_digest: String,
 }
 

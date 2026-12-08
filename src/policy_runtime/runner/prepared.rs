@@ -819,11 +819,13 @@ impl PreparedPolicy {
     }
 }
 
-/// Load and validate a policy pack from `dir` against `config` without holding any supervisor lock.
-pub fn prepare_policy(dir: &Path, config: &ArmConfig) -> Result<PreparedPolicy, PolicyError> {
-    let snapshot = PolicySnapshot::load_from_dir(dir)?;
-    let contract = StrictPolicyContract::parse(&snapshot.policy_json_bytes)?;
-
+/// Decode and validate a policy pipeline from already-captured [`PolicySnapshot`] and
+/// [`StrictPolicyContract`] bytes without re-reading files from disk.
+pub fn prepare_policy_from_snapshot(
+    snapshot: PolicySnapshot,
+    contract: StrictPolicyContract,
+    config: &ArmConfig,
+) -> Result<PreparedPolicy, PolicyError> {
     if config.dof != contract.action_dim {
         return Err(PolicyError::DimensionMismatch {
             expected: config.dof,
@@ -839,4 +841,11 @@ pub fn prepare_policy(dir: &Path, config: &ArmConfig) -> Result<PreparedPolicy, 
 
     let backend = load_backend(&snapshot, &contract)?;
     PreparedPolicy::from_backend(snapshot, contract, backend, config)
+}
+
+/// Load and validate a policy pack from `dir` against `config` without holding any supervisor lock.
+pub fn prepare_policy(dir: &Path, config: &ArmConfig) -> Result<PreparedPolicy, PolicyError> {
+    let snapshot = PolicySnapshot::load_from_dir(dir)?;
+    let contract = StrictPolicyContract::parse(&snapshot.policy_json_bytes)?;
+    prepare_policy_from_snapshot(snapshot, contract, config)
 }

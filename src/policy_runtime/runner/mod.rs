@@ -25,7 +25,7 @@ pub use executor_gate::ExecutorPolicyRunParams;
 #[cfg(not(target_arch = "wasm32"))]
 pub use executor_loop::spawn_executor_policy_runner;
 pub use legacy_loop::spawn_policy_runner;
-pub use prepared::{prepare_policy, PreparedPolicy};
+pub use prepared::{prepare_policy, prepare_policy_from_snapshot, PreparedPolicy};
 pub use types::{
     compute_policy_deadline, max_cached_chunk_source_age_ms, max_policy_input_age_ms,
     parse_policy_start_request, period_us_for_fps, validate_policy_fps, PolicyAuthorization,

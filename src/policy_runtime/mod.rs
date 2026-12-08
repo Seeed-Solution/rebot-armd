@@ -15,12 +15,12 @@ pub mod vision;
 use thiserror::Error;
 
 pub use manifest::{
-    compute_release_digest, reject_external_onnx_data, validate_chunking_horizon, ChunkingSpec,
-    NormalizationStats, PolicySnapshot, ResidualActionNorm, ResidualPolicySpec,
-    StrictPolicyContract, UnitMode, VisionFeatureSpec, VisionLayout, VisionSourceKind,
-    VisionStalePolicy, VisionTargetLostPolicy, DEFAULT_VISION_MIN_SCORE, MAX_CHUNK_SIZE,
-    MAX_MODEL_BYTES, MAX_OPEN_LOOP_HORIZON_MS, MAX_POLICY_JSON_BYTES, MAX_TEMPORAL_ENSEMBLE_K,
-    MAX_VISION_STALENESS_MS,
+    compute_release_digest, compute_residual_release_digest, reject_external_onnx_data,
+    validate_chunking_horizon, ChunkingSpec, NormalizationStats, PolicySnapshot,
+    ResidualActionNorm, ResidualModelSnapshot, ResidualPolicySpec, StrictPolicyContract, UnitMode,
+    VisionFeatureSpec, VisionLayout, VisionSourceKind, VisionStalePolicy, VisionTargetLostPolicy,
+    DEFAULT_VISION_MIN_SCORE, MAX_CHUNK_SIZE, MAX_MODEL_BYTES, MAX_OPEN_LOOP_HORIZON_MS,
+    MAX_POLICY_JSON_BYTES, MAX_TEMPORAL_ENSEMBLE_K, MAX_VISION_STALENESS_MS,
 };
 pub use mlp::{
     encode_rmlp_bytes, Activation, MlpBackend, MlpLayerSpec, RMLP_MAGIC, MAX_DIM, MAX_LAYERS,
@@ -33,13 +33,13 @@ pub use release_gate::{
 };
 pub use runner::{
     compute_policy_deadline, max_cached_chunk_source_age_ms, max_policy_input_age_ms,
-    parse_policy_start_request, prepare_policy, spawn_policy_runner, validate_policy_fps,
-    ChunkFreshnessLimits, ChunkRunContext, ChunkSource, CommitGateDecision, CommitGateParams,
-    PolicyAuthorization, PolicyMode, PolicyRun, PolicyRunStart, PolicyStartRequest,
-    PolicyStepStats, PreparedPolicy, SpeedGateReport, WarmupInferUs, DEFAULT_MAX_FIRST_STEP_RAD,
-    DEFAULT_POLICY_FPS, MAX_POLICY_FPS, MAX_POLICY_SECONDS, MIN_LIVE_POLICY_FPS, MIN_POLICY_FPS,
-    period_us_for_fps, POLICY_STATS_RING, SPEED_GATE_PERIOD_FRACTION, WARMUP_INFERENCES,
-    WARMUP_MAX_TOTAL,
+    parse_policy_start_request, prepare_policy, prepare_policy_from_snapshot, spawn_policy_runner,
+    validate_policy_fps, ChunkFreshnessLimits, ChunkRunContext, ChunkSource, CommitGateDecision,
+    CommitGateParams, PolicyAuthorization, PolicyMode, PolicyRun, PolicyRunStart,
+    PolicyStartRequest, PolicyStepStats, PreparedPolicy, SpeedGateReport, WarmupInferUs,
+    DEFAULT_MAX_FIRST_STEP_RAD, DEFAULT_POLICY_FPS, MAX_POLICY_FPS, MAX_POLICY_SECONDS,
+    MIN_LIVE_POLICY_FPS, MIN_POLICY_FPS, period_us_for_fps, POLICY_STATS_RING,
+    SPEED_GATE_PERIOD_FRACTION, WARMUP_INFERENCES, WARMUP_MAX_TOTAL,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use runner::{spawn_executor_policy_runner, ExecutorPolicyRunParams};
@@ -226,6 +226,7 @@ mod tests {
                 policy_json_bytes: snap.policy_json_bytes.clone(),
                 model_rel_posix: "model.onnx".to_string(),
                 model_bytes: vec![0x08, 0x08],
+                residual_model: None,
                 release_digest: String::new(),
             };
             let err = load_backend(&onnx_snap, &contract).err().unwrap();

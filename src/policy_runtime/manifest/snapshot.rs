@@ -8,7 +8,10 @@ use crate::gravity::Sha256;
 
 use super::mlp::RMLP_MAGIC;
 use super::onnx::reject_external_onnx_data;
-use super::{PolicyError, PolicySnapshot, MAX_MODEL_BYTES, MAX_POLICY_JSON_BYTES};
+use super::residual::parse_residual_model_file;
+use super::{
+    PolicyError, PolicySnapshot, ResidualModelSnapshot, MAX_MODEL_BYTES, MAX_POLICY_JSON_BYTES,
+};
 
 impl PolicySnapshot {
     /// Load `policy.json` and the referenced `model_file` once into memory.
@@ -49,20 +52,65 @@ impl PolicySnapshot {
             .ok_or_else(|| PolicyError::InvalidManifest("policy.json must be a JSON object".into()))?;
 
         let model_file = parse_model_file(obj)?;
-        let (model_canon, model_rel_posix) = resolve_safe_relative_file(&dir_canon, &model_file)?;
+        let (model_canon, model_rel_posix) =
+            resolve_safe_relative_file(&dir_canon, &model_file, "model_file")?;
         let model_bytes = read_bounded_file(&model_canon, MAX_MODEL_BYTES, &model_rel_posix)?;
 
-        if is_onnx_artifact(&model_rel_posix, &model_bytes) {
-            reject_external_onnx_data(&model_bytes)?;
-        }
-
-        let release_digest = compute_release_digest(&policy_json_bytes, &model_bytes, &model_rel_posix);
+        let (residual_model, release_digest) = match obj.get("residual") {
+            None | Some(Value::Null) => {
+                if is_onnx_artifact(&model_rel_posix, &model_bytes) {
+                    reject_external_onnx_data(&model_bytes)?;
+                }
+                let digest =
+                    compute_release_digest(&policy_json_bytes, &model_bytes, &model_rel_posix);
+                (None, digest)
+            }
+            Some(res_val) => {
+                let res_obj = res_val.as_object().ok_or_else(|| {
+                    PolicyError::InvalidManifest("residual must be a JSON object".into())
+                })?;
+                let res_model_file = parse_residual_model_file(res_obj)?;
+                let (res_canon, res_rel_posix) =
+                    resolve_safe_relative_file(&dir_canon, &res_model_file, "residual.model_file")?;
+                if res_canon == model_canon
+                    || res_rel_posix == model_rel_posix
+                    || same_file_identity(&model_canon, &res_canon)
+                {
+                    return Err(PolicyError::InvalidPath(format!(
+                        "residual.model_file {res_model_file:?} must not alias base model_file {model_file:?}"
+                    )));
+                }
+                if res_canon == policy_json_canon
+                    || same_file_identity(&policy_json_canon, &res_canon)
+                {
+                    return Err(PolicyError::InvalidPath(
+                        "residual.model_file must not alias policy.json".into(),
+                    ));
+                }
+                let res_bytes = read_bounded_file(&res_canon, MAX_MODEL_BYTES, &res_rel_posix)?;
+                let digest = compute_residual_release_digest(
+                    &policy_json_bytes,
+                    &model_bytes,
+                    &model_rel_posix,
+                    &res_bytes,
+                    &res_rel_posix,
+                );
+                (
+                    Some(ResidualModelSnapshot {
+                        model_rel_posix: res_rel_posix,
+                        model_bytes: res_bytes,
+                    }),
+                    digest,
+                )
+            }
+        };
 
         Ok(Self {
             dir_path: dir_canon,
             policy_json_bytes,
             model_rel_posix,
             model_bytes,
+            residual_model,
             release_digest,
         })
     }
@@ -133,24 +181,44 @@ pub(super) fn parse_model_file(obj: &serde_json::Map<String, Value>) -> Result<S
     }
 }
 
-fn resolve_safe_relative_file(dir_canon: &Path, rel: &str) -> Result<(PathBuf, String), PolicyError> {
+fn same_file_identity(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::metadata(a), fs::metadata(b)) {
+            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
+}
+
+fn resolve_safe_relative_file(
+    dir_canon: &Path,
+    rel: &str,
+    label: &str,
+) -> Result<(PathBuf, String), PolicyError> {
     if rel.contains('\0') || rel.starts_with('/') || rel.starts_with('\\') {
         return Err(PolicyError::InvalidPath(format!(
-            "model_file must be a safe relative path, got {rel:?}"
+            "{label} must be a safe relative path, got {rel:?}"
         )));
     }
     // Reject Windows-style drive prefixes on all platforms for consistent cross-platform safety.
     let bytes = rel.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         return Err(PolicyError::InvalidPath(format!(
-            "model_file must not contain a drive prefix, got {rel:?}"
+            "{label} must not contain a drive prefix, got {rel:?}"
         )));
     }
 
     let rel_path = Path::new(rel);
     if rel_path.is_absolute() {
         return Err(PolicyError::InvalidPath(format!(
-            "model_file must be relative, got {rel:?}"
+            "{label} must be relative, got {rel:?}"
         )));
     }
     for comp in rel_path.components() {
@@ -158,7 +226,7 @@ fn resolve_safe_relative_file(dir_canon: &Path, rel: &str) -> Result<(PathBuf, S
             Component::Normal(_) | Component::CurDir => {}
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 return Err(PolicyError::InvalidPath(format!(
-                    "model_file contains forbidden path component: {rel:?}"
+                    "{label} contains forbidden path component: {rel:?}"
                 )));
             }
         }
@@ -167,19 +235,19 @@ fn resolve_safe_relative_file(dir_canon: &Path, rel: &str) -> Result<(PathBuf, S
     let joined = dir_canon.join(rel_path);
     let model_canon = fs::canonicalize(&joined).map_err(|e| {
         PolicyError::Io(format!(
-            "model_file '{}' not found or cannot be resolved: {e}",
+            "{label} '{}' not found or cannot be resolved: {e}",
             joined.display()
         ))
     })?;
     let stripped = model_canon.strip_prefix(dir_canon).map_err(|_| {
         PolicyError::InvalidPath(format!(
-            "model_file {rel:?} escapes policy directory '{}'",
+            "{label} {rel:?} escapes policy directory '{}'",
             dir_canon.display()
         ))
     })?;
     if stripped.as_os_str().is_empty() || !model_canon.is_file() {
         return Err(PolicyError::InvalidPath(format!(
-            "model_file {rel:?} is not a file inside policy directory"
+            "{label} {rel:?} is not a file inside policy directory"
         )));
     }
 
@@ -201,6 +269,30 @@ pub fn compute_release_digest(
 ) -> String {
     let mut hasher = Sha256::new();
     for (rel_name, content) in [("policy.json", policy_json_bytes), (model_rel_posix, model_bytes)] {
+        hasher.update(rel_name.as_bytes());
+        hasher.update(b"\x00");
+        let len_str = content.len().to_string();
+        hasher.update(len_str.as_bytes());
+        hasher.update(b"\x00");
+        hasher.update(content);
+    }
+    hasher.finalize_hex()
+}
+
+/// Deterministic 3-entry SHA-256 digest for residual bundles in order `policy.json`, base, residual.
+pub fn compute_residual_release_digest(
+    policy_json_bytes: &[u8],
+    model_bytes: &[u8],
+    model_rel_posix: &str,
+    residual_bytes: &[u8],
+    residual_rel_posix: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    for (rel_name, content) in [
+        ("policy.json", policy_json_bytes),
+        (model_rel_posix, model_bytes),
+        (residual_rel_posix, residual_bytes),
+    ] {
         hasher.update(rel_name.as_bytes());
         hasher.update(b"\x00");
         let len_str = content.len().to_string();
