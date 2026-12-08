@@ -1193,6 +1193,28 @@ fn build_residual_golden_fixture() -> Value {
     })
 }
 
+fn assert_golden_eq(on_disk: &Value, generated: &Value, tol: f64, path: &str) {
+    match (on_disk, generated) {
+        (Value::Number(a), Value::Number(b)) if a.is_f64() || b.is_f64() => {
+            let (a, b) = (a.as_f64().unwrap(), b.as_f64().unwrap());
+            assert!((a - b).abs() <= tol, "policy_residual_golden.json drifted from generator at {path}: {a} vs {b}");
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            assert_eq!(a.len(), b.len(), "policy_residual_golden.json drifted from generator at {path}: length");
+            for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                assert_golden_eq(x, y, tol, &format!("{path}[{i}]"));
+            }
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            assert!(a.keys().eq(b.keys()), "policy_residual_golden.json drifted from generator at {path}: keys");
+            for (k, x) in a {
+                assert_golden_eq(x, &b[k], tol, &format!("{path}.{k}"));
+            }
+        }
+        _ => assert_eq!(on_disk, generated, "policy_residual_golden.json drifted from generator at {path}"),
+    }
+}
+
 #[test]
 fn residual_golden_fixture_matches() {
     let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/policy_residual_golden.json");
@@ -1201,9 +1223,13 @@ fn residual_golden_fixture_matches() {
         fs::write(&fixture_path, &generated_text).unwrap();
     }
     let on_disk = fs::read_to_string(&fixture_path).expect("missing policy_residual_golden.json");
-    assert_eq!(on_disk, generated_text, "policy_residual_golden.json drifted from generator");
-
     let parsed: Value = serde_json::from_str(&on_disk).unwrap();
+    // f32 results differ by an ulp across targets (aarch64 fuses mul-add, x86_64 does not), so numbers
+    // compare within the fixture's declared tolerance; every other value and the structure must match.
+    let generated: Value = serde_json::from_str(&generated_text).unwrap();
+    let tol = parsed["tolerance"].as_f64().unwrap();
+    assert_golden_eq(&parsed, &generated, tol, "$");
+
     let cases = parsed["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 5);
     for case in cases {
