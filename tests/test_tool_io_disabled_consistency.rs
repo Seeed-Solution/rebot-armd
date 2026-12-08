@@ -152,6 +152,10 @@ async fn acquire_and_arm_ws(
     (gen, sup.estop_epoch())
 }
 
+fn sample_q_end_cam() -> [f64; 4] {
+    armd::kinematics::r_to_quat(&armd::chain::ArmModel::REBOT_DEV_ARM.cam_mount(false, 0.0, -38.0))
+}
+
 fn sample_apply_body(dry_run: bool) -> Value {
     json!({
         "dry_run": dry_run,
@@ -160,8 +164,10 @@ fn sample_apply_body(dry_run: bool) -> Value {
             "k1": 0.0, "k2": 0.0, "p1": 0.0, "p2": 0.0, "k3": 0.0,
             "width": 640, "height": 360
         },
-        "offset_m": [-0.073, 0.0, 0.066],
-        "q_end_cam": [0.0, 0.0, 0.0, 1.0],
+        "camera_mount": {
+            "offset_m": [-0.073, 0.0, 0.066],
+            "q_end_cam": sample_q_end_cam()
+        },
         "table_z_m": 0.01
     })
 }
@@ -441,14 +447,14 @@ async fn disabled_tool_io_hides_suction_calib_and_measure_caps_and_refuses_endpo
     let initial_pos = sup.observation().await.unwrap().positions;
 
     let cases = [
-        (2, "/api/v1/calibration/apply", sample_apply_body(true)),
-        (3, "/api/v1/calibration/apply", sample_apply_body(false)),
-        (4, "/api/v1/calibration/restore", json!({"backup": "20260101T000000Z-apply"})),
-        (5, "/api/v1/action/calib_hover", sample_hover_body()),
-        (6, "/api/v1/action/measure_multiview", sample_measure_multiview_body()),
-        (7, "/api/v1/grasp/setup", json!({"table_z_m": 0.02})),
+        (2, "/api/v1/calibration/apply", sample_apply_body(true), 400),
+        (3, "/api/v1/calibration/apply", sample_apply_body(false), 400),
+        (4, "/api/v1/calibration/restore", json!({"backup": "20260101T000000Z-apply"}), 400),
+        (5, "/api/v1/action/calib_hover", sample_hover_body(), 400),
+        (6, "/api/v1/action/measure_multiview", sample_measure_multiview_body(), 422),
+        (7, "/api/v1/grasp/setup", json!({"table_z_m": 0.02}), 422),
     ];
-    for (req_id, path, body) in cases {
+    for (req_id, path, body, want_status) in cases {
         ws.send(WsMessage::Text(
             json!({
                 "type": "command",
@@ -465,7 +471,7 @@ async fn disabled_tool_io_hides_suction_calib_and_measure_caps_and_refuses_endpo
         .unwrap();
         let reply = recv_ws_reply(&mut ws, &["command_ack", "command_reject"]).await;
         assert_eq!(reply["type"], "command_reject", "{path} must reject: {reply}");
-        assert_eq!(reply["status"], 400, "{path}: {reply}");
+        assert_eq!(reply["status"], want_status, "{path}: {reply}");
         assert_eq!(reply["code"], "UNSUPPORTED", "{path}: {reply}");
     }
 
@@ -525,11 +531,11 @@ async fn non_suction_tool_hides_suction_calib_caps_and_refuses_endpoints() {
         .unwrap();
     let (gen, epoch) = acquire_and_arm_ws(&mut ws, &sup, "screwdriver-op").await;
 
-    for (req_id, path, body) in [
-        (2, "/api/v1/calibration/apply", sample_apply_body(true)),
-        (3, "/api/v1/calibration/restore", json!({"backup": "20260101T000000Z-apply"})),
-        (4, "/api/v1/action/calib_hover", sample_hover_body()),
-        (5, "/api/v1/action/measure_multiview", sample_measure_multiview_body()),
+    for (req_id, path, body, want_status) in [
+        (2, "/api/v1/calibration/apply", sample_apply_body(true), 400),
+        (3, "/api/v1/calibration/restore", json!({"backup": "20260101T000000Z-apply"}), 400),
+        (4, "/api/v1/action/calib_hover", sample_hover_body(), 400),
+        (5, "/api/v1/action/measure_multiview", sample_measure_multiview_body(), 422),
     ] {
         ws.send(WsMessage::Text(
             json!({
@@ -547,7 +553,7 @@ async fn non_suction_tool_hides_suction_calib_caps_and_refuses_endpoints() {
         .unwrap();
         let reply = recv_ws_reply(&mut ws, &["command_ack", "command_reject"]).await;
         assert_eq!(reply["type"], "command_reject", "{path} must reject: {reply}");
-        assert_eq!(reply["status"], 400, "{path}: {reply}");
+        assert_eq!(reply["status"], want_status, "{path}: {reply}");
         assert_eq!(reply["code"], "UNSUPPORTED", "{path}: {reply}");
     }
     server.abort();
@@ -572,7 +578,7 @@ async fn non_suction_tool_hides_suction_calib_caps_and_refuses_endpoints() {
     let pub_cfg = stock_sup.published_config().await.unwrap();
     let mount = armd::model::CameraMount {
         offset_m: Some([-0.073, 0.0, 0.066]),
-        q_end_cam: Some([0.0, 0.0, 0.0, 1.0]),
+        q_end_cam: Some(sample_q_end_cam()),
         ..pub_cfg.profile_camera_mount.clone()
     };
     let x_fp = armd::calibration::x_fingerprint(suction_tool_apply.get("intrinsics"), &mount);
