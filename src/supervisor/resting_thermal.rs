@@ -125,12 +125,16 @@ impl SupervisorInner {
             }
         }
         if let Some(ref d) = self.driver {
-            if !self.feedback_numeric_valid {
+            if !self.feedback_numeric_valid || n > crate::model::MAX_MOTION_DOF {
                 return false;
+            }
+            let mut joints = [0usize; crate::model::MAX_MOTION_DOF];
+            for (i, slot) in joints.iter_mut().enumerate().take(n) {
+                *slot = i;
             }
             let fresh = d
                 .try_with_ref(|drv| {
-                    drv.feedback_all_within(n, max_age)
+                    drv.feedback_joints_within(&joints[..n], max_age)
                         && self.feetech_native_fresh_with(drv, max_age)
                 })
                 .unwrap_or(false);
