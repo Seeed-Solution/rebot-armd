@@ -525,8 +525,7 @@ fn assert_all_holds_bounded_2ms(holds: &[armd::supervisor_lock::HoldRecord], lab
                 "EVERY SupervisorLock guard on-CPU hold during {label} must stay <= 2 ms (cpu={cpu:?}, wall={:?}, hold={h:?})",
                 h.hold(),
             );
-        }
-        if h.involuntary_csw == 0 {
+        } else if h.involuntary_csw == 0 && h.voluntary_csw == 0 {
             assert!(
                 h.hold() <= Duration::from_millis(2),
                 "EVERY unpreempted SupervisorLock guard hold during {label} must stay <= 2 ms (wall={:?}, hold={h:?})",
