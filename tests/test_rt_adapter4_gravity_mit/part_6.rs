@@ -661,7 +661,8 @@ async fn executor_whole_release_and_wake_zero_alloc_lock_stalled_consumers_gravi
 
     // 8. R1 Major 3: Gravity-comp reclaim queue backpressure (`503 RECLAIM_BACKPRESSURE`,
     //    0 `mem::forget`, 0 RT allocs/deallocs) while `offload_reclaim_tx` consumer is stalled.
-    {
+    // Boxed separately so the combined async state machine stays well under the 2 MiB test stack.
+    Box::pin(async {
         struct ScriptedClock {
             base: Instant,
             state: Mutex<(u64, u64, Option<u64>)>,
@@ -1064,7 +1065,8 @@ async fn executor_whole_release_and_wake_zero_alloc_lock_stalled_consumers_gravi
             jh_stop.join().unwrap();
             stop_jh.await.unwrap();
         }
-    }
+    })
+    .await;
     })
     .await
 }
