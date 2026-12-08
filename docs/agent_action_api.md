@@ -1231,7 +1231,7 @@ and WS observation frames carry `tool_io` (omitted when unattached), and
 
 Supported `--tool-url` / `ARMD_TOOL_URL` schemes:
 
-- Electronic-Sucker controller: bare IP (`10.8.0.137`, `10.8.0.137:8080`) or `ws://` / `wss://` URL;
+- Electronic-Sucker controller: bare IP (`10.8.0.137`, `10.8.0.137:8080`) or `ws://` URL (`wss://` / TLS is not supported);
 - MuJoCo simulator (`/sim/io`): `sim://127.0.0.1:8090` (or `sim://host:port/sim/io`).
 
 Use ordinary lease-bearing WebSocket `command` messages with strictly increasing `request_id`,

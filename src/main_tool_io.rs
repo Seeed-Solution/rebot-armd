@@ -117,6 +117,32 @@ mod tool_io_cli_tests {
     }
 
     #[test]
+    fn leftover_env_tool_url_ignored_on_stock_config_while_explicit_cli_flag_fails() {
+        let stock = ArmConfig::rebot_dm();
+        assert_eq!(
+            resolve_tool_io_config_with_env(&stock, None, Some("ws://10.8.0.137/ws")),
+            Ok(None),
+            "leftover exported ARMD_TOOL_URL must be ignored on stock config"
+        );
+        assert_eq!(
+            resolve_tool_io_config_with_env(&stock, None, Some("sim://127.0.0.1:8090")),
+            Ok(None),
+            "leftover exported sim:// ARMD_TOOL_URL must be ignored on stock config"
+        );
+        assert!(resolve_tool_io_config_with_env(&stock, Some("ws://10.8.0.137/ws"), None).is_err());
+        let doc = include_str!("../docs/agent_action_api.md");
+        assert!(
+            !doc.contains("`ws://` / `wss://`"),
+            "agent_action_api.md must not document unsupported wss:// scheme"
+        );
+        let init_script = include_str!("../kits/recamera-b601dm/packaging/rootfs/etc/init.d/K92rebot-teleop");
+        assert!(
+            init_script.contains("unset ARMD_TOOL_URL"),
+            "K92rebot-teleop must ignore/unset leftover ARMD_TOOL_URL when no tool is configured"
+        );
+    }
+
+    #[test]
     fn shipped_electronic_sucker_pack_applies_without_jaw_policy() {
         let applied = applied_electronic_sucker_config();
         assert_eq!(applied.active_tool.id, "electronic_sucker");

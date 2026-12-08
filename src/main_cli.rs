@@ -451,16 +451,23 @@ fn resolve_tool_io_config_with_env(
     cli_tool_url: Option<&str>,
     env_tool_url: Option<&str>,
 ) -> Result<Option<ToolIoBackendConfig>, String> {
-    let raw_url = cli_tool_url
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| env_tool_url.map(str::trim).filter(|s| !s.is_empty()));
-    let Some(url) = raw_url else {
-        return Ok(None);
+    let cli_url = cli_tool_url.map(str::trim).filter(|s| !s.is_empty());
+    let env_url = env_tool_url.map(str::trim).filter(|s| !s.is_empty());
+    let (url, from_cli) = match (cli_url, env_url) {
+        (Some(u), _) => (u, true),
+        (None, Some(u)) => (u, false),
+        (None, None) => return Ok(None),
     };
     if config.active_tool.kind != "suction" {
+        if !from_cli {
+            warn!(
+                "Ignoring exported ARMD_TOOL_URL ({url}): active tool '{}' has kind '{}' (requires a suction tool pack)",
+                config.active_tool.id, config.active_tool.kind
+            );
+            return Ok(None);
+        }
         return Err(format!(
-            "--tool-url / ARMD_TOOL_URL requires an active suction tool pack (--tool with kind='suction'); active tool '{}' has kind '{}'",
+            "--tool-url requires an active suction tool pack (--tool with kind='suction'); active tool '{}' has kind '{}'",
             config.active_tool.id, config.active_tool.kind
         ));
     }

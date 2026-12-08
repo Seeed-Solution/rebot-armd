@@ -1082,13 +1082,18 @@ start() {
     # armd runs as root; it falls back to stdout only when these cannot be written
     mkdir -p "$PERSIST_LOG_DIR" "$BLACKBOX_DIR" "$EPISODES_DIR" 2>/dev/null || true
     set -- "$@" --log-dir "$PERSIST_LOG_DIR" --blackbox-dir "$BLACKBOX_DIR" --episodes-dir "$EPISODES_DIR"
-    if [ -n "$TOOL_PATH" ] && [ -z "${ARMD_TOOL:-}" ]; then
-        set -- "$@" --tool "$TOOL_PATH"
-    fi
-    if [ -n "$TOOL_URL" ] && [ -z "${ARMD_TOOL_URL:-}" ]; then
-        if [ -n "$TOOL_PATH" ] || [ -n "${ARMD_TOOL:-}" ]; then
+    if [ -n "$TOOL_PATH" ] || [ -n "${ARMD_TOOL:-}" ]; then
+        if [ -n "$TOOL_PATH" ] && [ -z "${ARMD_TOOL:-}" ]; then
+            set -- "$@" --tool "$TOOL_PATH"
+        fi
+        if [ -n "$TOOL_URL" ] && [ -z "${ARMD_TOOL_URL:-}" ]; then
             set -- "$@" --tool-url "$TOOL_URL"
-        else
+        fi
+    else
+        if [ -n "${ARMD_TOOL_URL:-}" ]; then
+            echo "[rebot-teleop] Ignoring exported ARMD_TOOL_URL (${ARMD_TOOL_URL}): end-effector is set to default"
+            unset ARMD_TOOL_URL
+        elif [ -n "$TOOL_URL" ]; then
             echo "[rebot-teleop] Ignoring configured tool.url ($TOOL_URL): end-effector is set to default"
         fi
     fi
