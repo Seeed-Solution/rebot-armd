@@ -375,8 +375,8 @@ fn recovered_bus_partial_failure_with_fresh_cache_and_coalesced_completion_reset
     assert!(control.operator_release_refusal(&estop, driver.now).is_none());
 }
 
-/// I2: Valid post-cutoff OFF proof after the FIRST new completion must still refuse (`BusLoss`);
-/// release is allowed ONLY after the SECOND completion.
+/// I2: Inject a failed round, then a coalesced completion, then valid post-cutoff OFF proof
+/// timestamped strictly AFTER the cutoff -> refused after 1st new completion, dispatched only after 2nd.
 #[test]
 fn recovered_bus_valid_off_proof_after_first_completion_still_refuses_until_second() {
     use OperatorReleaseStatus::BusLoss;
@@ -385,8 +385,20 @@ fn recovered_bus_valid_off_proof_after_first_completion_still_refuses_until_seco
         startup_all_off_bus_loss_fixture();
     driver.bus_ok = true;
 
-    // First new completion + valid post-cutoff OFF proof -> still BusLoss, zero dispatch.
+    // 1) Inject a failed round followed by a coalesced completion in the same observation,
+    //    establishing cutoff := failure_at.
+    driver.now += Duration::from_millis(20);
+    let failure_at = driver.now;
+    driver.poll_failed_seq += 1;
+    driver.last_failure_at = Some(failure_at);
+    driver.poll_round_seq += 1;
+    driver.torque_off_verified_at = Some(failure_at);
+    tick(&mut buffers, &control, &mut driver);
+    assert!(control.operator_release_refusal(&estop, driver.now) == Some(BusLoss));
+
+    // 2) First new completion + valid OFF proof timestamped strictly AFTER cutoff -> still BusLoss, zero dispatch.
     advance_all_axes(&mut driver, Duration::from_millis(20));
+    assert!(driver.now > failure_at, "OFF proof must be strictly after cutoff");
     driver.torque_off_verified_at = Some(driver.now);
     tick(&mut buffers, &control, &mut driver);
     assert!(control.operator_release_refusal(&estop, driver.now) == Some(BusLoss));
@@ -396,8 +408,9 @@ fn recovered_bus_valid_off_proof_after_first_completion_still_refuses_until_seco
     assert!(control.operator_release_status() == BusLoss);
     assert_eq!(driver.submissions, 0);
 
-    // Second new completion + valid post-cutoff OFF proof -> becomes available and dispatches.
+    // 3) Second new completion + valid OFF proof strictly AFTER cutoff -> becomes available and dispatches.
     advance_all_axes(&mut driver, Duration::from_millis(20));
+    assert!(driver.now > failure_at, "OFF proof must be strictly after cutoff");
     driver.torque_off_verified_at = Some(driver.now);
     tick(&mut buffers, &control, &mut driver);
     assert!(control.operator_release_refusal(&estop, driver.now).is_none());

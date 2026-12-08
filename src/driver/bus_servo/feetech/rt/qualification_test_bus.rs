@@ -42,6 +42,8 @@ pub(super) struct QualificationBus {
     pub late_read_once: Option<(u8, u8, Duration)>,
     pub delay_read_once: Option<(u8, u8, Duration)>,
     pub constant_rx_noise: Option<u8>,
+    pub rx_noise_after_tx: Option<u8>,
+    pub rx_after_next_read: Option<Vec<u8>>,
     pub read_error_once: bool,
     pending_read_delay: Option<Duration>,
     pub delay_next_range_reply: Option<Duration>,
@@ -94,6 +96,8 @@ impl QualificationBus {
             late_read_once: None,
             delay_read_once: None,
             constant_rx_noise: None,
+            rx_noise_after_tx: None,
+            rx_after_next_read: None,
             read_error_once: false,
             pending_read_delay: None,
             delay_next_range_reply: None,
@@ -294,8 +298,14 @@ impl Transport for QualificationBus {
             ids.iter().fold(0, |mask, &id| mask | 1 << (id - 1)),
         ));
         let start = self.rx.len();
-        for &id in ids {
-            self.queue_reply(id, register, size);
+        if let Some(noise) = self.rx_noise_after_tx.take() {
+            self.constant_rx_noise = Some(noise);
+        } else if let Some(bytes) = self.rx_after_next_read.take() {
+            self.rx.extend(bytes);
+        } else {
+            for &id in ids {
+                self.queue_reply(id, register, size);
+            }
         }
         if let Some(latency) = self.reply_latency {
             let reply = self.rx.split_off(start);

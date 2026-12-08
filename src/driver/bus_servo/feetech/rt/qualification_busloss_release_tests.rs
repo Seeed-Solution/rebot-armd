@@ -236,4 +236,10 @@ fn feetech_scheduled_rest_round_headroom_skip_is_neutral_and_started_partial_inc
     assert_eq!(stats.rounds_complete, 0);
     assert_eq!(stats.rounds_failed, 1);
     assert!(stats.last_failure_at.is_some());
+    // Cached positions from group 0 + prior poll are still fresh (freshness alone would have passed).
+    let mut cached = [0.0f32; 6];
+    assert!(
+        driver.fresh_joint_positions_into(&[0, 1, 2, 3, 4, 5], Duration::from_millis(100), &mut cached),
+        "cached positions must still be fresh on partial-round failure"
+    );
 }
