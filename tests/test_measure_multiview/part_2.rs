@@ -5,9 +5,7 @@ impl ArmDriver for QueuedFeedbackArm {
     fn is_feedback_valid(&self) -> bool { self.inner.is_feedback_valid() }
     fn is_enabled(&self) -> bool { self.inner.is_enabled() }
     fn feedback_ages(&self) -> Vec<Option<Duration>> {
-        let c = self.ctrl.lock().unwrap();
-        let now = Instant::now();
-        c.instants.iter().map(|t| Some(now.saturating_duration_since(*t))).collect()
+        self.inner.feedback_ages()
     }
     fn feedback_instants(&self) -> Vec<Option<Instant>> {
         let c = self.ctrl.lock().unwrap();
@@ -112,7 +110,7 @@ async fn rig_with_driver(config: ArmConfig, driver: Box<dyn ArmDriver>) -> Rig {
         hold_supported: AtomicBool::new(true), holds: AtomicU64::new(0), releases: Mutex::new(Vec::new()), held: AtomicBool::new(false),
         hold_restart_after: AtomicU64::new(0), release_args: Mutex::new(Vec::new()), hold_clients: Mutex::new(Vec::new()), on_trigger: Mutex::new(None), contours: AtomicBool::new(false) });
     let exec = sup
-        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(20)))
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(10)))
         .await
         .expect("start RT executor");
     let deps = GraspDeps { source: vision.clone(), setup_path: None };
