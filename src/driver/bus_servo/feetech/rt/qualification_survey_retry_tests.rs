@@ -298,3 +298,36 @@ async fn feetech_detached_safe_hold_never_auto_exits_on_later_disabled_samples()
     let obs = supervisor.safe_hold_observation().expect("detached SAFE-HOLD observation");
     assert_eq!(obs.safety_state, crate::safety::SafetyState::EStop);
 }
+
+#[tokio::test]
+async fn feetech_startup_safe_hold_sets_torque_unproven_only_for_incomplete_evidence() {
+    // Incomplete startup survey -> StartupEnergized with torque_unproven = true.
+    let mut incomplete_bus = resting_bus();
+    incomplete_bus.drop_read = Some((6, feetech::REG_TORQUE_ENABLE));
+    let (sup_inc, res_inc) = start_drooped(incomplete_bus).await;
+    assert!(res_inc.is_err());
+    let status_inc = crate::api::rest::get_owner_status(State(Arc::clone(&sup_inc)))
+        .await
+        .0;
+    assert_eq!(status_inc.safe_hold_reason, Some("startup_energized"));
+    assert!(status_inc.torque_unproven);
+    let obs_inc = sup_inc.safe_hold_observation().expect("incomplete SAFE-HOLD obs");
+    let diag_inc = obs_inc.safe_hold.expect("safe_hold diag");
+    assert_eq!(diag_inc.reason, crate::model::SafeHoldReason::StartupEnergized);
+    assert!(diag_inc.torque_unproven);
+
+    // Proven energized startup survey -> StartupEnergized with torque_unproven = false.
+    let mut energized_bus = resting_bus();
+    energized_bus.torque[0] = 1;
+    let (sup_on, res_on) = start_drooped(energized_bus).await;
+    assert!(res_on.is_err());
+    let status_on = crate::api::rest::get_owner_status(State(Arc::clone(&sup_on)))
+        .await
+        .0;
+    assert_eq!(status_on.safe_hold_reason, Some("startup_energized"));
+    assert!(!status_on.torque_unproven);
+    let obs_on = sup_on.safe_hold_observation().expect("energized SAFE-HOLD obs");
+    let diag_on = obs_on.safe_hold.expect("safe_hold diag");
+    assert_eq!(diag_on.reason, crate::model::SafeHoldReason::StartupEnergized);
+    assert!(!diag_on.torque_unproven);
+}

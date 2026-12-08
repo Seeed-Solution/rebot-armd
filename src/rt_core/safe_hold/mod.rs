@@ -95,6 +95,7 @@ pub struct SafeHoldControl {
     thermal_tripped: AtomicBool,
     thermal_disable_confirmed: AtomicBool,
     bus_loss_latched: AtomicBool,
+    torque_unproven: AtomicBool,
     holding_unconfirmed: AtomicBool,
     startup_worker_overdue: AtomicBool,
     unheld_axis_mask: AtomicU64,
@@ -150,6 +151,7 @@ impl SafeHoldControl {
             thermal_tripped: AtomicBool::new(false),
             thermal_disable_confirmed: AtomicBool::new(false),
             bus_loss_latched: AtomicBool::new(false),
+            torque_unproven: AtomicBool::new(false),
             holding_unconfirmed: AtomicBool::new(false),
             startup_worker_overdue: AtomicBool::new(false),
             unheld_axis_mask: AtomicU64::new(0),
@@ -274,6 +276,16 @@ impl SafeHoldControl {
     #[inline]
     pub fn bus_loss_latched(&self) -> bool {
         self.bus_loss_latched.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn mark_torque_unproven(&self) {
+        self.torque_unproven.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn torque_unproven(&self) -> bool {
+        self.torque_unproven.load(Ordering::Acquire)
     }
 
     #[inline]

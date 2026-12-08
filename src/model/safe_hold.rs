@@ -55,6 +55,8 @@ pub struct SafeHoldObservation {
     pub isolated_axis_mask: u64,
     #[serde(default, skip_serializing_if = "is_false")]
     pub holding_unconfirmed: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub torque_unproven: bool,
 }
 
 fn is_zero_u64(v: &u64) -> bool { *v == 0 }

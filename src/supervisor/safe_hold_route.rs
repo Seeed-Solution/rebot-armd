@@ -166,6 +166,7 @@ impl ArmSupervisor {
             }),
             stop_requested: hold.endpoint.stops.current(),
             estop_requested: self.estop_state.requested_count(),
+            torque_unproven: hold.torque_unproven(),
             ..SafeHoldObservation::default()
         };
         if let Some(sample) = sample {
@@ -334,6 +335,7 @@ impl ArmSupervisor {
         diag.thermal_tripped = sample.thermal;
         diag.thermal_disable_confirmed = sample.thermal_disable_confirmed;
         diag.bus_loss = sample.bus_loss;
+        diag.torque_unproven = sample.torque_unproven;
         diag.stop_applied = sample.stop_applied;
         diag.estop_applied = sample.estop_applied;
         diag.inhibited_axis_mask = sample.inhibited_mask;
