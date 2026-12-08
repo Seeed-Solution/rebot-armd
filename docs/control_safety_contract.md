@@ -594,10 +594,12 @@ Ordered from no motion to full use. Keep a hand on the arm and the power cut-off
   SAFE-HOLD, or disarmed retention. Commands are serialized in `ToolIoRuntime` so safety polls
   never truncate an active vent pulse; a successful release pulse is never followed by an
   automatic idle `emergency_cut`. Explicit `emergency_cut` remains a separate operation.
-- **Daemon shutdown**: On normal safe shutdown or verified-rest SAFE-HOLD release, `armd` vents
-  all holding zones and waits the full `vent_ms` before exiting. On abnormal shutdown (arm park
-  not confirmed), `armd` disables keepalive so the hardware controller's watchdog governs release
-  instead of dropping a suspended payload mid-air.
+- **Daemon shutdown**: On daemon exit, `armd` vents all holding zones and waits the full `vent_ms`
+  ONLY when hardware disarm is confirmed AND independent fresh feedback proves the arm is at the
+  resting pose (`try_is_at_rest_position`), or on verified-rest SAFE-HOLD release. Otherwise
+  (disarm unconfirmed, arm away from rest, or feedback stale/missing), `armd` retains vacuum
+  (disables keepalive without venting) so the controller's watchdog governs release instead of
+  dropping a suspended payload mid-air.
 - **Regression coverage**: `cargo test --features testing --lib tool_io::` and
   `cargo test --features testing --test test_tool_io_stage2`. Host mock/simulator tests do not
   replace hardware qualification of retention and vent durations on a physical arm.

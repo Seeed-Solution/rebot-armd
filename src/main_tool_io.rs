@@ -36,11 +36,27 @@ fn spawn_tool_io_runtime(
     rt
 }
 
+/// Authorize and execute tool I/O teardown after daemon shutdown finalization.
+///
+/// Shutdown commit (`commit_shutdown_from_cached_proof`) confirms disarm, NOT park/rest pose.
+/// Venting on exit is authorized ONLY when disarm is confirmed AND independent fresh feedback
+/// proves the arm is at the resting pose (`try_is_at_rest_position`); otherwise vacuum is
+/// retained (keepalive disabled, no vent or stop).
+async fn shutdown_tool_io_after_finalize(
+    supervisor: &ArmSupervisor,
+    tool_io: &mut Option<Arc<armd::tool_io::ToolIoRuntime>>,
+    confirmed_disarmed: bool,
+    reason: &str,
+) {
+    let at_verified_rest = confirmed_disarmed && supervisor.try_is_at_rest_position();
+    shutdown_tool_io_runtime(tool_io, at_verified_rest, reason).await;
+}
+
 /// Vent and shut down external tool I/O on verified-rest SAFE-HOLD release or daemon exit.
 ///
-/// When `arm_parked_safely` is `false` (abnormal shutdown where the arm may not be at rest),
-/// stops keepalive instead of dropping the payload immediately so the controller's bounded
-/// watchdog timeout governs release.
+/// When `arm_parked_safely` is `false` (shutdown did not confirm both disarm and fresh resting
+/// pose), stops keepalive without venting so the controller's bounded watchdog timeout governs
+/// release instead of dropping a suspended payload.
 async fn shutdown_tool_io_runtime(
     tool_io: &mut Option<Arc<armd::tool_io::ToolIoRuntime>>,
     arm_parked_safely: bool,
@@ -57,7 +73,7 @@ async fn shutdown_tool_io_runtime(
             }
         } else {
             ee.set_keepalive_enabled(false);
-            warn!("Arm shutdown returned error while suction active ({reason}); disabled keepalive before exit");
+            warn!("Shutdown did not verify both disarm and fresh rest pose while suction active ({reason}); retaining vacuum and disabling keepalive before exit");
         }
     }
     rt.shutdown().await;
@@ -159,6 +175,216 @@ mod tool_io_cli_tests {
                 assert_eq!(cfg.io_url, "http://127.0.0.1:8090/sim/io");
             }
             other => panic!("expected SimIo backend, got {other:?}"),
+        }
+    }
+
+    struct ShutdownMockSuction {
+        state_tx: tokio::sync::watch::Sender<armd::tool_io::EndEffectorIoState>,
+        keepalive: std::sync::atomic::AtomicBool,
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl ShutdownMockSuction {
+        fn holding() -> Arc<Self> {
+            let mut st = armd::tool_io::EndEffectorIoState::disconnected("suction");
+            st.link = armd::tool_io::EndEffectorLinkState::Ready;
+            st.vacuum = true;
+            st.actuating_mask = 0b11;
+            let (state_tx, _) = tokio::sync::watch::channel(st);
+            Arc::new(Self {
+                state_tx,
+                keepalive: std::sync::atomic::AtomicBool::new(true),
+                calls: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn keepalive(&self) -> bool {
+            self.keepalive.load(Ordering::Acquire)
+        }
+    }
+
+    impl armd::tool_io::EndEffectorIo for ShutdownMockSuction {
+        fn kind(&self) -> &'static str { "suction" }
+        fn state_watch(&self) -> tokio::sync::watch::Receiver<armd::tool_io::EndEffectorIoState> {
+            self.state_tx.subscribe()
+        }
+        fn engage(&self, zone: armd::tool_io::EndEffectorZone, hold_ms: Option<u32>) -> armd::tool_io::BoxFuture<'_, Result<(), armd::tool_io::EndEffectorError>> {
+            Box::pin(async move {
+                self.calls.lock().unwrap().push(format!("engage:{zone:?}:{hold_ms:?}"));
+                Ok(())
+            })
+        }
+        fn release(&self, zone: armd::tool_io::EndEffectorZone, vent_ms: Option<u32>) -> armd::tool_io::BoxFuture<'_, Result<(), armd::tool_io::EndEffectorError>> {
+            Box::pin(async move {
+                self.calls.lock().unwrap().push(format!("release:{zone:?}:{vent_ms:?}"));
+                self.state_tx.send_modify(|s| {
+                    s.vacuum = false;
+                    s.actuating_mask = 0;
+                    s.venting_mask = 0b11;
+                });
+                Ok(())
+            })
+        }
+        fn emergency_cut(&self) -> armd::tool_io::BoxFuture<'_, Result<(), armd::tool_io::EndEffectorError>> {
+            Box::pin(async move {
+                self.calls.lock().unwrap().push("emergency_cut".into());
+                Ok(())
+            })
+        }
+        fn takeover(&self) -> armd::tool_io::BoxFuture<'_, Result<(), armd::tool_io::EndEffectorError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn set_keepalive_enabled(&self, enabled: bool) {
+            self.keepalive.store(enabled, Ordering::Release);
+        }
+        fn shutdown(&self) -> armd::tool_io::BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_vent_requires_fresh_rest_evidence_in_addition_to_confirmed_disarm() {
+        let cfg = applied_electronic_sucker_config();
+        let io_cfg = armd::tool_io::ToolIoSafetyConfig {
+            vent_ms: 10,
+            ..Default::default()
+        };
+
+        // 1. Confirmed disarm (finalize_shutdown -> Ok(())) while arm is AWAY from rest:
+        //    MUST NOT vent; must retain vacuum (no release / no emergency_cut, keepalive disabled).
+        {
+            let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
+            {
+                let mut inner = sup.inner().write().await;
+                inner.measured_positions[0] = 0.5;
+                inner.commanded_positions = inner.measured_positions.clone();
+                inner.target_positions = inner.measured_positions.clone();
+            }
+            let handle = sup
+                .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(5)))
+                .await
+                .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while sup.hub().latest().is_none() {
+                assert!(std::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let mut detached_sig = false;
+            assert!(
+                sup.request_daemon_shutdown_until(
+                    std::time::Instant::now() + Duration::from_secs(2),
+                    &mut detached_sig,
+                )
+                .await
+                .unwrap()
+            );
+            let mut server = tokio::spawn(async { Ok(()) });
+            let shutdown_res = finalize_shutdown(&sup, &mut server, Some(handle), None).await;
+            assert!(shutdown_res.is_ok(), "disarmed off-rest shutdown still commits: {shutdown_res:?}");
+            assert!(!sup.try_is_at_rest_position(), "off-rest arm must not pass rest check");
+
+            let mock = ShutdownMockSuction::holding();
+            let mut tool_io = Some(armd::tool_io::ToolIoRuntime::new(mock.clone(), io_cfg));
+            shutdown_tool_io_after_finalize(&sup, &mut tool_io, shutdown_res.is_ok(), "safe shutdown park").await;
+            assert!(
+                mock.calls().is_empty(),
+                "shutdown success away from rest must NOT vent vacuum: {:?}",
+                mock.calls()
+            );
+            assert!(!mock.keepalive());
+        }
+
+        // 2. Confirmed disarm at rest with STALE feedback -> MUST NOT vent.
+        {
+            let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
+            let handle = sup
+                .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(5)))
+                .await
+                .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while sup.hub().latest().is_none() {
+                assert!(std::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let mut detached_sig = false;
+            assert!(
+                sup.request_daemon_shutdown_until(
+                    std::time::Instant::now() + Duration::from_secs(2),
+                    &mut detached_sig,
+                )
+                .await
+                .unwrap()
+            );
+            let mut server = tokio::spawn(async { Ok(()) });
+            let shutdown_res = finalize_shutdown(&sup, &mut server, Some(handle), None).await;
+            assert!(shutdown_res.is_ok());
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            assert!(!sup.try_is_at_rest_position(), "stale feedback must not prove rest");
+
+            let mock = ShutdownMockSuction::holding();
+            let mut tool_io = Some(armd::tool_io::ToolIoRuntime::new(mock.clone(), io_cfg));
+            shutdown_tool_io_after_finalize(&sup, &mut tool_io, shutdown_res.is_ok(), "safe shutdown park").await;
+            assert!(
+                mock.calls().is_empty(),
+                "shutdown with stale feedback must NOT vent vacuum: {:?}",
+                mock.calls()
+            );
+            assert!(!mock.keepalive());
+        }
+
+        // 3. Confirmed disarm at rest with FRESH feedback -> MUST vent.
+        {
+            let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
+            let handle = sup
+                .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(5)))
+                .await
+                .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while sup.hub().latest().is_none() {
+                assert!(std::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let mut detached_sig = false;
+            assert!(
+                sup.request_daemon_shutdown_until(
+                    std::time::Instant::now() + Duration::from_secs(2),
+                    &mut detached_sig,
+                )
+                .await
+                .unwrap()
+            );
+            let mut server = tokio::spawn(async { Ok(()) });
+            let shutdown_res = finalize_shutdown(&sup, &mut server, Some(handle), None).await;
+            assert!(shutdown_res.is_ok());
+
+            let mock = ShutdownMockSuction::holding();
+            let mut tool_io = Some(armd::tool_io::ToolIoRuntime::new(mock.clone(), io_cfg));
+            shutdown_tool_io_after_finalize(&sup, &mut tool_io, shutdown_res.is_ok(), "safe shutdown park").await;
+            assert_eq!(mock.calls(), vec!["release:All:Some(10)"]);
+        }
+
+        // 4. Unconfirmed disarm even at fresh rest -> MUST NOT vent.
+        {
+            let sup = Arc::new(ArmSupervisor::new(cfg));
+            let handle = sup
+                .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(5)))
+                .await
+                .unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while sup.hub().latest().is_none() {
+                assert!(std::time::Instant::now() < deadline);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let mock = ShutdownMockSuction::holding();
+            let mut tool_io = Some(armd::tool_io::ToolIoRuntime::new(mock.clone(), io_cfg));
+            shutdown_tool_io_after_finalize(&sup, &mut tool_io, false, "safe shutdown park").await;
+            handle.stop_and_join();
+            assert!(mock.calls().is_empty(), "unconfirmed disarm must NOT vent");
+            assert!(!mock.keepalive());
         }
     }
 }

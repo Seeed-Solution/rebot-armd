@@ -1000,7 +1000,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         || async {},
     )
     .await;
-    shutdown_tool_io_runtime(&mut tool_io, shutdown_res.is_ok(), "safe shutdown park").await;
+    shutdown_tool_io_after_finalize(&supervisor, &mut tool_io, shutdown_res.is_ok(), "safe shutdown park").await;
     shutdown_res.map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     Ok(())
 }
