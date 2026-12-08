@@ -324,6 +324,13 @@ pub trait RtDriverExt {
     /// This method performs no I/O and does not allocate.
     fn torque_evidence_into(&self, out: &mut [TorqueEvidence]) -> usize;
 
+    /// Whether every axis has fresh attributable torque-off evidence received strictly
+    /// after `since` (in the driver's monotonic clock domain), using the adapter's
+    /// hardware verification predicate. Used only for recovered-bus SAFE-HOLD release.
+    fn startup_all_off_verified_since(&self, _since: Instant) -> bool {
+        false
+    }
+
     /// Axes that meet any adapter-specific survey witness requirements for hold.
     fn startup_survey_hold_mask(&self) -> u64 {
         u64::MAX

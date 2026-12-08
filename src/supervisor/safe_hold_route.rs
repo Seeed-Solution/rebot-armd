@@ -589,8 +589,6 @@ impl ArmSupervisor {
             if status == OperatorReleaseStatus::Pending {
                 let interruption = if ctrl.progress.hung() {
                     Some("writer_hung")
-                } else if ctrl.bus_loss_latched() {
-                    Some("bus_loss")
                 } else if ctrl.is_exited() {
                     Some("unavailable")
                 } else {

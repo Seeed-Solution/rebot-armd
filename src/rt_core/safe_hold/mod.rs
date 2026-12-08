@@ -951,6 +951,24 @@ impl SafeHoldBuffers {
                 }
             }
         }
+        if drv.rt_ext().is_some() {
+            drv.feedback_seqs_into(&mut self.feedback_sequences);
+        } else {
+            self.feedback_sequences.clear();
+        }
+        let startup_all_off_detached =
+            ctrl.reason() == SafeHoldReason::StartupEnergized && self.startup_hold_mask == Some(0);
+        self.operator_release.observe_bus_loss_recovery(
+            drv,
+            ctrl,
+            startup_all_off_detached,
+            all_bus_fresh,
+            rx_ok,
+            ledger.rx_exhausted(),
+            &self.rx_states,
+            &self.ages_buf,
+            &self.feedback_sequences,
+        );
 
         let release_status = ctrl.operator_release_status();
         let all_axes = (1u64 << dof) - 1;

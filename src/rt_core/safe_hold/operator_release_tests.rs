@@ -20,6 +20,12 @@ struct ReleaseDriver {
     qualified: bool,
     blocked_by_hold_cadence: bool,
     rest_pose_gate: RestPoseGateStatus,
+    seqs: [u64; MAX_DOF],
+    has_seqs: bool,
+    feetech_startup_off_capable: bool,
+    torque_off_verified_at: Option<Instant>,
+    torque_off_fresh_window: Duration,
+    torque_any_on: bool,
 }
 
 impl ArmDriver for ReleaseDriver {
@@ -65,6 +71,13 @@ impl ArmDriver for ReleaseDriver {
         out.fill(Some(Duration::ZERO));
         if self.incomplete_axis {
             out[6] = None;
+        }
+    }
+
+    fn feedback_seqs_into(&self, out: &mut Vec<u64>) {
+        out.clear();
+        if self.has_seqs {
+            out.extend_from_slice(&self.seqs[..7]);
         }
     }
 
@@ -160,6 +173,14 @@ impl RtDriverExt for ReleaseDriver {
         0
     }
 
+    fn startup_all_off_verified_since(&self, since: Instant) -> bool {
+        self.feetech_startup_off_capable
+            && !self.torque_any_on
+            && self.torque_off_verified_at.is_some_and(|at| {
+                at > since && self.now < at + self.torque_off_fresh_window
+            })
+    }
+
     fn write_stop_hold(&mut self, _: &[JointTarget]) -> Result<StopOutput, ArmDriverError> {
         unreachable!()
     }
@@ -208,6 +229,12 @@ fn fixture() -> (
         qualified: true,
         blocked_by_hold_cadence: false,
         rest_pose_gate: RestPoseGateStatus::Confirmed,
+        seqs: [0; MAX_DOF],
+        has_seqs: false,
+        feetech_startup_off_capable: false,
+        torque_off_verified_at: None,
+        torque_off_fresh_window: Duration::from_millis(100),
+        torque_any_on: false,
     };
     (buffers, control, estop, driver, auth, grant)
 }
@@ -436,3 +463,6 @@ fn partial_dispatch_continues_holding_untouched_axes_and_requires_j7_rest() {
     assert_eq!(driver.last_hold, 0b111_1110);
     assert_eq!(driver.submissions, 1);
 }
+
+#[path = "operator_release_recovery_tests.rs"]
+mod recovery_tests;

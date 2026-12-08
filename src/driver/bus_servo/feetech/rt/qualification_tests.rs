@@ -1276,3 +1276,6 @@ mod startup_retry_tests;
 
 #[path = "qualification_survey_retry_tests.rs"]
 mod survey_retry_tests;
+
+#[path = "qualification_busloss_release_tests.rs"]
+mod busloss_release_tests;

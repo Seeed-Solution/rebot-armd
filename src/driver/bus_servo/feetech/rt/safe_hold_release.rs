@@ -268,6 +268,23 @@ impl<T: Transport> FeetechArmDriver<T> {
                 .all(|axis| self.rt_torque_verified(axis, TorqueReg::Off, now))
     }
 
+    pub(super) fn rt_all_off_verified_since(&self, since: Instant) -> bool {
+        let now = self.clock_now();
+        self.rt.active
+            && !self.rt.enable_dispatched
+            && !self.torque_enable_commanded
+            && !self.servo_ids.is_empty()
+            && (0..self.servo_ids.len()).all(|axis| {
+                self.rt_torque_verified(axis, TorqueReg::Off, now)
+                    && self
+                        .rt
+                        .sequence
+                        .evidence(axis)
+                        .at
+                        .is_some_and(|at| at > since)
+            })
+    }
+
     fn rt_finish_safe_hold_release_disarmed(&mut self) {
         self.torque_enable_commanded = false;
         self.rt.enable_dispatched = false;

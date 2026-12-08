@@ -152,27 +152,33 @@ impl SafeHoldControl {
             DisableUnconfirmed => return Some(DisableUnconfirmed),
             _ => {}
         }
-        if let Some(refusal) = self.operator_release_common_refusal(estop) {
+        let sample = self.endpoint.latest();
+        let fresh_sample =
+            sample.filter(|s| now.saturating_duration_since(s.at) <= s.period * 2);
+        let bus_loss_recovered = fresh_sample.is_some_and(|s| s.bus_loss_release_proven);
+        if let Some(refusal) = self.operator_release_common_refusal(estop, bus_loss_recovered) {
             return Some(refusal);
         }
-        let Some(sample) = self.endpoint.latest() else {
+        let Some(sample) = fresh_sample else {
             return Some(StaleFeedback);
         };
-        if now.saturating_duration_since(sample.at) > sample.period * 2
-            || sample.rest_valid_until.is_some_and(|expires| now > expires)
-        {
+        if sample.rest_valid_until.is_some_and(|expires| now > expires) {
             return Some(StaleFeedback);
         }
         sample.release_refusal
     }
 
-    fn operator_release_common_refusal(&self, estop: &EstopState) -> Option<OperatorReleaseStatus> {
+    fn operator_release_common_refusal(
+        &self,
+        estop: &EstopState,
+        bus_loss_recovered: bool,
+    ) -> Option<OperatorReleaseStatus> {
         use OperatorReleaseStatus::*;
         if self.operator_release.blocked_by_hold_cadence.load(Ordering::Acquire) {
             Some(HoldCadence)
         } else if self.progress.hung() {
             Some(WriterHung)
-        } else if self.bus_loss_latched() {
+        } else if self.bus_loss_latched() && !bus_loss_recovered {
             Some(BusLoss)
         } else if estop.release_vetoed() {
             Some(EstopLatched)
@@ -285,6 +291,26 @@ fn valid_rest_geometry(
     total_deviation <= policy.max_total_deviation
 }
 
+struct BusLossRecoveryProof {
+    last_failed_feedback_drv_at: Option<Instant>,
+    round_baseline_seqs: [u64; MAX_DOF],
+    has_round_baseline: bool,
+    consecutive_full_rounds: u8,
+    proven: bool,
+}
+
+impl BusLossRecoveryProof {
+    fn new() -> Self {
+        Self {
+            last_failed_feedback_drv_at: None,
+            round_baseline_seqs: [0; MAX_DOF],
+            has_round_baseline: false,
+            consecutive_full_rounds: 0,
+            proven: false,
+        }
+    }
+}
+
 pub(super) struct OperatorRelease {
     policy: Option<crate::model::RestingPosePolicy>,
     rest: [f32; MAX_DOF],
@@ -292,6 +318,7 @@ pub(super) struct OperatorRelease {
     arm_joints: usize,
     started_at: Option<Instant>,
     dispatch_started: Option<Instant>,
+    bus_loss_recovery: BusLossRecoveryProof,
 }
 
 impl OperatorRelease {
@@ -307,7 +334,88 @@ impl OperatorRelease {
             arm_joints: config.resting_arm_joints(),
             started_at: None,
             dispatch_started: None,
+            bus_loss_recovery: BusLossRecoveryProof::new(),
         }
+    }
+
+    pub(super) fn bus_loss_release_proven(&self) -> bool {
+        self.bus_loss_recovery.proven
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn observe_bus_loss_recovery(
+        &mut self,
+        drv: &dyn ArmDriver,
+        ctrl: &SafeHoldControl,
+        startup_all_off_detached: bool,
+        all_bus_fresh: bool,
+        rx_ok: bool,
+        rx_exhausted: bool,
+        rx_states: &[JointState],
+        ages: &[Option<Duration>],
+        sequences: &[u64],
+    ) {
+        let dof = self.dof.min(MAX_DOF);
+        let max_age = self
+            .policy
+            .as_ref()
+            .map_or(STOPPED_DISABLE_FEEDBACK_MAX_AGE, |p| {
+                Duration::from_millis(p.feedback_max_age_ms).min(STOPPED_DISABLE_FEEDBACK_MAX_AGE)
+            });
+        let has_seqs = dof > 0 && sequences.len() >= dof;
+        let round_feedback_ok = all_bus_fresh
+            && rx_ok
+            && !rx_exhausted
+            && has_seqs
+            && drv.is_feedback_valid()
+            && rx_states.len() >= dof
+            && ages.len() >= dof
+            && (0..dof).all(|j| {
+                rx_states[j].position.is_finite()
+                    && ages[j].is_some_and(|age| age <= max_age)
+            });
+
+        let drv_now = drv.clock_now();
+        let tracker = &mut self.bus_loss_recovery;
+
+        if !round_feedback_ok {
+            tracker.consecutive_full_rounds = 0;
+            tracker.last_failed_feedback_drv_at = Some(drv_now);
+            tracker.has_round_baseline = has_seqs;
+            if has_seqs {
+                tracker.round_baseline_seqs[..dof].copy_from_slice(&sequences[..dof]);
+            }
+            tracker.proven = false;
+            return;
+        }
+
+        if !tracker.has_round_baseline {
+            tracker.round_baseline_seqs[..dof].copy_from_slice(&sequences[..dof]);
+            tracker.has_round_baseline = true;
+            tracker.consecutive_full_rounds = 0;
+        } else {
+            let any_regressed = (0..dof).any(|j| sequences[j] < tracker.round_baseline_seqs[j]);
+            let any_skipped_round = (0..dof)
+                .any(|j| sequences[j] >= tracker.round_baseline_seqs[j].saturating_add(2))
+                && (0..dof).any(|j| sequences[j] <= tracker.round_baseline_seqs[j]);
+            if any_regressed || any_skipped_round {
+                tracker.consecutive_full_rounds = 0;
+                tracker.last_failed_feedback_drv_at = Some(drv_now);
+                tracker.round_baseline_seqs[..dof].copy_from_slice(&sequences[..dof]);
+            } else if (0..dof).all(|j| sequences[j] > tracker.round_baseline_seqs[j]) {
+                tracker.consecutive_full_rounds =
+                    tracker.consecutive_full_rounds.saturating_add(1).min(2);
+                tracker.round_baseline_seqs[..dof].copy_from_slice(&sequences[..dof]);
+            }
+        }
+
+        tracker.proven = startup_all_off_detached
+            && ctrl.bus_loss_latched()
+            && tracker.consecutive_full_rounds >= 2
+            && tracker.last_failed_feedback_drv_at.is_some_and(|since| {
+                drv.rt_ext()
+                    .is_some_and(|ext| ext.startup_all_off_verified_since(since))
+            });
     }
 }
 
@@ -413,7 +521,7 @@ impl SafeHoldBuffers {
         let grant = unsafe { *ctrl.operator_release.grant.get() };
         if !estop.release_dispatching() {
             let refusal = ctrl
-                .operator_release_common_refusal(estop)
+                .operator_release_common_refusal(estop, sample.bus_loss_release_proven)
                 .or_else(|| (!grant.is_valid_at(Instant::now(), true)).then_some(AuthRequired))
                 .or_else(|| release.check_initial_rest(sample, owner_now))
                 .or_else(|| {

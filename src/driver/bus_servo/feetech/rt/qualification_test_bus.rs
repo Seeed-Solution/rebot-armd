@@ -1,7 +1,7 @@
 //! Shared fake Feetech bus for qualification and startup-survey tests.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -45,7 +45,16 @@ pub(super) struct QualificationBus {
     pub reads: Vec<(u8, u8, usize, u8)>,
     pub writes: Vec<Vec<u8>>,
     pub live_motion_writes: Option<Arc<AtomicUsize>>,
+    pub dropped: Option<Arc<AtomicBool>>,
     pub torque: Vec<u8>,
+}
+
+impl Drop for QualificationBus {
+    fn drop(&mut self) {
+        if let Some(dropped) = &self.dropped {
+            dropped.store(true, Ordering::Release);
+        }
+    }
 }
 
 impl QualificationBus {
@@ -83,6 +92,7 @@ impl QualificationBus {
             reads: Vec::new(),
             writes: Vec::new(),
             live_motion_writes: None,
+            dropped: None,
             torque: vec![0; N],
         }
     }
@@ -317,8 +327,15 @@ impl Transport for QualificationBus {
                     return self.try_read_nonblocking(out);
                 }
             }
-            self.clock
-                .advance(deadline.saturating_duration_since(self.clock.now()));
+            if self.live_motion_writes.is_some() {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if !rem.is_zero() {
+                    std::thread::sleep(rem);
+                }
+            } else {
+                self.clock
+                    .advance(deadline.saturating_duration_since(self.clock.now()));
+            }
             return if check() {
                 Ok(0)
             } else {
