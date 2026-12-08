@@ -603,11 +603,27 @@ pub fn prepare_motion(snap: &MotionPlanSnapshot, req: &MotionRequest) -> Result<
             }
             (snap.commanded_positions.clone(), raw_target.to_vec(), req.duration_secs, cfg.planning_limits(req.speed_scale))
         }
-        MotionKind::Home => (snap.commanded_positions.clone(), arm_cfg.home_positions.clone(), req.duration_secs, cfg.planning_limits(None)),
+        MotionKind::Home => {
+            let mut goal = arm_cfg.home_positions.clone();
+            // Suction tools with J7 still mounted on CAN keep J7 frozen at its current angle
+            // during Home so an attached air tube or bracket is never twisted.
+            if arm_cfg.active_tool.kind == "suction" {
+                if let Some(g) = arm_cfg.gripper_index().filter(|&g| g < goal.len() && g < snap.commanded_positions.len()) {
+                    goal[g] = snap.commanded_positions[g];
+                }
+            }
+            (snap.commanded_positions.clone(), goal, req.duration_secs, cfg.planning_limits(None))
+        }
         MotionKind::Park => {
-            let clamped = snap.commanded_positions.iter().enumerate()
+            let clamped: Vec<f32> = snap.commanded_positions.iter().enumerate()
                 .map(|(i, &p)| arm_cfg.limits.get(i).map_or(p, |l| p.clamp(l.min_position, l.max_position))).collect();
-            (clamped, arm_cfg.resting_positions().to_vec(), Some(PARK_DURATION_S), cfg.planning_limits(None))
+            let mut goal = arm_cfg.resting_positions().to_vec();
+            if arm_cfg.active_tool.kind == "suction" {
+                if let Some(g) = arm_cfg.gripper_index().filter(|&g| g < goal.len() && g < clamped.len()) {
+                    goal[g] = clamped[g];
+                }
+            }
+            (clamped, goal, Some(PARK_DURATION_S), cfg.planning_limits(None))
         }
     };
     let requested_unfiltered = target.clone();
@@ -972,7 +988,24 @@ pub fn verify_motion_freshness(inner: &SupervisorInner, slot: &PreparedMotionSlo
     let notes = match slot.kind {
         MotionKind::Park => {
             let rest = inner.config.resting_positions();
-            if rest.len() != dof || (0..dof).any(|i| (rest[i] - slot.target[i]).abs() > EXACT_START_TOL) { return Err(MotionInstallError::PlanStale); }
+            let frozen_j7 = if inner.config.active_tool.kind == "suction" {
+                inner.config.gripper_index()
+            } else {
+                None
+            };
+            if rest.len() != dof
+                || (0..dof).any(|i| {
+                    let expected = if frozen_j7 == Some(i) {
+                        let p = inner.commanded_positions[i];
+                        inner.config.limits.get(i).map_or(p, |l| p.clamp(l.min_position, l.max_position))
+                    } else {
+                        rest[i]
+                    };
+                    (expected - slot.target[i]).abs() > EXACT_START_TOL
+                })
+            {
+                return Err(MotionInstallError::PlanStale);
+            }
             (None, None)
         }
         MotionKind::Home | MotionKind::Jog => {
@@ -980,6 +1013,11 @@ pub fn verify_motion_freshness(inner: &SupervisorInner, slot: &PreparedMotionSlo
             if slot.kind == MotionKind::Home {
                 if inner.config.home_positions.len() != dof { return Err(MotionInstallError::PlanStale); }
                 filtered[..dof].copy_from_slice(&inner.config.home_positions);
+                if inner.config.active_tool.kind == "suction" {
+                    if let Some(g) = inner.config.gripper_index().filter(|&g| g < dof && g < inner.commanded_positions.len()) {
+                        filtered[g] = inner.commanded_positions[g];
+                    }
+                }
             } else {
                 filtered[..dof].copy_from_slice(&slot.requested_target[..dof]);
             }

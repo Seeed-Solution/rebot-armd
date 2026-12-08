@@ -565,3 +565,34 @@ Ordered from no motion to full use. Keep a hand on the arm and the power cut-off
 `--config` loads a complete `ArmConfig` JSON. `profile_version` is the arm profile contract version (missing = 1; armd refuses versions newer than `ARM_PROFILE_VERSION`, currently 1). Core fields are `dof`, `joint_names`, `limits`, `home_positions`, `lease_timeout_ms`, `max_temperature`, and `control_frequency_hz`; optional fields are `resting_pose`, `following_error`, `max_jerk`, `gravity_model`, `planned_max_velocity`, `speed_cap`, `collision`, `servo_max_velocity`, `servo_max_lead_rad`, `kinematics`, `workspace`, `camera_mount`, `gripper_policy`, `grasp`, `gravity_comp` (requires dof 7 and `gravity_model`), and `damiao_ranges` (one `{p_max, v_max, t_max}` per joint; the Damiao feedback decoding and MIT encoding range of each motor). Follower DOF is fixed by model (`rebot-dm=7`; `rebot-rs`, `so-arm101`, `fashionstar`, and `star-arm102=6`), and mismatches are rejected. `--leader` and `--leader-port` are rejected because leader-following is not implemented.
 
 `--config` 加载完整 `ArmConfig` JSON。`profile_version` 是机械臂 profile 契约版本（缺省为 1；高于 `ARM_PROFILE_VERSION`（当前为 1）的版本会被拒绝）。核心字段为 `dof`、`joint_names`、`limits`、`home_positions`、`lease_timeout_ms`、`max_temperature`、`control_frequency_hz`；可选字段为 `resting_pose`、`following_error`、`max_jerk`、`gravity_model`、`planned_max_velocity`、`speed_cap`、`collision`、`servo_max_velocity`、`servo_max_lead_rad`、`kinematics`、`workspace`、`camera_mount`、`gripper_policy`、`grasp`、`gravity_comp`（要求 dof 为 7 且设置了 `gravity_model`）、`damiao_ranges`（每个关节一组 `{p_max, v_max, t_max}`，即该达妙电机的反馈解码与 MIT 编码范围）。follower 的 DOF 按型号固定（`rebot-dm=7`；`rebot-rs`、`so-arm101`、`fashionstar`、`star-arm102=6`），不匹配会拒绝启动。`--leader` 与 `--leader-port` 因主从功能未实现而被拒绝。
+
+## External suction tool / 外部吸盘末端
+
+- **Off-RT isolation**: External tool I/O (`src/tool_io/`) runs strictly off the real-time
+  `armd-control` thread. `tool_io` observations publish link, actuation, venting, and
+  bounded-retention status off-RT.
+- **J7 freeze on Home/Park**: When a suction tool pack is active (`active_tool.kind == "suction"`),
+  `damiao_gripper` is cleared alongside `gripper_policy` so J7 runs standard POS_VEL and stays
+  frozen at its current position during Home and Park (avoiding twisting air tubing or brackets).
+- **Bounded retention on E-Stop / Fault / SAFE-HOLD**: With suction actively holding a payload,
+  E-Stop, Fault, and SAFE-HOLD retain vacuum for at most 30 seconds (`DEFAULT_ESTOP_RETENTION`)
+  rather than immediately dropping a suspended payload mid-air; when idle, safety stops cut
+  output immediately. Expiry vents all zones.
+- **Lease-loss park & rest-verified release**: Lease loss retains vacuum while watchdog park is
+  moving (at most 60 seconds, `DEFAULT_PARK_RETENTION_MAX`). Protective disarm away from rest
+  enters bounded retention. Automatic release after disarm requires fresh live joint positions
+  matching the published resting configuration (`is_at_rest_position_from`); missing, stale, or
+  mismatched snapshots never prove rest. Executor detached-shell positions are never treated as
+  feedback.
+- **Operator escape hatch & non-truncating vent**: An authenticated operator may explicitly vent
+  via `POST /api/v1/tool/io/release` (or WS `/api/v1/tool/io/release`) during E-Stop, Fault,
+  SAFE-HOLD, or disarmed retention. Commands are serialized in `ToolIoRuntime` so safety polls
+  never truncate an active vent pulse; a successful release pulse is never followed by an
+  automatic idle `emergency_cut`. Explicit `emergency_cut` remains a separate operation.
+- **Daemon shutdown**: On normal safe shutdown or verified-rest SAFE-HOLD release, `armd` vents
+  all holding zones and waits the full `vent_ms` before exiting. On abnormal shutdown (arm park
+  not confirmed), `armd` disables keepalive so the hardware controller's watchdog governs release
+  instead of dropping a suspended payload mid-air.
+- **Regression coverage**: `cargo test --features testing --lib tool_io::` and
+  `cargo test --features testing --test test_tool_io_stage2`. Host mock/simulator tests do not
+  replace hardware qualification of retention and vent durations on a physical arm.

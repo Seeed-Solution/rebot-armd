@@ -524,7 +524,6 @@ impl SupervisorInner {
                     || matches!(self.safety.state(), SafetyState::Idle)
                 );
                 if can_unload {
-                    let home = self.config.resting_positions().to_vec();
                     let clamped_start: Vec<f32> = self
                         .commanded_positions
                         .iter()
@@ -538,6 +537,14 @@ impl SupervisorInner {
                             }
                         })
                         .collect();
+                    let mut home = self.config.resting_positions().to_vec();
+                    // Keep J7 frozen on legacy park fallback when a suction tool is mounted so
+                    // air tubing / brackets are never twisted.
+                    if self.config.active_tool.kind == "suction" {
+                        if let Some(g) = self.config.gripper_index().filter(|&g| g < home.len() && g < clamped_start.len()) {
+                            home[g] = clamped_start[g];
+                        }
+                    }
                     if let Ok(traj) = TrajectoryPlanner::plan(
                         &clamped_start,
                         &self.commanded_velocities,

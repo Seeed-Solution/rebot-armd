@@ -462,6 +462,59 @@ impl ArmSupervisor {
         inner.is_at_safe_resting_pose()
     }
 
+    /// Position-only check against live feedback, never the Executor's detached shell.
+    pub fn try_is_at_rest_position(&self) -> bool {
+        if self.owner_mode() == OWNER_LEGACY {
+            return self.inner.try_read().ok()
+                .filter(|inner| !inner.detached)
+                .is_some_and(|inner| inner.is_at_rest_position());
+        }
+        self.hub.latest().is_some_and(|snap| self.is_at_rest_position_from(&snap))
+    }
+
+    /// Use the same sample as the safety/torque decision. Missing, stale or incoherent
+    /// configuration/feedback cannot prove rest and must retain vacuum instead.
+    pub(crate) fn is_at_rest_position_from(&self, snap: &crate::rt_core::publish::Snapshot) -> bool {
+        if self.owner_mode() == OWNER_LEGACY {
+            return self.try_is_at_rest_position();
+        }
+        let Some(cfg) = self.hub.motion_config() else { return false };
+        if cfg.motion_config_revision != snap.rt.motion_config_revision
+            || cfg.workspace_revision != snap.rt.workspace_revision
+        {
+            return false;
+        }
+        let default_policy = RestingPosePolicy::rebot_dm();
+        let policy = match cfg.config.resting_pose.as_ref() {
+            Some(policy) => policy,
+            None if !cfg.driver_present => &default_policy,
+            None => return false,
+        };
+        let now = Instant::now();
+        let max_age = Duration::from_millis(policy.feedback_max_age_ms);
+        let n = cfg.config.resting_arm_joints();
+        if now.saturating_duration_since(snap.meta.sampled_at) > max_age
+            || snap.rt.positions.len() < cfg.config.dof
+            || policy.position_tolerances.len() < n
+        {
+            return false;
+        }
+        if cfg.driver_present && (snap.rt.feedback_instants.len() < n
+            || snap.rt.feedback_instants[..n].iter().any(|t|
+                t.is_none_or(|t| now.saturating_duration_since(t) > max_age)))
+        {
+            return false;
+        }
+        let rest = cfg.config.resting_positions();
+        let mut total = 0.0;
+        for (i, tol) in policy.position_tolerances.iter().enumerate().take(cfg.config.dof) {
+            let dev = (snap.rt.positions[i] - rest[i]).abs();
+            if !dev.is_finite() || dev > *tol { return false; }
+            total += dev;
+        }
+        total <= policy.max_total_deviation
+    }
+
     #[cfg(test)]
     pub(super) async fn await_estop_waiter(
         &self,

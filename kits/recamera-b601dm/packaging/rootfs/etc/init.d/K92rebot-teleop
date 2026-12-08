@@ -89,13 +89,15 @@ STA_PASS=""
 # Operator PIN (console setting security.operator_pin, 4-12 digits). Empty: armd writes a random
 # PIN to /userdata/rebot-teleop/operator.pin (root only) at every start.
 OPERATOR_PIN=""
+TOOL_PATH=""
+TOOL_URL=""
 CONFIG_JSON="/userdata/local/apps/$NAME.config.json"
 
 # config_shell_vars <config.json>: shell assignments for the settings in the file, each value
 # quoted with shlex.quote (the output is eval'ed; a value cannot run commands). python3 >= 3.3.
 config_shell_vars() {
     python3 -c "
-import json, re, shlex, sys
+import json, os, re, shlex, sys
 def put(k, v): print(k + '=' + shlex.quote(str(v)))
 try:
     with open(sys.argv[1]) as f:
@@ -108,6 +110,18 @@ try:
     if 'serial_port' in arm and arm['serial_port']: put('FOLLOWER_PORT', arm['serial_port'])
     prof = str(arm.get('profile', '') or '').strip()
     if prof: put('FOLLOWER_PROFILE', prof)
+    tool_cfg = cfg.get('tool', {}) if isinstance(cfg.get('tool'), dict) else {}
+    raw_tool_path = tool_cfg.get('path') if 'path' in tool_cfg and tool_cfg.get('path') is not None else arm.get('tool_path')
+    tool_path = str(raw_tool_path or '').strip()
+    if tool_path in ('default', 'gripper', 'none'):
+        tool_path = ''
+    elif tool_path in ('electronic-sucker', 'electronic_sucker'):
+        user_tool = '/userdata/rebot-teleop/tools/electronic-sucker/tool.json'
+        tool_path = user_tool if os.path.isfile(user_tool) else '/usr/share/rebot-teleop/tools/electronic-sucker/tool.json'
+    if tool_path: put('TOOL_PATH', tool_path)
+    raw_tool_url = tool_cfg.get('url') if 'url' in tool_cfg and tool_cfg.get('url') is not None else arm.get('tool_url')
+    tool_url = str(raw_tool_url or '').strip()
+    if tool_url: put('TOOL_URL', tool_url)
     port = str(cfg.get('port') or '').strip()
     if port: put('PORT', port)
     if net.get('ap_ssid') and net['ap_ssid'] != 'reCamera-Arm-Teleop': put('AP_SSID', net['ap_ssid'])
@@ -1068,6 +1082,17 @@ start() {
     # armd runs as root; it falls back to stdout only when these cannot be written
     mkdir -p "$PERSIST_LOG_DIR" "$BLACKBOX_DIR" "$EPISODES_DIR" 2>/dev/null || true
     set -- "$@" --log-dir "$PERSIST_LOG_DIR" --blackbox-dir "$BLACKBOX_DIR" --episodes-dir "$EPISODES_DIR"
+    if [ -n "$TOOL_PATH" ] && [ -z "${ARMD_TOOL:-}" ]; then
+        set -- "$@" --tool "$TOOL_PATH"
+    fi
+    if [ -n "$TOOL_URL" ] && [ -z "${ARMD_TOOL_URL:-}" ]; then
+        if [ -n "$TOOL_PATH" ] || [ -n "${ARMD_TOOL:-}" ]; then
+            set -- "$@" --tool-url "$TOOL_URL"
+        else
+            echo "[rebot-teleop] Ignoring configured tool.url ($TOOL_URL): end-effector is set to default"
+        fi
+    fi
+
     if [ "$OPERATOR_PIN_INVALID" = 1 ]; then
         echo "[rebot-teleop] Operator PIN setting ignored (use 4-12 digits); armd writes a random PIN to /userdata/rebot-teleop/operator.pin"
     fi

@@ -275,6 +275,11 @@ cp -r "${PACKAGING_DIR}/rootfs/usr/share/rebot-teleop/"* "${STAGING_DIR}/usr/sha
 if [ -f "${REPO_ROOT}/profiles/so_arm100.json" ]; then
     cp -f "${REPO_ROOT}/profiles/so_arm100.json" "${STAGING_DIR}/usr/share/rebot-teleop/profile/so_arm100.json"
 fi
+# Tool packs shipped with the kit (e.g. /usr/share/rebot-teleop/tools/electronic-sucker/tool.json)
+if [ -d "${REPO_ROOT}/kits/recamera-b601dm/tools" ]; then
+    mkdir -p "${STAGING_DIR}/usr/share/rebot-teleop/tools"
+    cp -rf "${REPO_ROOT}/kits/recamera-b601dm/tools/." "${STAGING_DIR}/usr/share/rebot-teleop/tools/"
+fi
 
 # Bundled vision models from kits/recamera-b601dm/vision/models/models.tsv ->
 # /usr/share/rebot-teleop/models/ (read-only package payload, owned by the package).

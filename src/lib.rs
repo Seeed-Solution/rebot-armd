@@ -56,6 +56,7 @@ pub mod torque;
 pub mod torque_guard;
 pub mod tracking;
 pub mod tool;
+#[cfg(not(target_arch = "wasm32"))] pub mod tool_io;
 pub mod trajectory;
 pub mod urdf;
 #[cfg(not(target_arch = "wasm32"))] pub mod transport;

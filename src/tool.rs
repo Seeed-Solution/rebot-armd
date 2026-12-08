@@ -1404,6 +1404,9 @@ fn apply_tool_overlay_with_details(
             ));
         }
         candidate.gripper_policy = None;
+        // Clear Damiao jaw-gripper pos_force drive alongside gripper_policy so J7 resolves to
+        // standard POS_VEL (frozen at current angle) instead of failing startup validation.
+        candidate.damiao_gripper = None;
         #[cfg(not(target_arch = "wasm32"))]
         {
             candidate.grasp = None;

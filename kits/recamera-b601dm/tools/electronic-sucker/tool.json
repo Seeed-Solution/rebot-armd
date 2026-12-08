@@ -1,0 +1,26 @@
+{
+  "id": "electronic_sucker",
+  "name": "Electronic-Sucker Dual Vacuum End-Effector",
+  "kind": "suction",
+  "version": "1.0.0",
+  "description": "Dual-zone Electronic-Sucker (XIAO ESP32 firmware v3.1.x, WS/HTTP) vacuum end-effector for reBot B601-DM. Defaults to dual-zone actuation (ch=all) for maximum holding force while supporting independent Zone 1 / Zone 2 control. Placeholder tcp_offset=[0,0,0] pending Stage 3 full-rank pivot calibration; armd.dynamics intentionally omitted until weighed relative to stock jaw fingers.",
+  "robots": ["b601dm"],
+  "attach_body": "end_link",
+  "tcp_offset": [0.0, 0.0, 0.0],
+  "io": [
+    {
+      "name": "vacuum",
+      "kind": "bool",
+      "direction": "output",
+      "default": false,
+      "description": "Vacuum pump actuation output (open-loop unless sensor.present is true)"
+    },
+    {
+      "name": "vacuum_engaged",
+      "kind": "bool",
+      "direction": "input",
+      "default": false,
+      "description": "Verified vacuum engagement from negative-pressure sensor when installed"
+    }
+  ]
+}

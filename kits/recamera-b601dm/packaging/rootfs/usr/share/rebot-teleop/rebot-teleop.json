@@ -77,6 +77,31 @@
         ]
       },
       {
+        "key": "tool",
+        "title": "End-Effector",
+        "title_zh": "末端执行器",
+        "items": [
+          {
+            "key": "path",
+            "type": "select",
+            "title": "End-Effector Tool (default = stock jaw gripper; electronic-sucker = dual-zone Electronic-Sucker vacuum end-effector; takes effect after restart)",
+            "title_zh": "末端工具（default = 原厂夹爪；electronic-sucker = 双区电子吸盘；重启服务后生效）",
+            "options": [
+              "default",
+              "electronic-sucker"
+            ],
+            "default": "default"
+          },
+          {
+            "key": "url",
+            "type": "text",
+            "title": "End-Effector Controller IP or URL (e.g. 10.8.0.137 or ws://10.8.0.137/ws; used when a networked tool like electronic-sucker is selected; takes effect after restart)",
+            "title_zh": "末端控制器 IP 或地址（例如 10.8.0.137 或 ws://10.8.0.137/ws；选择电子吸盘等联网末端时生效；重启服务后生效）",
+            "default": ""
+          }
+        ]
+      },
+      {
         "key": "security",
         "title": "Operator Access",
         "title_zh": "操作员权限",

@@ -1221,3 +1221,33 @@ Codes that only appear in `action.code`: `COLLISION`, `TORQUE_LIMIT`, `POWER_LIM
 - Model switching (`POST /api/models`): ION back to the measured per-set value after every swap (20 detect / seg / obb cycles with depth where the budget allows, debugfs reading), swap latency, the continuous stream across a swap, a refused seg + depth request leaving the process healthy. Host tests and the simulator only so far.
 - Power budget: the supply current against the estimate (clamp meter) at several poses, speeds and stalls; the datasheet motor parameters, `k_cu`, `efficiency`, idle and reCamera power; the LRS-150-24 trip current and time; power planning time on the SG2002 (`cargo test --release --features testing --test safety power_budget:: -- --nocapture` prints it).
 - Grasp: `camera_tilt_deg` sign and value for the new mount, `camera_mount.offset_m`, `grip_pixel_norm`, `table_z_m`; detection rate and latency (`settle_delay_s`, `lost_*`); the jaw closing axis (assumed end_link y) for J6 alignment; `centre_tol_px` against detector jitter; `holding` thresholds under POS_VEL; the 2026-11-12 robustness steps (height probe accuracy against detector box jitter, re-centre with the real lens offset, residual peaks during a free descent before any `descend_contact_stop_nm`, the post-lift holding thresholds); camera-down acquisition with the v8 holder (mount tilt, rot and lens centre accuracy, reachability of the pitched approach); the v8 lens offset, body box, 5 mm table margin and `recheck_tol_px` per [Real-arm calibration](#real-arm-calibration-v8-mount--真机标定v8-支架). Simulated-camera tests: `cargo test --features testing --test test_grasp -- --nocapture`.
+
+## External suction tool I/O
+
+`GET /api/v1/tool/io` returns `{"attached": bool, "tool_io": ...}`. When an external tool
+adapter is attached via `--tool <suction tool.json> --tool-url <URL>`, `GET /api/v1/observation`
+and WS observation frames carry `tool_io` (omitted when unattached), and
+`GET /api/v1/observation/schema` advertises `capabilities.tool_io: true` along with `active_tool`.
+
+Supported `--tool-url` / `ARMD_TOOL_URL` schemes:
+
+- Electronic-Sucker controller: bare IP (`10.8.0.137`, `10.8.0.137:8080`) or `ws://` / `wss://` URL;
+- MuJoCo simulator (`/sim/io`): `sim://127.0.0.1:8090` (or `sim://host:port/sim/io`).
+
+Use ordinary lease-bearing WebSocket `command` messages with strictly increasing `request_id`,
+current `generation`, and `epoch_id` for `/api/v1/tool/io`. Its body accepts:
+
+- `action`: `engage`, `release`, `emergency_cut`, or `takeover`;
+- `zone`: `"all"`, `1`, or `2` (default `"all"`);
+- `hold_ms` for `engage`, `vent_ms` for `release` (non-negative integers).
+
+Normal `/api/v1/tool/io` commands are fenced during safety stops. REST `POST /api/v1/tool/io`
+cannot establish lease ownership and returns the standard lease error (`409 LEASE_REQUIRED`).
+
+`POST /api/v1/tool/io/release`, and the same path over WebSocket, provide an operator-authenticated
+lease-free escape hatch. Body: `{"zone":"all","vent_ms":800}`. It is permitted during
+E-Stop, Fault, SAFE-HOLD, or disarmed bounded retention, or when disarmed without a lease;
+it is refused (`409 LEASE_REQUIRED`) during ordinary leased operation and moving watchdog park.
+Release clears retention and disables keepalive. An acknowledgement confirms the release command,
+not that physical detachment has completed: allow the full vent pulse before moving the payload.
+A successful pulse is not cut short by the safety interlock.

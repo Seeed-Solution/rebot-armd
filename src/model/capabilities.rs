@@ -202,6 +202,9 @@ pub struct Capabilities {
     /// Multi-arm cell capabilities; omitted when no cell config is active (off by default).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cell: Option<crate::cell::CellCapabilities>,
+    /// External non-joint end-effector I/O (`/api/v1/tool/io`).
+    #[serde(default)]
+    pub tool_io: bool,
 }
 
 /// Policy-runtime features compiled into this armd instance.
@@ -327,6 +330,7 @@ impl Capabilities {
             },
             policy_runtime,
             cell: None,
+            tool_io: false,
         }
     }
 }

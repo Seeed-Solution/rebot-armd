@@ -110,6 +110,10 @@ pub struct ArmSupervisor {
     /// Startup-resolved multi-arm cell context mirrored off the supervisor lock for read-only
     /// `GET /api/v1/cell/status` without touching RT or control-loop locks (off by default).
     pub(super) cell: std::sync::RwLock<Option<Arc<crate::cell::CellContext>>>,
+    /// Off-RT external end-effector I/O runtime (e.g. Electronic-Sucker WS adapter + safety
+    /// interlock). Never touched on `armd-control`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) tool_io: std::sync::RwLock<Option<Arc<crate::tool_io::ToolIoRuntime>>>,
     /// Process-wide / supervisor-wide lock-free internal-fault lane (DRV-F1 / FU-PANIC).
     pub(super) internal_fault_lane: Arc<crate::panic_coord::InternalFaultLane>,
     /// Shared SAFE-HOLD control block for the legacy control loop.

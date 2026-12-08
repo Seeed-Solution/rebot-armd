@@ -103,6 +103,27 @@ impl SupervisorInner {
         self.resting_pose_violation().is_none()
     }
 
+    /// Position-only resting check (no enable/velocity/feedback-age conditions), usable while
+    /// the arm is disarmed. Used by the tool I/O interlock to tell a controlled stow apart from
+    /// a protective torque-off away from the rest pose.
+    pub fn is_at_rest_position(&self) -> bool {
+        let dof = self.config.dof;
+        let Some(policy) = self.resting_policy() else { return false };
+        let rest = self.config.resting_positions();
+        if self.measured_positions.len() < dof || rest.len() < dof {
+            return false;
+        }
+        let mut total = 0.0;
+        for (i, tol) in policy.position_tolerances.iter().enumerate().take(dof) {
+            let dev = (self.measured_positions[i] - rest[i]).abs();
+            if !dev.is_finite() || dev > *tol {
+                return false;
+            }
+            total += dev;
+        }
+        total <= policy.max_total_deviation
+    }
+
     /// The resting-pose conditions that fail on the current sample, or `None` when the arm
     /// may be released. Velocity is judged on this one sample.
     pub(super) fn resting_pose_violation(&self) -> Option<String> {

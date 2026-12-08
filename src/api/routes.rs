@@ -401,6 +401,9 @@ static REST_ROUTES: &[RestRouteEntry] = &[
     rr!(GET    "/api/v1/gripper/calibration",       rest::get_gripper_calibration,      ExecutorRequest, None,      None,              Allowed, Allowed),
     rr!(GET    "/api/v1/tool/commissioning",        rest::get_tool_commissioning,       ExecutorRequest, None,      None,              Allowed, Allowed),
     rr!(POST   "/api/v1/tool/commissioning/confirm", rest::post_tool_commissioning_confirm, ExecutorRequest, Required, None,           Fenced, Fenced),
+    rr!(GET    "/api/v1/tool/io",                   rest::get_tool_io,                  OwnerAgnostic,   None,      None,              Allowed, Allowed),
+    rr!(POST   "/api/v1/tool/io",                   rest::action_requires_lease,        OwnerAgnostic,   InHandler, RestNoActiveLease, Fenced, Fenced),
+    rr!(POST   "/api/v1/tool/io/release",           rest::post_tool_io_release,         OwnerAgnostic,   Required,  None,              Allowed, Allowed),
     rr!(GET    "/api/v1/commissioning/motor_scan",  commissioning::get_motor_scan,      ExecutorRequest, Required,  None,              Fenced, Fenced),
     rr!(GET    "/api/v1/grasp/setup",               rest::get_grasp_setup,              ExecutorRequest, None,      None,              Allowed, Allowed),
     rr!(POST   crate::depth_measure::PATH,          rest::post_grasp_measure,           ExecutorRequest, Required,  None,              Fenced, Fenced),
@@ -828,7 +831,7 @@ mod tests {
             let expected = if route.spec.fault == FaultAvailability::Allowed
                 && (route.method == RestMethod::Get
                     || route.template.starts_with("/api/v1/auth/")
-                    || matches!(route.template, "/api/v1/safety/e_stop" | "/api/v1/safety/safe_hold_release"))
+                    || matches!(route.template, "/api/v1/safety/e_stop" | "/api/v1/safety/safe_hold_release" | "/api/v1/tool/io/release"))
             {
                 SafeHoldAvailability::Allowed
             } else {
@@ -840,7 +843,7 @@ mod tests {
         for route in all_entries() {
             let expected = match (route.key.kind, route.key.path) {
                 (FrameKind::EStop | FrameKind::Auth, None)
-                | (FrameKind::Command, Some("/api/v1/motion/stop")) => SafeHoldAvailability::Allowed,
+                | (FrameKind::Command, Some("/api/v1/motion/stop" | "/api/v1/tool/io/release")) => SafeHoldAvailability::Allowed,
                 _ => SafeHoldAvailability::Fenced,
             };
             assert_eq!(route.route_spec().safe_hold, expected, "{:?}", route.key);

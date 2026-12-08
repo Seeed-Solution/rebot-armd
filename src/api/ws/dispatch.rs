@@ -16,8 +16,8 @@ use crate::api::routes::{FaultAvailability, RouteOwnership};
 use crate::supervisor::{AdmissionStamp, ArmSupervisor, SupervisorInner};
 
 use super::{
-    actions, calibration, config, lease, motion, policy, servo, CancelSignal, ConnectionTasks,
-    InFlightStopState, OrdinaryQueue, WsAuth, WsWriterHandle,
+    actions, calibration, config, lease, motion, policy, servo, tool_io, CancelSignal,
+    ConnectionTasks, InFlightStopState, OrdinaryQueue, WsAuth, WsWriterHandle,
 };
 
 /// Normalized inbound WebSocket frame kind, preserving exact alias precedence.
@@ -499,6 +499,9 @@ pub(crate) struct DispatchEntry {
 impl DispatchEntry {
     pub(super) fn safe_hold(&self) -> crate::api::routes::SafeHoldAvailability {
         use crate::api::routes::SafeHoldAvailability;
+        if self.key == DispatchKey::command(super::tool_io::PATH_TOOL_IO_RELEASE) {
+            return SafeHoldAvailability::Allowed;
+        }
         match self.handler {
             DispatchHandler::UrgentEStop(_) | DispatchHandler::UrgentStop(_) | DispatchHandler::Auth(_) => {
                 SafeHoldAvailability::Allowed
@@ -592,6 +595,7 @@ fn all_family_slices() -> &'static [&'static [DispatchEntry]] {
         servo::ENTRIES,
         policy::ENTRIES,
         calibration::ENTRIES,
+        tool_io::ENTRIES,
     ]
 }
 

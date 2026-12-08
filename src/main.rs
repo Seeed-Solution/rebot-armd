@@ -15,6 +15,7 @@ mod mock_startup_driver;
 mod main_rsfs;
 
 include!("main_cli.rs");
+include!("main_tool_io.rs");
 
 /// Finalizes daemon shutdown after `supervisor.request_shutdown_until(deadline)` confirmed readiness.
 ///
@@ -464,6 +465,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (config, loaded_profile_path) =
         resolve_follower_config_with_path(follower, cli.config.as_deref())?;
     let mut config = apply_cli_tool(config, cli.tool.as_deref())?;
+    let tool_io_cfg = resolve_tool_io_config(&config, cli.tool_url.as_deref())?;
+    let active_tool_is_suction = config.active_tool.kind == "suction";
+    let active_tool_id = config.active_tool.id.clone();
     let resolved_owner = armd::rt_core::executor::resolve_startup_owner_with_feetech_qualification(
         cli.owner.as_deref(),
         env_rt_owner.as_deref(),
@@ -914,6 +918,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let executor_handle = started?;
     armd::gripper_calib::spawn_baseline_persister(supervisor.clone());
+    let mut tool_io = spawn_tool_io_runtime(
+        &supervisor,
+        tool_io_cfg,
+        active_tool_is_suction,
+        &active_tool_id,
+    );
     let mut server_handle = match early_server {
         Some(server) => server,
         None => start_server.expect("pending API startup")(),
@@ -936,10 +946,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if !server_finished {
                         let _ = tokio::time::timeout(Duration::from_millis(250), &mut server_handle).await;
                     }
+                    shutdown_tool_io_runtime(&mut tool_io, true, "verified-rest SAFE-HOLD release").await;
                     return Ok(());
                 }
                 _ = &mut late_startup_close => {
                     server_handle.abort();
+                    if let Some(rt) = tool_io.take() {
+                        rt.shutdown().await;
+                    }
                     info!("Startup writer closed the confirmed-disarmed transport; exiting");
                     return Ok(());
                 }
@@ -977,7 +991,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    finalize_shutdown_with_hook_until(
+    let shutdown_res = finalize_shutdown_with_hook_until(
         &supervisor,
         &mut server_handle,
         executor_handle,
@@ -985,8 +999,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         shutdown_deadline,
         || async {},
     )
-    .await
-    .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    .await;
+    shutdown_tool_io_runtime(&mut tool_io, shutdown_res.is_ok(), "safe shutdown park").await;
+    shutdown_res.map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
     Ok(())
 }
 

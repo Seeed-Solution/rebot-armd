@@ -991,6 +991,30 @@ fn init_parses_network_hotspot_default_on() {
         "{}",
         item["title_zh"]
     );
+
+    let tool_group = manifest["config_schema"]["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["key"] == "tool")
+        .expect("rebot-teleop.json must declare a tool group");
+    let tool_items = tool_group["items"].as_array().unwrap();
+    let path_item = tool_items
+        .iter()
+        .find(|i| i["key"] == "path")
+        .expect("tool group must declare path");
+    assert_eq!(path_item["type"], "select");
+    assert_eq!(path_item["default"], "default");
+    assert_eq!(
+        path_item["options"],
+        serde_json::json!(["default", "electronic-sucker"])
+    );
+    let url_item = tool_items
+        .iter()
+        .find(|i| i["key"] == "url")
+        .expect("tool group must declare url");
+    assert_eq!(url_item["type"], "text");
+    assert_eq!(url_item["default"], "");
 }
 
 #[cfg(unix)]

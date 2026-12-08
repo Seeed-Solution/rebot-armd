@@ -506,4 +506,160 @@ fn k92_trims_surrounding_whitespace_on_numeric_config_in_final_argv() {
     assert!(ch_out.status.success());
     assert_eq!(String::from_utf8_lossy(&ch_out.stdout), "44");
 }
+
+#[test]
+fn launcher_tool_preset_and_bare_ip_argv() {
+    let h = LauncherHarness::new();
+    let tail = h.expected_tail();
+
+    // Install the real packaged electronic-sucker tool.json into the temp root so real `armd`
+    // can load it end-to-end from K92's emitted `--tool` path.
+    let tool_dir = h.dir.path().join("usr/share/rebot-teleop/tools/electronic-sucker");
+    std::fs::create_dir_all(&tool_dir).unwrap();
+    let expected_pack_path = tool_dir.join("tool.json");
+    std::fs::write(
+        &expected_pack_path,
+        include_str!("../../kits/recamera-b601dm/tools/electronic-sucker/tool.json"),
+    )
+    .unwrap();
+    let expected_pack = expected_pack_path.display().to_string();
+
+    // Console `tool` group: preset "electronic-sucker" maps to packaged tool.json and passes bare IP.
+    h.write_config(&serde_json::json!({
+        "arm": {
+            "follower_model": "rebot-dm",
+            "serial_port": "can_missing0"
+        },
+        "tool": {
+            "path": "electronic-sucker",
+            "url": "10.8.0.137"
+        }
+    }));
+    let (_, argv_sucker) = h.capture_argv("start");
+    let mut want_sucker = vec![
+        "--follower".into(),
+        "rebot-dm".into(),
+        "--follower-port".into(),
+        "can_missing0".into(),
+        "--port".into(),
+        "8765".into(),
+    ];
+    want_sucker.extend(tail.clone());
+    want_sucker.extend([
+        "--tool".into(),
+        expected_pack.clone(),
+        "--tool-url".into(),
+        "10.8.0.137".into(),
+    ]);
+    assert_eq!(argv_sucker, want_sucker);
+
+    // Feed K92's exact argv to the real `armd` binary: bare IP + packaged suction tool pack must
+    // pass CLI/tool/tool-url validation and proceed all the way to opening `can_missing0`.
+    let armd_out = assert_armd_disarmed(&argv_sucker, true, &h.config_path);
+    assert!(
+        !armd_out.contains("invalid Electronic-Sucker URL")
+            && !armd_out.contains("requires an active suction tool pack"),
+        "real armd must accept bare IP with packaged electronic-sucker pack: {armd_out}"
+    );
+    assert!(
+        armd_out.contains("Loaded tool 'electronic_sucker'")
+            && armd_out.contains("Invalid ARMD_BIND_HOST"),
+        "real armd must load electronic_sucker and pass --tool-url validation up to bind: {armd_out}"
+    );
+
+    // Calibrated override in /userdata/rebot-teleop/tools/electronic-sucker/tool.json takes
+    // precedence over the packaged /usr/share copy so deb upgrades never overwrite calibration.
+    let user_tool_dir = h
+        .dir
+        .path()
+        .join("userdata/rebot-teleop/tools/electronic-sucker");
+    std::fs::create_dir_all(&user_tool_dir).unwrap();
+    let user_pack_path = user_tool_dir.join("tool.json");
+    std::fs::write(
+        &user_pack_path,
+        include_str!("../../kits/recamera-b601dm/tools/electronic-sucker/tool.json"),
+    )
+    .unwrap();
+    let (_, argv_userdata) = h.capture_argv("restart");
+    let user_pack = user_pack_path.display().to_string();
+    assert!(
+        argv_userdata
+            .windows(2)
+            .any(|w| w == ["--tool", user_pack.as_str()]),
+        "userdata calibrated tool.json must take precedence over packaged copy: {argv_userdata:?}"
+    );
+    std::fs::remove_file(&user_pack_path).unwrap();
+
+    // Switching back to "default" ignores a stale tool.url instead of failing armd startup.
+    h.write_config(&serde_json::json!({
+        "arm": {
+            "follower_model": "rebot-dm",
+            "serial_port": "can_missing0"
+        },
+        "tool": {
+            "path": "default",
+            "url": "10.8.0.137"
+        }
+    }));
+    let (_, argv_default) = h.capture_argv("restart");
+    assert!(!argv_default.iter().any(|a| a == "--tool" || a == "--tool-url"), "{argv_default:?}");
+
+    // Legacy arm.tool_path / arm.tool_url remain supported when tool.* is absent.
+    h.write_config(&serde_json::json!({
+        "arm": {
+            "follower_model": "rebot-dm",
+            "serial_port": "can_missing0",
+            "tool_path": "/userdata/custom/tool.json",
+            "tool_url": "ws://10.8.0.138/ws"
+        }
+    }));
+    let (_, argv_legacy) = h.capture_argv("restart");
+    assert!(
+        argv_legacy
+            .windows(2)
+            .any(|w| w == ["--tool", "/userdata/custom/tool.json"]),
+        "{argv_legacy:?}"
+    );
+    assert!(
+        argv_legacy
+            .windows(2)
+            .any(|w| w == ["--tool-url", "ws://10.8.0.138/ws"]),
+        "{argv_legacy:?}"
+    );
+
+    // Hostile tool.url with spaces, shell substitution, and embedded D2 flag must never execute
+    // shell syntax, must stay a single argv token, and must be rejected cleanly by real `armd`.
+    let marker = h.dir.path().join("tool_url_injected");
+    let hostile_url = format!(
+        "10.8.0.137 $(touch {}) ; --test-fail-executor-startup",
+        marker.display()
+    );
+    h.write_config(&serde_json::json!({
+        "arm": {
+            "follower_model": "rebot-dm",
+            "serial_port": "can_missing0"
+        },
+        "tool": {
+            "path": "electronic-sucker",
+            "url": hostile_url
+        }
+    }));
+    let (_, argv_hostile) = h.capture_argv("restart");
+    assert!(!marker.exists(), "tool.url must never execute shell substitution");
+    assert!(
+        !argv_hostile.iter().any(|a| a == "--test-fail-executor-startup"),
+        "hostile tool.url must never split into a standalone flag: {argv_hostile:?}"
+    );
+    assert!(
+        argv_hostile
+            .windows(2)
+            .any(|w| w == ["--tool-url", hostile_url.as_str()]),
+        "hostile tool.url must remain a single verbatim --tool-url token: {argv_hostile:?}"
+    );
+    let hostile_out = assert_armd_disarmed(&argv_hostile, true, &h.config_path);
+    assert!(
+        hostile_out.contains("whitespace is not allowed in host"),
+        "real armd must reject whitespace in hostile tool.url cleanly: {hostile_out}"
+    );
+}
 }

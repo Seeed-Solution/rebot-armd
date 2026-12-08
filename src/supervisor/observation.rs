@@ -790,6 +790,27 @@ impl ArmSupervisor {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn set_tool_io(&self, rt: Arc<crate::tool_io::ToolIoRuntime>) {
+        if let Ok(mut guard) = self.tool_io.write() {
+            *guard = Some(rt);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn tool_io(&self) -> Option<Arc<crate::tool_io::ToolIoRuntime>> {
+        self.tool_io.read().ok().and_then(|g| g.clone())
+    }
+
+    /// Overlay the off-RT external end-effector state onto an observation snapshot.
+    /// Zero-cost when no external end-effector is attached; NEVER called on `armd-control`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn attach_tool_io_off_rt(&self, obs: &mut ArmObservation) {
+        if let Some(rt) = self.tool_io() {
+            obs.tool_io = Some(rt.observation());
+        }
+    }
+
     /// The current observation, without the supervisor lock while the control loop runs
     /// (`GET /api/v1/observation`).
     pub async fn observation(&self) -> Result<ArmObservation, ArmError> {
@@ -798,6 +819,8 @@ impl ArmSupervisor {
             Fresh::Locked(inner) => inner.current_observation(),
         };
         self.apply_observation_overlays_off_rt(&mut obs);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.attach_tool_io_off_rt(&mut obs);
         Ok(obs)
     }
 
@@ -1074,6 +1097,10 @@ impl ArmSupervisor {
     pub async fn schema(&self) -> Result<ObservationSchema, ArmError> {
         let mut schema = self.owner_schema().await?;
         schema.ui.wasm_jog = Some(self.wasm_jog_capability());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            schema.capabilities.tool_io = self.tool_io().is_some();
+        }
         Ok(schema)
     }
 

@@ -261,6 +261,9 @@ pub struct ArmObservation {
     /// Active or most recent policy-runtime run; omitted when none has run or feature disabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<PolicyObservation>,
+    /// External non-joint end-effector I/O state (e.g. Electronic-Sucker); omitted when unattached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_io: Option<ToolIoObservation>,
     /// Reason the lease watchdog held position instead of starting a park (for example
     /// `"configuration reconciliation active"` or `"configuration hold active"`),
     /// cleared on fault clear or subsequent park; omitted when null.
@@ -298,6 +301,41 @@ pub struct ArmObservation {
     pub(crate) workspace_violation_spare: WorkspaceViolationSpare,
 }
 
+/// Observable state of an external non-joint end-effector (e.g. Electronic-Sucker).
+///
+/// `vacuum` and `vacuum_engaged` align directly with `ToolManifest.io` channel semantics.
+/// Always populated off-RT (never allocated or mutated inside `armd-control`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ToolIoObservation {
+    pub kind: String,
+    /// Link/authority state: `"disconnected" | "connecting" | "ready" | "control_busy" | "preempted"`.
+    pub link: String,
+    /// Open-loop commanded vacuum actuation (`actuating_mask != 0`).
+    pub vacuum: bool,
+    /// Sensor-verified vacuum grasp state (`None` when no negative-pressure sensor is installed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vacuum_engaged: Option<bool>,
+    /// Bitmask of zones actively engaging (bit 0 = Zone 1, bit 1 = Zone 2).
+    #[serde(default)]
+    pub actuating_mask: u32,
+    /// Bitmask of zones actively venting/releasing.
+    #[serde(default)]
+    pub venting_mask: u32,
+    /// Bitmask of sensor-verified engaged zones (0 when open-loop).
+    #[serde(default)]
+    pub engaged_mask: u32,
+    /// True while safety interlock is holding vacuum under `BoundedRetention` (E-stop or park).
+    #[serde(default)]
+    pub retention_active: bool,
+    /// Remaining seconds in bounded E-stop retention window (omitted when not in E-stop retention).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_remaining_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub vendor_diag: serde_json::Value,
+}
+
 fn is_zero_u64(v: &u64) -> bool { *v == 0 }
 
 impl ArmObservation {
@@ -318,7 +356,7 @@ impl ArmObservation {
             action: None, previous_action: None, control_mode: ControlMode::default(), gravity_comp: GravityCompObservation::default(),
             driver_range_check: None, lease_holder: None, motion_limit: None, workspace_violation: None, motor_errors: Vec::new(),
             fault: None, faults: crate::safety::FaultCodeList::empty(), residual_torques: None, collision: None, power: None, gripper_zero: None, tcp: None, gripper: None,
-            loads: None, policy: None, watchdog_park_blocked_reason: None, safety_log_dropped: 0,
+            loads: None, policy: None, tool_io: None, watchdog_park_blocked_reason: None, safety_log_dropped: 0,
             effective_owner: EffectiveOwner::Legacy,
             owner_reason: OwnerReason::Default,
             motor_settings: None,
@@ -482,4 +520,4 @@ impl ArmObservation {
     }
 }
 
-crate::fieldwise_clone!(ArmObservation { safe_hold, can, feetech_qualification, feetech_servo_limits, feetech_limit_spare, model_rev, timestamp, positions, velocities, torques, temperatures, is_torqued, safety_state, epoch_id, gravity_compensated, gravity_torques, driver_capabilities, enable_state, feedback_age_ms, disable_pending, feedback_valid, commanded_positions, stop_generation, jog_gen, jog_cause, jog_echo, action, previous_action, control_mode, gravity_comp, driver_range_check, lease_holder, motion_limit, workspace_violation, motor_errors, fault, faults, residual_torques, collision, power, gripper_zero, tcp, gripper, loads, policy, watchdog_park_blocked_reason, safety_log_dropped, effective_owner, owner_reason, motor_settings, position_inhibits, isolated_axes, rt_admission_metrics, safety_text_spare, workspace_violation_spare });
+crate::fieldwise_clone!(ArmObservation { safe_hold, can, feetech_qualification, feetech_servo_limits, feetech_limit_spare, model_rev, timestamp, positions, velocities, torques, temperatures, is_torqued, safety_state, epoch_id, gravity_compensated, gravity_torques, driver_capabilities, enable_state, feedback_age_ms, disable_pending, feedback_valid, commanded_positions, stop_generation, jog_gen, jog_cause, jog_echo, action, previous_action, control_mode, gravity_comp, driver_range_check, lease_holder, motion_limit, workspace_violation, motor_errors, fault, faults, residual_torques, collision, power, gripper_zero, tcp, gripper, loads, policy, tool_io, watchdog_park_blocked_reason, safety_log_dropped, effective_owner, owner_reason, motor_settings, position_inhibits, isolated_axes, rt_admission_metrics, safety_text_spare, workspace_violation_spare });

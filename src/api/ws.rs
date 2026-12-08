@@ -39,6 +39,7 @@ use config::*;
 mod servo;
 #[allow(unused_imports)]
 use servo::*;
+pub(crate) mod tool_io;
 mod reject;
 #[allow(unused_imports)]
 use reject::*;
@@ -1279,6 +1280,7 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
                         }
                         writer_ack_tracker.redact_obs(&mut obs);
                         writer_supervisor.stamp_motor_settings_publish_age(&mut obs);
+                        writer_supervisor.attach_tool_io_off_rt(&mut obs);
                         writer_supervisor.hub().kin_model().filter_sampled(
                             &mut obs.model_rev,
                             writer_supervisor.owner_mode() == crate::supervisor::OWNER_EXECUTOR,

@@ -440,6 +440,8 @@ impl ArmSupervisor {
             detached_torque_pending_atomic,
             driver_lock_attempts,
             cell: std::sync::RwLock::new(None),
+            #[cfg(not(target_arch = "wasm32"))]
+            tool_io: std::sync::RwLock::new(None),
             internal_fault_lane,
             legacy_safe_hold: Arc::clone(&legacy_safe_hold),
             safe_hold_routing: arc_swap::ArcSwap::from_pointee(
