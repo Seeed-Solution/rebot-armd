@@ -402,8 +402,12 @@ function renderSuctionPanel(live, ctrl) {
   }
   if (!isSuction) return;
 
+  const disabledReason = !io && S.caps && S.caps.tool_io === false && S.caps.tool_io_reason ? String(S.caps.tool_io_reason) : '';
+  const disabledInRelease = disabledReason === 'disabled_in_release';
   const link = (io && io.link) || 'disconnected';
-  const badgeText = !io ? '未接入' : link === 'ready' ? '已连接' : link === 'control_busy' ? '槽位占用' : link === 'preempted' ? '被抢占' : link === 'connecting' ? '连接中' : '未连接';
+  const badgeText = disabledInRelease
+    ? (typeof LANG !== 'undefined' && LANG === 'en' ? 'Unavailable (disabled_in_release)' : '不可用 (disabled_in_release)')
+    : !io ? '未接入' : link === 'ready' ? '已连接' : link === 'control_busy' ? '槽位占用' : link === 'preempted' ? '被抢占' : link === 'connecting' ? '连接中' : '未连接';
   const badgeCls = 'suction-badge ' + (link === 'ready' ? 'ok' : (link === 'control_busy' || link === 'connecting') ? 'warn' : 'bad');
   const act = (io && io.actuating_mask) || 0;
   const vent = (io && io.venting_mask) || 0;
@@ -433,7 +437,11 @@ function renderSuctionPanel(live, ctrl) {
 
   for (const pfx of ['s', 'ex']) {
     const badge = $(pfx + '-suction-link');
-    if (badge) { setText(badge, badgeText); badge.className = badgeCls; }
+    if (badge) {
+      setText(badge, badgeText);
+      badge.className = badgeCls;
+      if (badge.dataset) badge.dataset.reason = disabledReason;
+    }
     updateZone($(pfx + '-suction-z1'), 1, 'Z1');
     updateZone($(pfx + '-suction-z2'), 2, 'Z2');
     const retEl = $(pfx + '-suction-ret');
