@@ -149,7 +149,13 @@ pub(super) fn probe_stalled_writer_disarmed(
                 .map_or(base_window, |td| base_window.min(td))
         }
     };
-    core_is_confirmed_disarmed_or_probe_with_live_deadline(core, base_window, &live_deadline)
+    let ok = core_is_confirmed_disarmed_or_probe_with_live_deadline(core, base_window, &live_deadline);
+    if !ok {
+        if let Some((code, mask)) = core.take_disarm_probe_failure() {
+            lifecycle.safe_hold.record_disarm_probe_failure(code, mask);
+        }
+    }
+    ok
 }
 
 pub(super) fn finish_disarmed_exit(

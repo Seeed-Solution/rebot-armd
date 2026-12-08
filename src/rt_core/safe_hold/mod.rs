@@ -120,6 +120,7 @@ pub struct SafeHoldControl {
     /// once on SAFE-HOLD exit after process exit was requested, or read by callers).
     process_exit_outcome_code: AtomicU8,
     process_exit_outcome: Mutex<Option<PanicDisableOutcome>>,
+    disarm_probe_failure: AtomicU64,
 }
 
 const OUTCOME_NONE: u8 = 0;
@@ -172,6 +173,7 @@ impl SafeHoldControl {
             exited: AtomicBool::new(false),
             process_exit_outcome_code: AtomicU8::new(OUTCOME_NONE),
             process_exit_outcome: Mutex::new(None),
+            disarm_probe_failure: AtomicU64::new(0),
         }
     }
 
@@ -281,6 +283,33 @@ impl SafeHoldControl {
     #[inline]
     pub(crate) fn mark_torque_unproven(&self) {
         self.torque_unproven.store(true, Ordering::Release);
+    }
+
+    /// Record a failed RT disarm probe `(reason_code, axis_mask)` lock-free for off-thread logging.
+    #[inline]
+    pub(crate) fn record_disarm_probe_failure(&self, code: u8, mask: u64) {
+        if code != 0 {
+            let encoded = (u64::from(code) << 56) | (mask & ((1u64 << 56) - 1));
+            self.disarm_probe_failure.store(encoded, Ordering::Release);
+        }
+    }
+
+    /// Drain and log once from a non-RT thread if an RT disarm probe failure was recorded.
+    pub(crate) fn log_disarm_probe_failure_once(&self) {
+        let encoded = self.disarm_probe_failure.swap(0, Ordering::AcqRel);
+        if encoded == 0 {
+            return;
+        }
+        let code = (encoded >> 56) as u8;
+        let mask = encoded & ((1u64 << 56) - 1);
+        let reason = match code {
+            1 => "zero wall-clock budget",
+            2 => "deadline expired before disarm confirmation",
+            3 => "observed energized or faulted axis",
+            4 => "observed adverse position status",
+            _ => "unconfirmed",
+        };
+        tracing::warn!(reason_code = code, axis_mask = mask, "RT read-only disarm probe failed ({reason}); retaining SAFE-HOLD");
     }
 
     #[inline]

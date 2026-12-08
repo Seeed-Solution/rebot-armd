@@ -21,6 +21,11 @@ const PROBE_INTAKE_PROBES: u16 = 4;
 const PROBE_READ_PROBES: u16 = 17;
 const PROBE_TX_WINDOW: Duration = Duration::from_micros(2500);
 const PROBE_CLOSE_RESERVE: Duration = Duration::from_micros(500);
+const PROBE_WAIT_SLICE: Duration = Duration::from_millis(2);
+const PROBE_FAIL_ZERO_BUDGET: u8 = 1;
+const PROBE_FAIL_DEADLINE: u8 = 2;
+const PROBE_FAIL_ENERGIZED_OR_FAULT: u8 = 3;
+const PROBE_FAIL_ADVERSE_POS: u8 = 4;
 
 enum StepOutcome { Continue, Sleep, AbortFail }
 
@@ -146,11 +151,12 @@ impl<T: Transport> FeetechArmDriver<T> {
         {
             return false;
         }
+        self.rt.last_disarm_probe_failure = None;
         let now_wall = Instant::now();
         let eff_wall = wall_deadline.min(live_deadline());
         let budget = eff_wall.saturating_duration_since(now_wall).min(SHUTDOWN_DISARM_PROOF_WINDOW);
         if budget.is_zero() {
-            tracing::warn!(axes = n, "Feetech read-only disarm probe skipped: zero wall-clock budget");
+            self.rt.last_disarm_probe_failure = Some((PROBE_FAIL_ZERO_BUDGET, self.axis_mask()));
             return false;
         }
         if self.line.is_in_release() {
@@ -216,10 +222,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         }
 
         if self.probe_disarm_proven(&committed_probe_reads[..n], dl) { return true; }
-        tracing::warn!(
-            axes = n, quarantined = self.line.is_quarantined(), feedback_valid = self.is_feedback_valid(),
-            "Feetech read-only disarm probe did not confirm disarm before deadline"
-        );
+        self.rt.last_disarm_probe_failure = Some((PROBE_FAIL_DEADLINE, self.axis_mask()));
         false
     }
 
@@ -288,11 +291,23 @@ impl<T: Transport> FeetechArmDriver<T> {
                     guard.sequence_open = true;
                 }
                 let mut frames = RxSinkBuf::new(guard.line.clock_now());
-                let pumped = guard.line.pump_bounded(
-                    PumpBudget { max_probes: PROBE_READ_PROBES, deadline: exchange_cutoff, allow_bounded_wait: true },
-                    &mut frames,
-                    &mut || Instant::now() < dl.eff_wall(),
-                );
+                let mut pumped = Ok(Default::default());
+                while guard.line.has_exchange()
+                    && guard.line.clock_now() < exchange_cutoff
+                    && Instant::now() < dl.eff_wall()
+                {
+                    pumped = guard.line.pump_bounded_sliced(
+                        PumpBudget { max_probes: PROBE_READ_PROBES, deadline: exchange_cutoff, allow_bounded_wait: true },
+                        PROBE_WAIT_SLICE,
+                        &mut frames,
+                        &mut || Instant::now() < dl.eff_wall(),
+                    );
+                    match &pumped {
+                        Ok(out) if out.saw_empty || out.fenced || out.budget_exhausted => break,
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
                 let closure = guard.line.close_exchange(Some(exchange_cutoff));
                 let complete = pumped.is_ok()
                     && !tx.overran_deadline && !tx.overran_closure
@@ -357,7 +372,7 @@ impl<T: Transport> FeetechArmDriver<T> {
                 if negative_axes != 0 {
                     self.invalidate_probe_axes(negative_axes, false);
                     self.publish_probe_off_only();
-                    tracing::warn!(negative_axes, "Feetech read-only disarm probe observed energized or faulted axis");
+                    self.rt.last_disarm_probe_failure = Some((PROBE_FAIL_ENERGIZED_OR_FAULT, negative_axes));
                     return StepOutcome::AbortFail;
                 }
                 for (axis, &prev_seq) in before_seq.iter().enumerate().take(n) {
@@ -463,7 +478,7 @@ impl<T: Transport> FeetechArmDriver<T> {
         }
         if adverse_pos_axes != 0 {
             self.invalidate_probe_axes(adverse_pos_axes, true);
-            tracing::warn!(adverse_pos_axes, "Feetech read-only disarm probe observed adverse position status");
+            self.rt.last_disarm_probe_failure = Some((PROBE_FAIL_ADVERSE_POS, adverse_pos_axes));
             return StepOutcome::AbortFail;
         }
         StepOutcome::Continue
