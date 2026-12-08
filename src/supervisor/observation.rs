@@ -1100,6 +1100,11 @@ impl ArmSupervisor {
         #[cfg(not(target_arch = "wasm32"))]
         {
             schema.capabilities.tool_io = self.tool_io().is_some();
+            if !schema.capabilities.tool_io && schema.active_tool.kind == "suction" {
+                schema.capabilities.tool_io_reason = Some("disabled_in_release".to_string());
+            } else {
+                schema.capabilities.tool_io_reason = None;
+            }
         }
         Ok(schema)
     }

@@ -1224,6 +1224,8 @@ Codes that only appear in `action.code`: `COLLISION`, `TORQUE_LIMIT`, `POWER_LIM
 
 ## External suction tool I/O
 
+> Note: Tool I/O (electronic sucker) is disabled in 1.6.7; enabled after the dispatch-authority redesign.
+
 `GET /api/v1/tool/io` returns `{"attached": bool, "tool_io": ...}`. When an external tool
 adapter is attached via `--tool <suction tool.json> --tool-url <URL>`, `GET /api/v1/observation`
 and WS observation frames carry `tool_io` (omitted when unattached), and

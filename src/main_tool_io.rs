@@ -1,39 +1,14 @@
-/// Spawn the off-RT external end-effector I/O adapter and `BoundedRetention` safety interlock.
+/// External end-effector I/O runtime spawn (disabled in this release pending safety review).
 fn spawn_tool_io_runtime(
-    supervisor: &Arc<ArmSupervisor>,
+    _supervisor: &Arc<ArmSupervisor>,
     backend: Option<ToolIoBackendConfig>,
     active_tool_is_suction: bool,
-    active_tool_id: &str,
+    _active_tool_id: &str,
 ) -> Option<Arc<armd::tool_io::ToolIoRuntime>> {
-    let rt = backend.map(|cfg| {
-        let ee: armd::tool_io::EndEffectorHandle = match cfg {
-            ToolIoBackendConfig::ElectronicSucker(es) => {
-                info!(
-                    "Starting Electronic-Sucker WS adapter + BoundedRetention safety interlock (off-RT) -> {}",
-                    es.control_ws_url(false)
-                );
-                Arc::new(armd::tool_io::ElectronicSuckerWsAdapter::spawn(es))
-            }
-            ToolIoBackendConfig::SimIo(sim) => {
-                info!(
-                    "Starting MuJoCo SimIoAdapter + BoundedRetention safety interlock (off-RT) -> {}",
-                    sim.io_url
-                );
-                Arc::new(armd::tool_io::SimIoAdapter::spawn(sim))
-            }
-        };
-        let rt = armd::tool_io::ToolIoRuntime::new(ee, armd::tool_io::ToolIoSafetyConfig::default());
-        supervisor.set_tool_io(rt.clone());
-        rt.spawn_interlock(supervisor.clone());
-        rt
-    });
-    if rt.is_none() && active_tool_is_suction {
-        warn!(
-            "Active tool '{}' has kind='suction' without --tool-url / ARMD_TOOL_URL; external suction controller is not attached",
-            active_tool_id
-        );
+    if backend.is_some() || active_tool_is_suction {
+        warn!("tool I/O is disabled in this release (pending safety review); electronic-sucker not started");
     }
-    rt
+    None
 }
 
 /// Authorize and execute tool I/O teardown after daemon shutdown finalization.
@@ -412,5 +387,93 @@ mod tool_io_cli_tests {
             assert!(mock.calls().is_empty(), "unconfirmed disarm must NOT vent");
             assert!(!mock.keepalive());
         }
+    }
+
+    #[derive(Clone, Default)]
+    struct TestLogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    struct TestLogWriter(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for TestLogWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TestLogCapture {
+        type Writer = TestLogWriter;
+        fn make_writer(&'a self) -> Self::Writer {
+            TestLogWriter(Arc::clone(&self.0))
+        }
+    }
+
+    #[test]
+    fn spawn_tool_io_runtime_is_disabled_for_suction_and_silent_for_stock() {
+        const DISABLED_WARN: &str =
+            "tool I/O is disabled in this release (pending safety review); electronic-sucker not started";
+
+        let capture = TestLogCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(capture.clone())
+            .with_ansi(false)
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            // Stock config: returns None, leaves tool_io unattached, logs no warning.
+            let stock_sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
+            assert!(spawn_tool_io_runtime(&stock_sup, None, false, "default").is_none());
+            assert!(stock_sup.tool_io().is_none());
+            assert!(
+                capture.0.lock().unwrap().is_empty(),
+                "stock config must not log a tool_io warning"
+            );
+
+            // Configured suction tool without backend and with both backend variants:
+            // returns None, never attaches tool_io, never panics/aborts (even without a Tokio runtime),
+            // and logs the disabled warning once per call.
+            let suction_cfg = applied_electronic_sucker_config();
+            let suction_sup = Arc::new(ArmSupervisor::new(suction_cfg.clone()));
+
+            assert!(spawn_tool_io_runtime(&suction_sup, None, true, "electronic_sucker").is_none());
+            assert!(suction_sup.tool_io().is_none());
+
+            let es_backend = resolve_tool_io_config_with_env(
+                &suction_cfg,
+                Some("ws://10.8.0.137/ws"),
+                None,
+            )
+            .unwrap();
+            assert!(es_backend.is_some());
+            assert!(
+                spawn_tool_io_runtime(&suction_sup, es_backend, true, "electronic_sucker")
+                    .is_none()
+            );
+            assert!(suction_sup.tool_io().is_none());
+
+            let sim_backend = resolve_tool_io_config_with_env(
+                &suction_cfg,
+                Some("sim://127.0.0.1:8090"),
+                None,
+            )
+            .unwrap();
+            assert!(sim_backend.is_some());
+            assert!(
+                spawn_tool_io_runtime(&suction_sup, sim_backend, true, "electronic_sucker")
+                    .is_none()
+            );
+            assert!(suction_sup.tool_io().is_none());
+        });
+
+        let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            logs.matches(DISABLED_WARN).count(),
+            3,
+            "expected one disabled warning per suction/backend call, got logs:\n{logs}"
+        );
     }
 }

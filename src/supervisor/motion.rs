@@ -538,11 +538,11 @@ impl SupervisorInner {
                         })
                         .collect();
                     let mut home = self.config.resting_positions().to_vec();
-                    let mut start_vel = self.commanded_velocities.clone();
+                    let mut start_vel = std::borrow::Cow::Borrowed(self.commanded_velocities.as_slice());
                     if self.config.active_tool.kind == "suction" {
                         if let Some(g) = self.config.gripper_index().filter(|&g| g < home.len() && g < clamped_start.len()) {
                             home[g] = clamped_start[g];
-                            if g < start_vel.len() { start_vel[g] = 0.0; }
+                            if g < start_vel.len() { start_vel.to_mut()[g] = 0.0; }
                         }
                     }
                     if let Ok(traj) = TrajectoryPlanner::plan(&clamped_start, &start_vel, &home, &vec![0.0; self.config.dof], Some(1.5), &self.planning_limits()) {

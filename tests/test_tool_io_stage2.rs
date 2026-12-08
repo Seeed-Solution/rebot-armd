@@ -996,3 +996,168 @@ async fn suction_home_park_j7_freeze_zeroes_start_velocity_and_allows_small_j7_d
         }
     }
 }
+
+#[tokio::test]
+async fn suction_tool_io_disabled_in_release_reports_reason_and_refuses_commands() {
+    let sup = Arc::new(ArmSupervisor::new(suction_config()));
+    let handle = sup
+        .start_executor(armd::rt_core::executor::ExecutorConfig::for_tests(
+            Duration::from_millis(5),
+        ))
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while sup.hub().latest().is_none() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let app = create_router(sup.clone(), OperatorAuth::disabled());
+
+    // 1. Observation omits `tool_io` when tool I/O is not attached.
+    let obs_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/observation")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(obs_resp.status(), StatusCode::OK);
+    let obs_json = json_body(obs_resp).await;
+    assert!(
+        !obs_json.as_object().unwrap().contains_key("tool_io"),
+        "observation must omit tool_io when disabled: {obs_json}"
+    );
+
+    // 2. Schema reports capabilities.tool_io=false and capabilities.tool_io_reason="disabled_in_release".
+    let schema_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/observation/schema")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(schema_resp.status(), StatusCode::OK);
+    let schema = json_body(schema_resp).await;
+    assert_eq!(schema["active_tool"]["kind"], "suction");
+    assert_eq!(schema["capabilities"]["tool_io"], false);
+    assert_eq!(schema["capabilities"]["tool_io_reason"], "disabled_in_release");
+
+    let direct_schema = sup.schema().await.unwrap();
+    assert!(!direct_schema.capabilities.tool_io);
+    assert_eq!(
+        direct_schema.capabilities.tool_io_reason.as_deref(),
+        Some("disabled_in_release")
+    );
+
+    // Stock config must omit `tool_io_reason`.
+    let stock_sup = Arc::new(ArmSupervisor::new(ArmConfig::rebot_dm()));
+    let stock_schema = serde_json::to_value(stock_sup.schema().await.unwrap()).unwrap();
+    assert_eq!(stock_schema["capabilities"]["tool_io"], false);
+    assert!(
+        !stock_schema["capabilities"]
+            .as_object()
+            .unwrap()
+            .contains_key("tool_io_reason"),
+        "stock schema must omit tool_io_reason: {}",
+        stock_schema["capabilities"]
+    );
+
+    // 3. GET /api/v1/tool/io reports attached=false, tool_io=null, reason="disabled_in_release".
+    let tio_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/tool/io")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tio_resp.status(), StatusCode::OK);
+    let tio = json_body(tio_resp).await;
+    assert_eq!(tio["attached"], false);
+    assert!(tio["tool_io"].is_null());
+    assert_eq!(tio["reason"], "disabled_in_release");
+
+    // 4. REST POST /api/v1/tool/io/release is refused with UNSUPPORTED.
+    let rest_rel = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/tool/io/release")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"zone":"all","vent_ms":800}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rest_rel.status(), StatusCode::BAD_REQUEST);
+    let rest_rel_json = json_body(rest_rel).await;
+    assert_eq!(rest_rel_json["code"], "UNSUPPORTED");
+
+    // 5. WS /api/v1/tool/io and /api/v1/tool/io/release are refused with UNSUPPORTED.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (mut ws, _) = connect_async(format!("ws://{addr}/api/v1/ws"))
+        .await
+        .unwrap();
+    ws.send(WsMessage::Text(
+        json!({"type": "acquire_lease", "client_id": "op-disabled"})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let granted = recv_ws_reply(&mut ws, &["lease_granted"]).await;
+    let gen = granted["generation"].as_u64().unwrap();
+
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "command",
+            "request_id": 1,
+            "generation": gen,
+            "path": "/api/v1/tool/io",
+            "body": {"action": "engage", "zone": "all", "hold_ms": 0}
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let ws_tio_rej = recv_ws_reply(&mut ws, &["command_ack", "command_reject"]).await;
+    assert_eq!(ws_tio_rej["type"], "command_reject");
+    assert_eq!(ws_tio_rej["status"], 400);
+    assert_eq!(ws_tio_rej["code"], "UNSUPPORTED");
+
+    ws.send(WsMessage::Text(
+        json!({
+            "type": "command",
+            "request_id": 2,
+            "path": "/api/v1/tool/io/release",
+            "body": {"zone": "all", "vent_ms": 800}
+        })
+        .to_string()
+        .into(),
+    ))
+    .await
+    .unwrap();
+    let ws_rel_rej = recv_ws_reply(&mut ws, &["command_ack", "command_reject"]).await;
+    assert_eq!(ws_rel_rej["type"], "command_reject");
+    assert_eq!(ws_rel_rej["status"], 400);
+    assert_eq!(ws_rel_rej["code"], "UNSUPPORTED");
+
+    server.abort();
+    handle.stop_and_join();
+}

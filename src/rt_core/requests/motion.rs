@@ -621,8 +621,8 @@ pub fn prepare_motion(snap: &MotionPlanSnapshot, req: &MotionRequest) -> Result<
     };
     let requested_unfiltered = target.clone();
     if !is_park { filter_hold_targets(snap.torque_hold, snap.power_hold, &mut target); }
-    let mut start_vel = snap.commanded_velocities.clone();
-    if let Some(g) = frozen_j7.filter(|&g| g < start_vel.len()) { start_vel[g] = 0.0; }
+    let mut start_vel = std::borrow::Cow::Borrowed(snap.commanded_velocities.as_slice());
+    if let Some(g) = frozen_j7.filter(|&g| g < start_vel.len()) { start_vel.to_mut()[g] = 0.0; }
     let zeros = vec![0.0f32; dof];
     let traj = TrajectoryPlanner::plan(&start, &start_vel, &target, &zeros, duration_secs, &limits)?;
     let (traj, power_scale) = match crate::power::power_fit_quintic_with(

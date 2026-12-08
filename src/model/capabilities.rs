@@ -205,6 +205,9 @@ pub struct Capabilities {
     /// External non-joint end-effector I/O (`/api/v1/tool/io`).
     #[serde(default)]
     pub tool_io: bool,
+    /// Reason `tool_io` is unavailable when disabled (omitted when available or not applicable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_io_reason: Option<String>,
 }
 
 /// Policy-runtime features compiled into this armd instance.
@@ -331,6 +334,7 @@ impl Capabilities {
             policy_runtime,
             cell: None,
             tool_io: false,
+            tool_io_reason: None,
         }
     }
 }

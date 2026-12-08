@@ -1,5 +1,7 @@
 # Integrating an External End-Effector Tool Pack
 
+> Note: Tool I/O (electronic sucker) is disabled in 1.6.7; enabled after the dispatch-authority redesign.
+
 Every non-jaw tool pack (`tool.json`) is mutually exclusive with the stock jaw gripper: one arm
 runs one active end-effector at a time. Follow these steps when adding a new external I/O
 end-effector (vacuum suction, screwdriver, etc.) to `rebot-armd`.

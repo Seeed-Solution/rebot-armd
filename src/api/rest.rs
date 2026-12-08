@@ -1433,6 +1433,7 @@ pub async fn get_tool_io(
         None => Ok(Json(serde_json::json!({
             "attached": false,
             "tool_io": serde_json::Value::Null,
+            "reason": "disabled_in_release",
         }))
         .into_response()),
     }

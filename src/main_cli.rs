@@ -429,6 +429,7 @@ fn apply_cli_tool_with_env(
     Ok(updated)
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ToolIoBackendConfig {
     ElectronicSucker(armd::tool_io::ElectronicSuckerConfig),
