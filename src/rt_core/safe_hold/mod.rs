@@ -430,6 +430,7 @@ pub struct SafeHoldBuffers {
     pub last_fresh_positions: [Option<f32>; MAX_DOF],
     hold_targets: [JointTarget; MAX_DOF],
     startup_hold_mask: Option<u64>,
+    startup_all_off_entry: bool,
     periodic_driver_io_allowed: bool,
     startup_first_release: bool,
     feedback_sequences: Vec<u64>,
@@ -471,6 +472,7 @@ impl SafeHoldBuffers {
             gripper_index,
             last_fresh_positions: [None; MAX_DOF],
             startup_hold_mask: None,
+            startup_all_off_entry: false,
             periodic_driver_io_allowed: true,
             startup_first_release: true,
             hold_targets: std::array::from_fn(|_| JointTarget::position(0.0)),
@@ -507,6 +509,7 @@ impl SafeHoldBuffers {
 
     pub(crate) fn allow_regular_hold(&mut self) {
         self.startup_hold_mask = None;
+        self.startup_all_off_entry = false;
     }
 
     pub(crate) fn set_periodic_driver_io_allowed(&mut self, allowed: bool) {
@@ -515,6 +518,7 @@ impl SafeHoldBuffers {
 
     pub(crate) fn restrict_startup_hold(&mut self, ctrl: &SafeHoldControl, mask: u64) {
         self.startup_hold_mask = Some(mask);
+        self.startup_all_off_entry = mask == 0;
         self.publish_startup_hold_unconfirmed(ctrl);
     }
 
@@ -951,24 +955,28 @@ impl SafeHoldBuffers {
                 }
             }
         }
-        if drv.rt_ext().is_some() {
-            drv.feedback_seqs_into(&mut self.feedback_sequences);
+        let startup_all_off_detached = self.startup_all_off_entry
+            && ctrl.reason() == SafeHoldReason::StartupEnergized
+            && self.startup_hold_mask == Some(0);
+        if startup_all_off_detached {
+            if drv.rt_ext().is_some() {
+                drv.feedback_seqs_into(&mut self.feedback_sequences);
+            } else {
+                self.feedback_sequences.clear();
+            }
+            self.operator_release.observe_bus_loss_recovery(
+                drv,
+                ctrl,
+                all_bus_fresh,
+                rx_ok,
+                ledger.rx_exhausted(),
+                &self.rx_states,
+                &self.ages_buf,
+                &self.feedback_sequences,
+            );
         } else {
-            self.feedback_sequences.clear();
+            self.operator_release.clear_bus_loss_recovery();
         }
-        let startup_all_off_detached =
-            ctrl.reason() == SafeHoldReason::StartupEnergized && self.startup_hold_mask == Some(0);
-        self.operator_release.observe_bus_loss_recovery(
-            drv,
-            ctrl,
-            startup_all_off_detached,
-            all_bus_fresh,
-            rx_ok,
-            ledger.rx_exhausted(),
-            &self.rx_states,
-            &self.ages_buf,
-            &self.feedback_sequences,
-        );
 
         let release_status = ctrl.operator_release_status();
         let all_axes = (1u64 << dof) - 1;

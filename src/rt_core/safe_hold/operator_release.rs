@@ -342,12 +342,15 @@ impl OperatorRelease {
         self.bus_loss_recovery.proven
     }
 
+    pub(super) fn clear_bus_loss_recovery(&mut self) {
+        self.bus_loss_recovery.proven = false;
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn observe_bus_loss_recovery(
         &mut self,
         drv: &dyn ArmDriver,
         ctrl: &SafeHoldControl,
-        startup_all_off_detached: bool,
         all_bus_fresh: bool,
         rx_ok: bool,
         rx_exhausted: bool,
@@ -409,8 +412,7 @@ impl OperatorRelease {
             }
         }
 
-        tracker.proven = startup_all_off_detached
-            && ctrl.bus_loss_latched()
+        tracker.proven = ctrl.bus_loss_latched()
             && tracker.consecutive_full_rounds >= 2
             && tracker.last_failed_feedback_drv_at.is_some_and(|since| {
                 drv.rt_ext()
