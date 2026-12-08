@@ -105,7 +105,7 @@ async fn feetech_survey_rotating_misses_never_union_across_attempts_and_enter_sa
     assert_eq!(status.safe_hold_state, "active");
     assert_eq!(status.safe_hold_reason, Some("startup_energized"));
     assert!(
-        survey_idx.load(Ordering::Relaxed) >= usize::from(SETTLING_RESURVEYS) + 1,
+        survey_idx.load(Ordering::Relaxed) > usize::from(SETTLING_RESURVEYS),
         "expected full settling resurveys before SAFE-HOLD"
     );
 }
