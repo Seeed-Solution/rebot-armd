@@ -8,9 +8,9 @@ use armd::driver::FeetechArmDriver;
 use armd::model::ArmConfig;
 use armd::protocol::feetech::*;
 use armd::rt_core::broker::{Authority, ClientId, Reply, TransitionOp};
-use armd::rt_core::executor::{ExecutorConfig, PanicPolicy, PersistTestHooks};
+use armd::rt_core::executor::{ExecutorClock, ExecutorConfig, PanicPolicy, PersistTestHooks};
 use armd::safety::FaultCode;
-use armd::transport::{BoundedIoError, Transport, TransportError};
+use armd::transport::{BoundedIoError, DriverClock, MockClock, Transport, TransportError};
 use armd::ArmSupervisor;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -181,8 +181,68 @@ impl BusWire {
     }
 }
 
+struct PacedMockClock {
+    mock: MockClock,
+}
+
+impl PacedMockClock {
+    fn new() -> Self {
+        Self {
+            mock: MockClock::new(),
+        }
+    }
+
+    fn mock(&self) -> MockClock {
+        self.mock.clone()
+    }
+}
+
+impl ExecutorClock for PacedMockClock {
+    fn now(&self) -> Instant {
+        self.mock.now()
+    }
+
+    fn now_ns(&self) -> u64 {
+        u64::try_from(self.mock.elapsed().as_nanos()).expect("clock overflow")
+    }
+
+    fn sleep_until_ns(&self, target: u64, stop: &AtomicBool) -> bool {
+        let now = self.now_ns();
+        if target <= now || stop.load(Ordering::Acquire) {
+            return false;
+        }
+        self.sleep(Duration::from_nanos(target - now), stop);
+        true
+    }
+
+    fn sleep(&self, duration: Duration, stop: &AtomicBool) {
+        if !stop.load(Ordering::Acquire) {
+            std::thread::sleep(duration.min(Duration::from_millis(2)));
+            self.mock.advance(duration);
+        }
+    }
+}
+
 struct ScriptedBus {
     wire: Arc<Mutex<BusWire>>,
+    clock: Option<MockClock>,
+}
+
+impl ScriptedBus {
+    fn wall(wire: Arc<Mutex<BusWire>>) -> Self {
+        Self { wire, clock: None }
+    }
+
+    fn with_clock(wire: Arc<Mutex<BusWire>>, clock: MockClock) -> Self {
+        Self {
+            wire,
+            clock: Some(clock),
+        }
+    }
+
+    fn now(&self) -> Instant {
+        self.clock.as_ref().map_or_else(Instant::now, MockClock::now)
+    }
 }
 
 impl Drop for ScriptedBus {
@@ -192,6 +252,12 @@ impl Drop for ScriptedBus {
 }
 
 impl Transport for ScriptedBus {
+    fn clock(&self) -> Option<Arc<dyn DriverClock>> {
+        self.clock
+            .as_ref()
+            .map(|c| Arc::new(c.clone()) as Arc<dyn DriverClock>)
+    }
+
     fn supports_bounded_io(&self) -> bool {
         true
     }
@@ -217,7 +283,7 @@ impl Transport for ScriptedBus {
         if !pre_write_check() {
             return Err(BoundedIoError::Fenced);
         }
-        if Instant::now() >= deadline {
+        if self.now() >= deadline {
             return Err(BoundedIoError::BudgetExhausted);
         }
         let mut wire = self.wire.lock().unwrap();
@@ -227,8 +293,13 @@ impl Transport for ScriptedBus {
     fn read_bounded(&mut self, buf: &mut [u8], deadline: Instant) -> Result<usize, BoundedIoError> {
         let n = self.try_read_nonblocking(buf)?;
         if n == 0 {
-            if let Some(rem) = deadline.checked_duration_since(Instant::now()) {
-                std::thread::sleep(rem.min(Duration::from_millis(1)));
+            if let Some(rem) = deadline.checked_duration_since(self.now()) {
+                let step = rem.min(Duration::from_millis(1));
+                if let Some(clock) = &self.clock {
+                    clock.advance(step);
+                } else {
+                    std::thread::sleep(step);
+                }
             }
             return self.try_read_nonblocking(buf);
         }
@@ -334,7 +405,7 @@ async fn setup_scheduled_feetech_in_safe_hold(
     let servo_cfg = cfg.feetech.clone().unwrap();
     let wire = Arc::new(Mutex::new(BusWire::new_at_rest(&cfg)));
     let driver = FeetechArmDriver::new(
-        ScriptedBus { wire: wire.clone() },
+        ScriptedBus::wall(wire.clone()),
         (FIRST_ID..FIRST_ID + AXES as u8).collect(),
     )
     .with_config(servo_cfg)
@@ -649,9 +720,10 @@ async fn scheduled_feetech_safe_hold_release_refuses_off_rest_and_stale_with_zer
 async fn detached_safe_hold_released_at_rest_does_not_need_process_exit() {
     let cfg = so_arm101_config();
     let servo_cfg = cfg.feetech.clone().unwrap();
+    let clock = Arc::new(PacedMockClock::new());
     let wire = Arc::new(Mutex::new(BusWire::new_at_rest(&cfg)));
     let driver = FeetechArmDriver::new(
-        ScriptedBus { wire: wire.clone() },
+        ScriptedBus::with_clock(wire.clone(), clock.mock()),
         (FIRST_ID..FIRST_ID + AXES as u8).collect(),
     )
     .with_config(servo_cfg)
@@ -675,6 +747,7 @@ async fn detached_safe_hold_released_at_rest_does_not_need_process_exit() {
             exec_cfg,
             PersistTestHooks {
                 panic_in_startup_setup: true,
+                clock: Some(clock),
                 ..Default::default()
             },
         )
