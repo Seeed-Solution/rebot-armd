@@ -872,3 +872,61 @@ fn feetech_disarm_probe_failure_emits_no_tracing_on_calling_thread() {
         "probe failure path must emit zero synchronous tracing events on the calling thread"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn feetech_disarm_probe_accepts_delayed_off_reply_at_3ms_and_10ms() {
+    for delay_ms in [3u64, 10] {
+        let clock = MockClock::new();
+        let (mut driver, _handles) =
+            seed_idle_rt_driver(&clock, false, Some(Duration::from_millis(delay_ms)));
+        clock.advance(Duration::from_millis(360));
+        assert!(!driver.is_hardware_disarmed_confirmed());
+        let ok = driver.probe_hardware_disarmed_until(Instant::now() + SHUTDOWN_DISARM_PROOF_WINDOW);
+        assert!(ok, "valid OFF reply arriving {delay_ms} ms into wait must be accepted");
+        assert!(driver.is_hardware_disarmed_confirmed());
+    }
+    // End-to-end idle stall on executor with 3 ms reply latency exits disarmed without SAFE-HOLD.
+    let mut fx = run_idle_stall_with_mutation(POSITIVE_REPLY_LATENCY, |bus| {
+        bus.reply_latency = Some(Duration::from_millis(3));
+    }).await;
+    assert!(fx.saw_disarmed_proof.load(Ordering::Acquire) && fx.tripped.load(Ordering::Acquire));
+    let handle = fx.handle.take().unwrap();
+    let status = get_owner_status(State(Arc::clone(&fx.supervisor))).await.0;
+    assert!(!fx.supervisor.is_detached_safe_hold_active(), "3ms reply must exit disarmed, not SAFE-HOLD");
+    assert_eq!(status.safe_hold_state, "exited");
+    assert_eq!(status.safe_hold_reason, None);
+    assert!(fx.handles.dropped.load(Ordering::Acquire));
+    handle.stop_and_join();
+}
+
+#[test]
+fn feetech_disarm_probe_inter_exchange_sleep_honours_1ms_deadline() {
+    let clock = MockClock::new();
+    // Seed with 6 releases so all 7 TorqueSequence lengths are in 150 ms cooldown -> probe enters inter-exchange sleep!
+    let (mut driver, _handles) = seed_idle_rt_driver(&clock, false, POSITIVE_REPLY_LATENCY);
+    clock.advance(Duration::from_millis(20));
+    assert!(driver.is_hardware_disarmed_confirmed());
+    // Wait until torque evidence ages (> 100 ms) while at least one length is still in 150 ms cooldown,
+    // or age 110 ms so feedback is valid (250 ms) and missing_torque_mask != 0 hits inter-exchange sleep.
+    clock.advance(Duration::from_millis(90));
+    let start_drv = clock.now();
+    let start_wall = Instant::now();
+    let fire_at = start_drv + Duration::from_millis(1);
+    let live_deadline = || {
+        if clock.now() >= fire_at {
+            start_wall
+        } else {
+            start_wall + SHUTDOWN_DISARM_PROOF_WINDOW
+        }
+    };
+    let ok = driver.probe_hardware_disarmed_with_live_deadline(
+        start_wall + SHUTDOWN_DISARM_PROOF_WINDOW,
+        &live_deadline,
+    );
+    let elapsed = clock.now().saturating_duration_since(start_drv);
+    assert!(!ok);
+    assert!(
+        elapsed <= Duration::from_millis(1 + 2),
+        "inter-exchange sleep must honour 1 ms live deadline within ~1 ms + <=2 ms slice (elapsed={elapsed:?})"
+    );
+}
