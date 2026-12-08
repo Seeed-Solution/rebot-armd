@@ -12,7 +12,7 @@ use armd::model::{ArmConfig, DamiaoRange, GripperPolicy, JointState, RestingPose
 use armd::motion::{Settle, SETTLE_VEL};
 use armd::protocol::damiao::{self, DamiaoLimits};
 use armd::supervisor::{GRIPPER_STALL_LATCH_NM, GRIPPER_STALL_RELEASE_NM};
-use armd::transport::{CanFrame, MockCanTransport};
+use armd::transport::{CanFrame, MockCanTransport, MockClock};
 use armd::ArmSupervisor;
 
 fn profile_limits() -> Vec<DamiaoLimits> {
@@ -135,7 +135,11 @@ impl ArmDriver for Shared {
 }
 impl armd::driver::BusRecoveryExt for Shared { fn set_pending_rearm(&mut self, p: bool) { self.0.lock().unwrap().set_pending_rearm(p) } }
 
-struct Rig { sup: ArmSupervisor, drv: Arc<Mutex<DamiaoArmDriver<MockCanTransport>>> }
+struct Rig {
+    sup: ArmSupervisor,
+    drv: Arc<Mutex<DamiaoArmDriver<MockCanTransport>>>,
+    clock: MockClock,
+}
 
 impl Rig {
     /// rebot-dm arm at home; `old` decodes with the single default range and uses the
@@ -143,7 +147,11 @@ impl Rig {
     async fn new(old: bool) -> Self {
         let mut config = ArmConfig::rebot_dm();
         let home = config.home_positions.clone();
-        let mut driver = DamiaoArmDriver::new_without_timeout_check(MockCanTransport::new(), (1..=7).collect());
+        let clock = MockClock::new();
+        let mut driver = DamiaoArmDriver::new_without_timeout_check(
+            MockCanTransport::new().with_clock(clock.clone()),
+            (1..=7).collect(),
+        );
         if old {
             config.damiao_ranges = None;
             config.torque_guard = None; // needs damiao_ranges (TMAX per joint)
@@ -173,11 +181,12 @@ impl Rig {
         let sup = ArmSupervisor::new(config);
         sup.set_driver(Box::new(Shared(drv.clone()))).await;
         sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
-        Self { sup, drv }
+        Self { sup, drv, clock }
     }
 
     /// Feed one frame per motor (joint `j` with raw `v`, `t`; others at rest) and tick.
     async fn tick(&self, j: usize, v: u16, t: u16) {
+        self.clock.advance(Duration::from_millis(20));
         let home = ArmConfig::rebot_dm().home_positions;
         {
             let mut d = self.drv.lock().unwrap();
@@ -186,7 +195,11 @@ impl Rig {
                 d.can_mut().provide_rx_frame(frame(i as u8 + 1, home[i], vi, ti));
             }
         }
-        self.sup.tick(0.02).await;
+        self.sup
+            .inner()
+            .write()
+            .await
+            .tick_control_legacy_with_clock(0.02, &mut || self.clock.now());
     }
 }
 
