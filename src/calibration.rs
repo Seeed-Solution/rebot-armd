@@ -1434,7 +1434,7 @@ fn after_state_from_published(
     pub_cfg: &crate::rt_core::requests::config::PublishedConfig,
     req: &ApplyRequest,
 ) -> Result<ArmdState, CalibError> {
-    let Some(base) = pub_cfg.config.grasp.clone() else {
+    let Some(base) = pub_cfg.grasp_setup() else {
         return Err(CalibError::new(400, "UNSUPPORTED", "This profile has no grasp setup"));
     };
     let kinematics = match &req.kinematics {
@@ -2876,6 +2876,8 @@ pub async fn status_result(sup: &ArmSupervisor, deps: &CalibrationDeps) -> Resul
         &pub_cfg.config.camera_mount,
         &pub_cfg.joint_zero_offsets,
     );
+    let caps = crate::model::Capabilities::from_config(&pub_cfg.config)
+        .with_tool_io(&pub_cfg.config, sup.tool_io().is_some());
     Ok(json!({
         "calibrated": pub_cfg.camera_calibrated(),
         "busy": pub_cfg.calibration_busy,
@@ -2891,7 +2893,7 @@ pub async fn status_result(sup: &ArmSupervisor, deps: &CalibrationDeps) -> Resul
         "joint_zero_offsets": pub_cfg.joint_zero_offsets,
         "zero_reference": pub_cfg.config.zero_reference,
         "zero_convention": pub_cfg.config.zero_reference.as_ref().map(|_| if sup.owner_mode() != crate::supervisor::OWNER_LEGACY { sup.hub().latest().map_or(pub_cfg.zero_convention, |s| s.owner.zero_convention) } else { pub_cfg.zero_convention }),
-        "calibration_tools": pub_cfg.calibration_tools(),
+        "calibration_tools": pub_cfg.calibration_tools_with(&caps),
         "calibration_tool": pub_cfg.config.calibration_tool,
         "active_tool": pub_cfg.config.active_tool,
         "verification": verification_view_from_published(&pub_cfg),

@@ -207,6 +207,14 @@ pub fn prepare_from_snapshot(
             Value::Null,
         ));
     };
+    if snap.env.grasp_setup.is_none() || snap.env.config.arm_model.chain().is_some() {
+        return Err(ArmError::detailed(
+            400,
+            "UNSUPPORTED",
+            "calib_hover is not supported for this profile or active tool",
+            Value::Null,
+        ));
+    }
     let o = body.as_object().ok_or_else(|| invalid("Command body must be an object"))?;
     let floor = f64::from(ws.floor_z_m);
     let mut job = if let Some(r) = o.get("resume") {

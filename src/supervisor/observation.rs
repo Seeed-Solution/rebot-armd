@@ -1099,11 +1099,28 @@ impl ArmSupervisor {
         schema.ui.wasm_jog = Some(self.wasm_jog_capability());
         #[cfg(not(target_arch = "wasm32"))]
         {
-            schema.capabilities.tool_io = self.tool_io().is_some();
-            if !schema.capabilities.tool_io && schema.active_tool.kind == "suction" {
-                schema.capabilities.tool_io_reason = Some("disabled_in_release".to_string());
+            let tool_io_enabled = self.tool_io().is_some();
+            if tool_io_enabled && schema.active_tool.kind == "suction" {
+                if let Some((pub_cfg, _)) = self.published_config.latest_with_gen_if_available() {
+                    schema.capabilities = schema.capabilities.with_tool_io(&pub_cfg.config, true);
+                    schema.capabilities.calibration_tools =
+                        Some(pub_cfg.calibration_tools_with(&schema.capabilities));
+                } else if self.owner_mode() == OWNER_LEGACY {
+                    let inner = self.inner.read().await;
+                    schema.capabilities = schema.capabilities.with_tool_io(&inner.config, true);
+                    schema.capabilities.calibration_tools =
+                        Some(inner.calibration_tools_with(&schema.capabilities));
+                } else {
+                    schema.capabilities.tool_io = true;
+                    schema.capabilities.tool_io_reason = None;
+                }
             } else {
-                schema.capabilities.tool_io_reason = None;
+                schema.capabilities.tool_io = tool_io_enabled;
+                if !tool_io_enabled && schema.active_tool.kind == "suction" {
+                    schema.capabilities.tool_io_reason = Some("disabled_in_release".to_string());
+                } else {
+                    schema.capabilities.tool_io_reason = None;
+                }
             }
         }
         Ok(schema)

@@ -269,7 +269,7 @@ impl Capabilities {
         let grasp_measure = arm_with_gripper
             && kin
             && config.grasp.is_some()
-            && (config.gripper_policy.is_some() || config.active_tool.kind == "suction");
+            && config.gripper_policy.is_some();
         #[cfg(target_arch = "wasm32")]
         let grasp_measure = false;
         let grasp = grasp_measure && config.gripper_policy.is_some();
@@ -340,5 +340,32 @@ impl Capabilities {
             tool_io: false,
             tool_io_reason: None,
         }
+    }
+
+    /// Overlay runtime external tool I/O availability onto static config capabilities.
+    /// Suction calibration / measurement capabilities are only advertised when `tool_io` is
+    /// actually enabled and active tool kind is `"suction"`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_tool_io(mut self, config: &ArmConfig, tool_io_enabled: bool) -> Self {
+        self.tool_io = tool_io_enabled;
+        if !tool_io_enabled && config.active_tool.kind == "suction" {
+            self.tool_io_reason = Some("disabled_in_release".to_string());
+        } else {
+            self.tool_io_reason = None;
+        }
+        if tool_io_enabled
+            && config.active_tool.kind == "suction"
+            && config.has_cartesian_with_gripper()
+            && config.kinematics.is_some()
+            && config.grasp.is_some()
+        {
+            let no_chain = config.arm_model.chain().is_none();
+            self.grasp_measure = true;
+            self.measure_multiview = true;
+            self.calibration_apply = true;
+            self.calibration_kinematics = no_chain;
+            self.calibration_verify = no_chain;
+        }
+        self
     }
 }
