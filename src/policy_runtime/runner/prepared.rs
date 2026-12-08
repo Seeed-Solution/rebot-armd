@@ -59,6 +59,11 @@ impl PreparedPolicy {
         backend: Box<dyn PolicyBackend>,
         config: &ArmConfig,
     ) -> Result<Self, PolicyError> {
+        if contract.residual.is_some() || snapshot.residual_model.is_some() {
+            return Err(PolicyError::InvalidManifest(
+                "residual policy requires both base and residual backends; use prepare_policy or PreparedPolicy::from_backends".into(),
+            ));
+        }
         Self::from_backends(snapshot, contract, backend, None, config)
     }
 
@@ -104,10 +109,17 @@ impl PreparedPolicy {
             (Some(spec), Some(res_backend)) => {
                 Some(ResidualRuntime::new(spec.clone(), res_backend, expected_in, dim)?)
             }
-            (None, None) => None,
+            (None, None) => {
+                if snapshot.residual_model.is_some() {
+                    return Err(PolicyError::InvalidManifest(
+                        "policy snapshot contains residual model bytes without manifest 'residual' section; use prepare_policy".into(),
+                    ));
+                }
+                None
+            }
             (Some(_), None) => {
-                return Err(PolicyError::InvalidArtifact(
-                    "residual policy requires a residual backend".into(),
+                return Err(PolicyError::InvalidManifest(
+                    "residual policy requires a residual backend; use prepare_policy or PreparedPolicy::from_backends".into(),
                 ));
             }
             (None, Some(_)) => {
@@ -920,6 +932,10 @@ pub fn prepare_policy_from_snapshot(
     if contract.residual.is_some() {
         let (base_backend, res_backend) = load_residual_backends(&snapshot, &contract)?;
         PreparedPolicy::from_backends(snapshot, contract, base_backend, Some(res_backend), config)
+    } else if snapshot.residual_model.is_some() {
+        Err(PolicyError::InvalidManifest(
+            "policy snapshot carries residual artifact without manifest 'residual' section; use prepare_policy".into(),
+        ))
     } else {
         let backend = load_backend(&snapshot, &contract)?;
         PreparedPolicy::from_backend(snapshot, contract, backend, config)

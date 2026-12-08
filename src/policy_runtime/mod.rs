@@ -102,6 +102,11 @@ pub fn load_backend(
     snapshot: &PolicySnapshot,
     contract: &StrictPolicyContract,
 ) -> Result<Box<dyn PolicyBackend>, PolicyError> {
+    if contract.residual.is_some() || snapshot.residual_model.is_some() {
+        return Err(PolicyError::InvalidManifest(
+            "residual policy requires both base and residual models; use prepare_policy or load_residual_backends".into(),
+        ));
+    }
     let model_bytes = &snapshot.model_bytes;
     let rel_lower = snapshot.model_rel_posix.to_ascii_lowercase();
 

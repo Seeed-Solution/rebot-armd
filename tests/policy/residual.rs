@@ -20,11 +20,11 @@ use armd::driver::{ArmDriver, ArmDriverError, DriverCapabilities, EnableState, J
 use armd::model::{ArmConfig, GripperPolicy, JointLimit, JointState, PolicyObservation};
 use armd::motion::PolicyStats;
 use armd::policy_runtime::{
-    compute_release_digest, compute_residual_release_digest, encode_rmlp_bytes,
+    compute_release_digest, compute_residual_release_digest, encode_rmlp_bytes, load_backend,
     preflight_rmlp_pair_budget, prepare_policy, spawn_executor_policy_runner, spawn_policy_runner,
-    Activation, CommitGateDecision, CommitGateParams, ExecutorPolicyRunParams, MlpLayerSpec,
-    PolicyBackend, PolicyError, PolicyMode, PolicyRunStart, PolicySnapshot, PreparedPolicy,
-    StrictPolicyContract, EMPTY_CALIBRATION_DIGEST, MAX_PARAMS,
+    Activation, CommitGateDecision, CommitGateParams, ExecutorPolicyRunParams, MlpBackend,
+    MlpLayerSpec, PolicyBackend, PolicyError, PolicyMode, PolicyRunStart, PolicySnapshot,
+    PreparedPolicy, StrictPolicyContract, EMPTY_CALIBRATION_DIGEST, MAX_PARAMS,
 };
 use armd::rt_core::broker::{Authority, ClientId, Reply};
 use armd::rt_core::executor::ExecutorConfig;
@@ -981,6 +981,52 @@ async fn residual_warmup_non_finite_surfaces_as_non_finite_at_ws_start() {
         .send().await.unwrap().json().await.unwrap();
     assert!(obs["policy"].is_null(), "refused warmup must not start a policy run: {obs}");
     assert!(obs["positions"].as_array().unwrap().iter().all(|v| v.as_f64().unwrap().abs() < 1e-6));
+}
+
+#[test]
+fn load_backend_and_from_backend_refuse_residual_snapshots() {
+    let cfg = make_6dof_config();
+    let dir = tempdir().unwrap();
+    let base_rmlp = encode_rmlp_bytes(&[identity_layer(6, 1.0, 0.0)]).unwrap();
+    let res_rmlp = encode_rmlp_bytes(&[const_layer(6, 6, vec![0.01; 6])]).unwrap();
+    let manifest = valid_residual_manifest("model.rmlp", "res.rmlp", json!(1.0), json!(0.1), false);
+    write_residual_pack(dir.path(), "model.rmlp", &base_rmlp, "res.rmlp", &res_rmlp, &manifest);
+
+    let snap = PolicySnapshot::load_from_dir(dir.path()).unwrap();
+    let contract = StrictPolicyContract::parse(&snap.policy_json_bytes).unwrap();
+
+    // 1. Public base `load_backend` must refuse residual contract/snapshot with INVALID_POLICY + "use prepare_policy".
+    let err = load_backend(&snap, &contract).err().expect("load_backend must refuse residual");
+    assert!(
+        err.to_string().contains("use prepare_policy"),
+        "expected guidance to use prepare_policy, got: {err}"
+    );
+    assert!(matches!(
+        ArmError::from(err),
+        ArmError::Rejected { status: 422, ref code, .. } if code == "INVALID_POLICY"
+    ));
+
+    // 2. Snapshot carrying residual_model with a non-residual contract is also refused by load_backend.
+    let mut base_only_m = manifest;
+    base_only_m.as_object_mut().unwrap().remove("residual");
+    let base_contract = StrictPolicyContract::parse(&serde_json::to_vec(&base_only_m).unwrap()).unwrap();
+    let err_snap = load_backend(&snap, &base_contract).err().expect("load_backend must refuse residual_model");
+    assert!(err_snap.to_string().contains("use prepare_policy"), "{err_snap}");
+    assert!(matches!(
+        ArmError::from(err_snap),
+        ArmError::Rejected { status: 422, ref code, .. } if code == "INVALID_POLICY"
+    ));
+
+    // 3. `PreparedPolicy::from_backend` also refuses residual bundles with guidance to use prepare_policy.
+    let base_b = Box::new(MlpBackend::from_rmlp_bytes(&base_rmlp).unwrap());
+    let err_fb = PreparedPolicy::from_backend(snap, contract, base_b, &cfg)
+        .err()
+        .expect("from_backend must refuse residual");
+    assert!(err_fb.to_string().contains("use prepare_policy"), "{err_fb}");
+    assert!(matches!(
+        ArmError::from(err_fb),
+        ArmError::Rejected { status: 422, ref code, .. } if code == "INVALID_POLICY"
+    ));
 }
 
 /// Deterministic generator for `tests/fixtures/policy_residual_golden.json` (mirrored by RDP-2C).
