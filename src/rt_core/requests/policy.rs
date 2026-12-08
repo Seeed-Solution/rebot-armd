@@ -259,6 +259,12 @@ pub struct PolicyCancelSlots {
     active_run_token: AtomicU64,
     last_completed_policy_req_id: AtomicU64,
     alloc: Mutex<AllocState>,
+    #[cfg(any(test, feature = "testing"))]
+    servo_target_writes: AtomicU64,
+    #[cfg(any(test, feature = "testing"))]
+    pre_teardown_present: AtomicBool,
+    #[cfg(any(test, feature = "testing"))]
+    pre_teardown_j0_bits: std::sync::atomic::AtomicU32,
 }
 
 impl Default for PolicyCancelSlots {
@@ -278,7 +284,45 @@ impl PolicyCancelSlots {
                 next_token: 1,
                 entries: [AllocEntry::default(); POLICY_CANCEL_SLOTS],
             }),
+            #[cfg(any(test, feature = "testing"))]
+            servo_target_writes: AtomicU64::new(0),
+            #[cfg(any(test, feature = "testing"))]
+            pre_teardown_present: AtomicBool::new(false),
+            #[cfg(any(test, feature = "testing"))]
+            pre_teardown_j0_bits: std::sync::atomic::AtomicU32::new(0),
         }
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[inline]
+    pub(crate) fn record_servo_target_write_for_test(&self) {
+        self.servo_target_writes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[inline]
+    pub(crate) fn record_pre_teardown_servo_target_for_test(&self, target: Option<&[f32]>) {
+        match target.and_then(|t| t.first().copied()) {
+            Some(j0) => {
+                self.pre_teardown_j0_bits.store(j0.to_bits(), Ordering::Relaxed);
+                self.pre_teardown_present.store(true, Ordering::Release);
+            }
+            None => {
+                self.pre_teardown_present.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn test_servo_target_writes(&self) -> u64 {
+        self.servo_target_writes.load(Ordering::Acquire)
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn test_pre_teardown_servo_target_j0(&self) -> Option<f32> {
+        self.pre_teardown_present
+            .load(Ordering::Acquire)
+            .then(|| f32::from_bits(self.pre_teardown_j0_bits.load(Ordering::Relaxed)))
     }
 
     /// Claims an exclusive cancellation slot off-thread before submitting `ReserveLoad`.

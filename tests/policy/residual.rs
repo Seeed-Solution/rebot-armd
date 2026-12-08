@@ -721,6 +721,29 @@ async fn residual_non_finite_and_overflow_before_clamp_leave_servo_target_untouc
     let m_sum = valid_residual_manifest("model.rmlp", "res.rmlp", json!(1.0), json!(1e38), false);
     assert!(matches!(make_prep(m_sum, vec![vec![f32::MAX, 0.0, 0.0, 0.0, 0.0, 0.0]], vec![vec![1e38, 0.0, 0.0, 0.0, 0.0, 0.0]]).step_infer(&zeros), Err(PolicyError::NonFinite(_))));
 
+    // Unit staging boundary: failed plan_chunk_step must NOT leave a staged target for commit_gate.
+    {
+        let mut p_stage = make_prep(
+            valid_residual_manifest("model.rmlp", "res.rmlp", json!(1e20), json!(0.05), false),
+            vec![vec![0.02; 6], vec![0.04; 6]],
+            vec![vec![0.0; 6], vec![1e20, 0.0, 0.0, 0.0, 0.0, 0.0]],
+        );
+        let t0 = Instant::now();
+        let src = armd::policy_runtime::ChunkSource::from_joint(t0, None);
+        p_stage.plan_chunk_step(&zeros, None, 1, src, None).unwrap();
+        assert!(matches!(
+            p_stage.plan_chunk_step(&zeros, None, 2, src, None),
+            Err(PolicyError::NonFinite(_))
+        ));
+        let dec = p_stage.commit_gate(t0, t0, 50_000_000, None, &CommitGateParams {
+            max_fresh_joint_age_ms: 200, max_cached_joint_age_ms: 200,
+            max_fresh_vision_age_ms: None, max_cached_vision_age_ms: None,
+            horizon_ms: 0, vision_generation: None, vision_target: None,
+            live_ticket_ctx: None, embedding_clock_override_ms: None,
+        }).unwrap();
+        assert!(matches!(dec, CommitGateDecision::Skip { .. }), "failed NON_FINITE step must not be staged: {dec:?}");
+    }
+
     // Legacy live runner: step 1 valid, step 2 overflow-before-clamp -> NON_FINITE, step 2 never touches servo_target
     let sup = Arc::new(ArmSupervisor::new(cfg.clone()));
     sup.enable_torque(sup.capture_admission_stamp()).await.unwrap();
@@ -747,74 +770,84 @@ async fn residual_non_finite_and_overflow_before_clamp_leave_servo_target_untouc
     {
         let inner = sup.inner().read().await;
         assert!(!inner.policy_run_active());
+        let (writes, last_written, pre_teardown) = inner.test_servo_target_submission_audit();
+        assert_eq!(writes, 1, "failing step 2 must never invoke set_servo_target");
+        assert_eq!(last_written, vec![0.02; 6]);
+        assert_eq!(pre_teardown, Some(vec![0.02; 6]), "servo_target before failure cleanup must still hold step 1");
         let obs = inner.policy_observation().unwrap();
         assert!(!obs.active && obs.residual_enabled && obs.steps == 1);
         assert_eq!(obs.stop_reason.as_deref(), Some("NON_FINITE"));
         assert_eq!(obs.last_shadow_target, Some(vec![0.02; 6]));
-        assert!(inner.servo_target.is_none());
     }
 
-    // Executor live runner: step 1 NaN -> NON_FINITE, servo_target and positions untouched
-    let sup_e = Arc::new(ArmSupervisor::new(cfg.clone()));
-    sup_e.enable_torque(sup_e.capture_admission_stamp()).await.unwrap();
-    let lease_e = sup_e.acquire_lease("nf-exec").await.unwrap();
-    let exec_h = sup_e.start_executor(ExecutorConfig::for_tests(Duration::from_millis(10))).await.expect("start executor");
-    let ep_e = sup_e.estop_epoch().max(1);
-    let auth_e = Authority { lease_generation: lease_e, epoch: ep_e, stop_generation: sup_e.current_stop_gen(), config_revision: 0, parent_generation: 0 };
-    let conn_e = ConnectionHandle::try_new(1, "nf-exec").unwrap();
-    let _ = exec_h.open_connection_async(1).await.unwrap();
-    let boot_e = exec_h.boot();
-    let token_guard = sup_e.policy_cancel_slots().claim_slot().unwrap();
-    let res_cmd = PolicyCommand::ReserveLoad(ReservePolicyLoadSpec {
-        load_token: token_guard.token(), cancel_slot: token_guard.slot(), admission_request_id: 1,
-        prepared_boot: boot_e, connection: conn_e, mode: PolicyMode::Live, sim_only: true,
-        i_am_at_the_arm: true, operator: armd::auth::OperatorGrant::unenforced(),
-        reservation_expires_at: Instant::now() + Duration::from_secs(5),
-    });
-    assert!(matches!(exec_h.submit_policy_command_async(ClientId(1), 1, auth_e, Instant::now() + Duration::from_secs(2), res_cmd, |_| {}).await.unwrap(), Reply::Ack { .. }));
-    let prep_exec = make_prep(
-        valid_residual_manifest("model.rmlp", "res.rmlp", json!(1.0), json!(0.05), false),
-        vec![vec![0.02; 6]],
-        vec![vec![f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0]],
-    );
-    let begin_cmd = PolicyCommand::BeginPolicy(BeginPolicySpec {
-        load_token: token_guard.token(), cancel_slot: token_guard.slot(), admission_request_id: 2,
-        prepared_boot: boot_e, connection: conn_e, operator: armd::auth::OperatorGrant::unenforced(),
-        calibration_revision: 0, policy_id: armd::model::HolderLabel::new("nf_exec"),
-        artifact_digest: armd::model::HolderLabel::new(prep_exec.artifact_digest()),
-        backend: armd::model::HolderLabel::new("mlp"), mode: PolicyMode::Live, sim_only: true,
-        i_am_at_the_arm: true, max_first_step_rad: 0.25, max_step_rad: Some(0.1), max_input_age_ms: 200,
-        max_vision_age_ms: None, vision_stale_hold: false, period_us: 20_000, deadline: None,
-        has_verified_release_gate: false, gate_policy_sha256: armd::model::HolderLabel::new(""),
-        gate_calibration_digest: armd::model::HolderLabel::new(""), gate_max_speed_scale: 1.0,
-        gate_is_production_release: false, production_qualified_verified: false, residual_enabled: true,
-    });
-    let aid_e = match exec_h.submit_policy_command_async(ClientId(1), 2, auth_e, Instant::now() + Duration::from_secs(2), begin_cmd, |_| {}).await.unwrap() {
-        Reply::Ack { action: Some(a), .. } => a.0,
-        other => panic!("expected Ack, got {other:?}"),
-    };
-    let h_e = spawn_executor_policy_runner(ExecutorPolicyRunParams {
-        supervisor: sup_e.clone(), handle: exec_h, client: ClientId(1), action_id: aid_e,
-        lease_generation: lease_e, epoch_id: ep_e, mode: PolicyMode::Live, prepared: prep_exec,
-        fps: 50.0, deadline: None, vision_source: None, sandbox: None, verified_release_gate: None,
-        policy_live_allowed: true, has_driver: false, token_guard, pending_qual_guard: None,
-        policy_run_use_guard: None,
-    });
-    tokio::time::timeout(Duration::from_secs(3), h_e).await.unwrap().unwrap();
-    let dl = Instant::now() + Duration::from_secs(2);
-    loop {
-        if let Some(snap) = sup_e.hub().latest() {
-            if let Some(ref p) = snap.obs.policy {
-                if !p.active && p.action_id == aid_e {
-                    assert!(p.residual_enabled && p.steps == 0 && p.last_shadow_target.is_none());
-                    assert_eq!(p.stop_reason.as_deref(), Some("NON_FINITE"));
-                    assert!(snap.obs.positions.iter().all(|&q| q.abs() < 1e-6));
-                    break;
+    // Executor live runner: step 1 valid [0.02; 6], step 2 NaN -> exactly 1 submission, pre-teardown holds 0.02;
+    // plus step 1 NaN -> 0 submissions, pre-teardown None.
+    for (base_outs, res_outs, exp_writes, exp_pre_j0) in [
+        (vec![vec![0.02; 6], vec![0.04; 6]], vec![vec![0.0; 6], vec![f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0]], 1u64, Some(0.02f32)),
+        (vec![vec![0.02; 6]], vec![vec![f32::NAN, 0.0, 0.0, 0.0, 0.0, 0.0]], 0u64, None),
+    ] {
+        let sup_e = Arc::new(ArmSupervisor::new(cfg.clone()));
+        sup_e.enable_torque(sup_e.capture_admission_stamp()).await.unwrap();
+        let lease_e = sup_e.acquire_lease("nf-exec").await.unwrap();
+        let exec_h = sup_e.start_executor(ExecutorConfig::for_tests(Duration::from_millis(10))).await.expect("start executor");
+        let ep_e = sup_e.estop_epoch().max(1);
+        let auth_e = Authority { lease_generation: lease_e, epoch: ep_e, stop_generation: sup_e.current_stop_gen(), config_revision: 0, parent_generation: 0 };
+        let conn_e = ConnectionHandle::try_new(1, "nf-exec").unwrap();
+        let _ = exec_h.open_connection_async(1).await.unwrap();
+        let boot_e = exec_h.boot();
+        let token_guard = sup_e.policy_cancel_slots().claim_slot().unwrap();
+        let res_cmd = PolicyCommand::ReserveLoad(ReservePolicyLoadSpec {
+            load_token: token_guard.token(), cancel_slot: token_guard.slot(), admission_request_id: 1,
+            prepared_boot: boot_e, connection: conn_e, mode: PolicyMode::Live, sim_only: true,
+            i_am_at_the_arm: true, operator: armd::auth::OperatorGrant::unenforced(),
+            reservation_expires_at: Instant::now() + Duration::from_secs(5),
+        });
+        assert!(matches!(exec_h.submit_policy_command_async(ClientId(1), 1, auth_e, Instant::now() + Duration::from_secs(2), res_cmd, |_| {}).await.unwrap(), Reply::Ack { .. }));
+        let prep_exec = make_prep(
+            valid_residual_manifest("model.rmlp", "res.rmlp", json!(1.0), json!(0.05), false),
+            base_outs,
+            res_outs,
+        );
+        let begin_cmd = PolicyCommand::BeginPolicy(BeginPolicySpec {
+            load_token: token_guard.token(), cancel_slot: token_guard.slot(), admission_request_id: 2,
+            prepared_boot: boot_e, connection: conn_e, operator: armd::auth::OperatorGrant::unenforced(),
+            calibration_revision: 0, policy_id: armd::model::HolderLabel::new("nf_exec"),
+            artifact_digest: armd::model::HolderLabel::new(prep_exec.artifact_digest()),
+            backend: armd::model::HolderLabel::new("mlp"), mode: PolicyMode::Live, sim_only: true,
+            i_am_at_the_arm: true, max_first_step_rad: 0.25, max_step_rad: Some(0.1), max_input_age_ms: 200,
+            max_vision_age_ms: None, vision_stale_hold: false, period_us: 20_000, deadline: None,
+            has_verified_release_gate: false, gate_policy_sha256: armd::model::HolderLabel::new(""),
+            gate_calibration_digest: armd::model::HolderLabel::new(""), gate_max_speed_scale: 1.0,
+            gate_is_production_release: false, production_qualified_verified: false, residual_enabled: true,
+        });
+        let aid_e = match exec_h.submit_policy_command_async(ClientId(1), 2, auth_e, Instant::now() + Duration::from_secs(2), begin_cmd, |_| {}).await.unwrap() {
+            Reply::Ack { action: Some(a), .. } => a.0,
+            other => panic!("expected Ack, got {other:?}"),
+        };
+        let h_e = spawn_executor_policy_runner(ExecutorPolicyRunParams {
+            supervisor: sup_e.clone(), handle: exec_h, client: ClientId(1), action_id: aid_e,
+            lease_generation: lease_e, epoch_id: ep_e, mode: PolicyMode::Live, prepared: prep_exec,
+            fps: 50.0, deadline: None, vision_source: None, sandbox: None, verified_release_gate: None,
+            policy_live_allowed: true, has_driver: false, token_guard, pending_qual_guard: None,
+            policy_run_use_guard: None,
+        });
+        tokio::time::timeout(Duration::from_secs(3), h_e).await.unwrap().unwrap();
+        let dl = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(snap) = sup_e.hub().latest() {
+                if let Some(ref p) = snap.obs.policy {
+                    if !p.active && p.action_id == aid_e {
+                        assert!(p.residual_enabled && p.steps == exp_writes);
+                        assert_eq!(p.stop_reason.as_deref(), Some("NON_FINITE"));
+                        assert_eq!(sup_e.policy_cancel_slots().test_servo_target_writes(), exp_writes);
+                        assert_eq!(sup_e.policy_cancel_slots().test_pre_teardown_servo_target_j0(), exp_pre_j0);
+                        break;
+                    }
                 }
             }
+            assert!(Instant::now() < dl, "timed out waiting for executor NON_FINITE terminal");
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(Instant::now() < dl, "timed out waiting for executor NON_FINITE terminal");
-        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 

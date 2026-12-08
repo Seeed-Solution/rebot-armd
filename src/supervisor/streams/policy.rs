@@ -1340,6 +1340,7 @@ impl SupervisorInner {
             .fetch_max(run.action_id, Ordering::Release);
         self.record_pending_policy_close(run.action_id);
         if run.mode == crate::policy_runtime::PolicyMode::Live {
+            #[cfg(any(test, feature = "testing"))] self.record_pre_teardown_servo_target_for_test();
             self.release_servo_target();
             self.servo_settled_ticks.fill(0);
             self.clear_servo_ws_min_depths_rt();
@@ -1431,6 +1432,7 @@ impl SupervisorInner {
         let stats_report = final_stats.unwrap_or_else(|| run.step_stats.report());
         self.set_action_policy_stats(action_id, stats_report);
         if run.mode == crate::policy_runtime::PolicyMode::Live {
+            #[cfg(any(test, feature = "testing"))] self.record_pre_teardown_servo_target_for_test();
             self.release_servo_target();
             self.servo_settled_ticks.fill(0);
             self.clear_servo_ws_min_depths_rt();
