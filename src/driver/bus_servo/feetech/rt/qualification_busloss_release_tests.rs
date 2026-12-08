@@ -24,6 +24,34 @@ fn resting_wall_bus() -> (QualificationBus, Arc<AtomicUsize>, Arc<AtomicBool>) {
     (bus, writes, dropped)
 }
 
+/// Waits for the SAFE-HOLD thread itself to catch the rising edge of recovered all-OFF release
+/// availability and hold the paced mock clock on that exact tick until the caller submits
+/// `safe_hold_release` (so host CPU contention cannot push dispatch into the TorqueSequence
+/// REUSE gap between grouped reads).
+async fn wait_recovered_release_available_and_hold(
+    supervisor: &Arc<crate::ArmSupervisor>,
+    clock: &PacedMockClock,
+) -> crate::api::rest::OwnerStatusResponse {
+    clock.arm_hold_on_available(Arc::clone(supervisor));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if clock.is_held_available() {
+            let status = crate::api::rest::get_owner_status(State(Arc::clone(supervisor)))
+                .await
+                .0;
+            if status.bus_loss_latched && status.safe_hold_release == Some("available") {
+                return status;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    clock.disarm();
+    panic!(
+        "SAFE-HOLD release did not become available after recovered all-OFF bus (last status: {:?})",
+        supervisor.safe_hold_release_unavailable()
+    );
+}
+
 /// Headline test (Part B): startup surveys lose servo 6 replies across all attempts ->
 /// detached StartupEnergized SAFE-HOLD latches bus_loss_latched; then bus recovers at rest
 /// with all 6 axes OFF. Operator release succeeds ONLY after disable confirmation + transport
@@ -36,29 +64,17 @@ async fn feetech_recovered_bus_all_off_startup_safe_hold_releases_via_http_witho
     bus.drop_read_fn = Some(Box::new(|id, reg, count| {
         id == 6 && reg == feetech::REG_TORQUE_ENABLE && count <= 4
     }));
-    let (supervisor, started) = start_drooped(bus).await;
+    let (supervisor, started, clock) = start_drooped_paced(bus).await;
     assert!(started.is_err(), "exhausted startup surveys must enter SAFE-HOLD");
+
+    let auth = crate::auth::OperatorAuth::enforced("123456", 30);
+    let (token, _) = auth.unlock("123456").unwrap();
+    let grant = auth.operator_grant(Some(&token));
+    let ctrl = supervisor.active_safe_hold_control();
 
     // Wait for SAFE-HOLD to latch bus_loss on tick 1, then recover with >=2 full-axis feedback
     // rounds + fresh 2-read attributable OFF evidence + K=3 rest confirmation.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut ready_status = None;
-    while Instant::now() < deadline {
-        let status = crate::api::rest::get_owner_status(State(Arc::clone(&supervisor)))
-            .await
-            .0;
-        if status.bus_loss_latched && status.safe_hold_release == Some("available") {
-            ready_status = Some(status);
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let status = ready_status.unwrap_or_else(|| {
-        panic!(
-            "SAFE-HOLD release did not become available after recovered all-OFF bus (last status: {:?})",
-            supervisor.safe_hold_release_unavailable()
-        )
-    });
+    let status = wait_recovered_release_available_and_hold(&supervisor, &clock).await;
     assert_eq!(status.effective_owner, "failed");
     assert!(status.detached_safe_hold);
     assert_eq!(status.safe_hold_state, "active");
@@ -69,11 +85,6 @@ async fn feetech_recovered_bus_all_off_startup_safe_hold_releases_via_http_witho
     // Zero actuator writes before operator explicitly requests release.
     assert_eq!(writes.load(Ordering::Acquire), 0);
     assert!(!dropped.load(Ordering::Acquire));
-
-    let auth = crate::auth::OperatorAuth::enforced("123456", 30);
-    let (token, _) = auth.unlock("123456").unwrap();
-    let grant = auth.operator_grant(Some(&token));
-    let ctrl = supervisor.active_safe_hold_control();
 
     supervisor
         .safe_hold_release(grant)
@@ -103,7 +114,7 @@ async fn feetech_recovered_bus_all_off_away_from_rest_refuses_off_rest_with_zero
     bus.drop_read_fn = Some(Box::new(|id, reg, count| {
         id == 6 && reg == feetech::REG_TORQUE_ENABLE && count <= 4
     }));
-    let (supervisor, started) = start_drooped(bus).await;
+    let (supervisor, started, _clock) = start_drooped_paced(bus).await;
     assert!(started.is_err());
 
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -145,19 +156,8 @@ async fn feetech_recovered_bus_all_off_startup_safe_hold_releases_via_http_route
     bus.drop_read_fn = Some(Box::new(|id, reg, count| {
         id == 6 && reg == feetech::REG_TORQUE_ENABLE && count <= 4
     }));
-    let (supervisor, started) = start_drooped(bus).await;
+    let (supervisor, started, clock) = start_drooped_paced(bus).await;
     assert!(started.is_err());
-
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        let status = crate::api::rest::get_owner_status(State(Arc::clone(&supervisor)))
-            .await
-            .0;
-        if status.bus_loss_latched && status.safe_hold_release == Some("available") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
 
     let auth = crate::auth::OperatorAuth::enforced("123456", 30);
     let (token, _) = auth.unlock("123456").unwrap();
@@ -166,11 +166,21 @@ async fn feetech_recovered_bus_all_off_startup_safe_hold_releases_via_http_route
         .header("authorization", format!("Bearer {token}"))
         .body(Body::empty())
         .unwrap();
+
+    let _ = wait_recovered_release_available_and_hold(&supervisor, &clock).await;
+
     let resp = tokio::time::timeout(Duration::from_secs(3), router.oneshot(req))
         .await
         .expect("POST /api/v1/safety/safe_hold_release timed out")
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    let status = resp.status();
+    let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+    assert_eq!(
+        status,
+        StatusCode::NO_CONTENT,
+        "unexpected safe_hold_release response: {}",
+        String::from_utf8_lossy(&body)
+    );
     assert_eq!(writes.load(Ordering::Acquire), 1);
     assert!(dropped.load(Ordering::Acquire));
     let ctrl = supervisor.active_safe_hold_control();

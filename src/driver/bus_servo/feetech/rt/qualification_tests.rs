@@ -1204,6 +1204,150 @@ fn drooped_wrist_bus() -> QualificationBus {
     bus
 }
 
+struct PacedMockClock {
+    mock: crate::transport::MockClock,
+    arm_hold_on_available: std::sync::atomic::AtomicBool,
+    prev_available: std::sync::atomic::AtomicBool,
+    held_available: std::sync::atomic::AtomicBool,
+    target: std::sync::OnceLock<(
+        Arc<crate::ArmSupervisor>,
+        Arc<crate::rt_core::safe_hold::SafeHoldControl>,
+    )>,
+}
+
+impl PacedMockClock {
+    fn new() -> Self {
+        Self {
+            mock: crate::transport::MockClock::new(),
+            arm_hold_on_available: std::sync::atomic::AtomicBool::new(false),
+            prev_available: std::sync::atomic::AtomicBool::new(true),
+            held_available: std::sync::atomic::AtomicBool::new(false),
+            target: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn mock(&self) -> crate::transport::MockClock {
+        self.mock.clone()
+    }
+
+    fn arm_hold_on_available(&self, sup: Arc<crate::ArmSupervisor>) {
+        let ctrl = sup.active_safe_hold_control();
+        let _ = self.target.set((sup, ctrl));
+        self.prev_available.store(true, Ordering::Release);
+        self.held_available.store(false, Ordering::Release);
+        self.arm_hold_on_available.store(true, Ordering::Release);
+    }
+
+    fn is_held_available(&self) -> bool {
+        self.held_available.load(Ordering::Acquire)
+    }
+
+    fn disarm(&self) {
+        self.arm_hold_on_available.store(false, Ordering::Release);
+        self.held_available.store(false, Ordering::Release);
+    }
+}
+
+impl crate::rt_core::executor::ExecutorClock for PacedMockClock {
+    fn now(&self) -> Instant {
+        self.mock.now()
+    }
+
+    fn now_ns(&self) -> u64 {
+        u64::try_from(self.mock.elapsed().as_nanos()).expect("clock overflow")
+    }
+
+    fn sleep_until_ns(&self, target: u64, stop: &std::sync::atomic::AtomicBool) -> bool {
+        let now = self.now_ns();
+        if target <= now || stop.load(Ordering::Acquire) {
+            return false;
+        }
+        self.sleep(Duration::from_nanos(target - now), stop);
+        true
+    }
+
+    fn sleep(&self, duration: Duration, stop: &std::sync::atomic::AtomicBool) {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        // Once SAFE-HOLD is running (between ticks, never during startup_probe), ensure virtual
+        // time leads wall time so supervisor `Instant::now()` freshness checks never race host load.
+        let lead_target = Instant::now() + Duration::from_secs(10);
+        if let Some(catch_up) = lead_target.checked_duration_since(self.mock.now()) {
+            self.mock.advance(catch_up);
+            return;
+        }
+        if self.arm_hold_on_available.load(Ordering::Acquire) {
+            if let Some((sup, ctrl)) = self.target.get() {
+                let now_avail =
+                    ctrl.bus_loss_latched() && sup.safe_hold_release_unavailable().is_none();
+                let was_avail = self.prev_available.swap(now_avail, Ordering::AcqRel);
+                if now_avail && !was_avail {
+                    // Exact rising-edge tick of the recovered all-OFF availability window:
+                    // hold this tick until the test submits `safe_hold_release` (bounded below
+                    // writer_monitor's 250 ms hung floor; re-arms on the next cycle if starved).
+                    self.arm_hold_on_available.store(false, Ordering::Release);
+                    self.held_available.store(true, Ordering::Release);
+                    let wait_until = Instant::now() + Duration::from_millis(180);
+                    while self.held_available.load(Ordering::Acquire)
+                        && !stop.load(Ordering::Acquire)
+                        && ctrl.operator_release_status()
+                            != crate::rt_core::safe_hold::OperatorReleaseStatus::Pending
+                        && Instant::now() < wait_until
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    self.held_available.store(false, Ordering::Release);
+                    if ctrl.operator_release_status()
+                        != crate::rt_core::safe_hold::OperatorReleaseStatus::Pending
+                        && !stop.load(Ordering::Acquire)
+                    {
+                        self.prev_available.store(true, Ordering::Release);
+                        self.arm_hold_on_available.store(true, Ordering::Release);
+                    }
+                    self.mock.advance(duration);
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(duration.min(Duration::from_millis(2)));
+        self.mock.advance(duration);
+    }
+}
+
+async fn start_drooped_paced(
+    mut bus: QualificationBus,
+) -> (
+    Arc<crate::ArmSupervisor>,
+    Result<crate::rt_core::executor::RtExecutorHandle, crate::ArmError>,
+    Arc<PacedMockClock>,
+) {
+    let clock = Arc::new(PacedMockClock::new());
+    bus.clock = clock.mock();
+    bus.use_wall_clock = false;
+    bus.force_mock_clock = true;
+    let mut config = crate::model::ArmConfig::from_profile_file("profiles/so_arm101.json").unwrap();
+    // Per-unit wrist_flex range of the 2026-12-02 arm; the drooped pose is inside it.
+    config.limits[3].min_position = -1.9731;
+    let driver = FeetechArmDriver::new(bus, (1..=6).collect())
+        .with_config(config.feetech.clone().unwrap())
+        .with_calibrated(true)
+        .with_tx_echo(Some(false))
+        .with_feetech_qualification();
+    let supervisor = Arc::new(crate::ArmSupervisor::new_with_feetech_qualification(config, true));
+    supervisor.try_mount_startup_driver(Box::new(driver)).await.unwrap();
+    let started = supervisor
+        .start_executor_with_hooks(
+            crate::rt_core::executor::ExecutorConfig::for_tests(Duration::from_millis(20)),
+            crate::rt_core::executor::PersistTestHooks {
+                clock: Some(Arc::clone(&clock) as Arc<dyn crate::rt_core::executor::ExecutorClock>),
+                ..Default::default()
+            },
+        )
+        .await;
+    (supervisor, started, clock)
+}
+
 async fn start_drooped(mut bus: QualificationBus) -> (
     Arc<crate::ArmSupervisor>,
     Result<crate::rt_core::executor::RtExecutorHandle, crate::ArmError>,
