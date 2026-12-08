@@ -9,6 +9,7 @@ use super::PolicyError;
 
 mod onnx;
 mod parse;
+mod residual;
 mod snapshot;
 
 pub use onnx::{
@@ -16,6 +17,9 @@ pub use onnx::{
     MAX_ONNX_NODES, MAX_ONNX_PARAM_ELEMENTS,
 };
 pub use parse::{validate_chunking_horizon, validate_chunking_spec};
+pub use residual::{
+    is_rmlp_path, validate_residual_contract, ResidualActionNorm, ResidualPolicySpec,
+};
 pub use snapshot::compute_release_digest;
 
 pub const POLICY_FORMAT_V1: &str = "rebot-onnx-policy/v1";
@@ -224,6 +228,7 @@ pub struct StrictPolicyContract {
     pub vision: Option<VisionFeatureSpec>,
     pub video_embedding: Option<VideoEmbeddingSpec>,
     pub chunking: ChunkingSpec,
+    pub residual: Option<ResidualPolicySpec>,
 }
 
 #[derive(Debug, Clone)]
