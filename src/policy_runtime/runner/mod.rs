@@ -13,6 +13,7 @@ mod executor_gate;
 mod executor_loop;
 mod legacy_loop;
 mod prepared;
+mod residual;
 mod types;
 
 pub use chunk_ring::{

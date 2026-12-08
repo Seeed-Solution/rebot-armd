@@ -4,19 +4,20 @@ use std::time::{Duration, Instant};
 use crate::model::{ArmConfig, JointLimit};
 
 use super::super::manifest::{
-    validate_chunking_spec, PolicySnapshot, StrictPolicyContract,
+    validate_chunking_spec, validate_residual_contract, PolicySnapshot, StrictPolicyContract,
 };
 use super::super::units::{
     denormalize_action_into, normalize_state_into, policy_units_to_rad, rad_to_policy_units,
     JointPermutation,
 };
 use super::super::vision::monotonic_ms_at;
-use super::super::{load_backend, PolicyBackend, PolicyError};
+use super::super::{load_backend, load_residual_backends, PolicyBackend, PolicyError};
 use super::chunk_ring::{
     ChunkFreshnessLimits, ChunkRing, ChunkRunContext, ChunkSource, CommitGateDecision,
     CommitGateParams,
 };
 use super::commit_gate::TicketVerificationContext;
+use super::residual::ResidualRuntime;
 use super::types::{WarmupInferUs, WARMUP_INFERENCES};
 
 /// Fully validated, preallocated policy inference pipeline ready to step against an arm config.
@@ -24,6 +25,7 @@ pub struct PreparedPolicy {
     snapshot: PolicySnapshot,
     contract: StrictPolicyContract,
     backend: Box<dyn PolicyBackend>,
+    residual: Option<ResidualRuntime>,
     perm: JointPermutation,
     reordered_limits: Vec<JointLimit>,
     policy_gripper_idx: Option<usize>,
@@ -50,14 +52,26 @@ pub struct PreparedPolicy {
 }
 
 impl PreparedPolicy {
-    /// Construct a validated inference pipeline from an explicit backend and arm config.
+    /// Construct a validated single-model inference pipeline from an explicit backend and arm config.
     pub fn from_backend(
         snapshot: PolicySnapshot,
         contract: StrictPolicyContract,
         backend: Box<dyn PolicyBackend>,
         config: &ArmConfig,
     ) -> Result<Self, PolicyError> {
+        Self::from_backends(snapshot, contract, backend, None, config)
+    }
+
+    /// Construct a validated single-model or base+residual inference pipeline from explicit backends.
+    pub fn from_backends(
+        snapshot: PolicySnapshot,
+        contract: StrictPolicyContract,
+        backend: Box<dyn PolicyBackend>,
+        residual_backend: Option<Box<dyn PolicyBackend>>,
+        config: &ArmConfig,
+    ) -> Result<Self, PolicyError> {
         validate_chunking_spec(contract.chunking, contract.action_dim)?;
+        validate_residual_contract(&contract)?;
         if config.dof != contract.action_dim {
             return Err(PolicyError::DimensionMismatch {
                 expected: config.dof,
@@ -85,6 +99,24 @@ impl PreparedPolicy {
             });
         }
 
+        let dim = contract.action_dim;
+        let residual = match (contract.residual.as_ref(), residual_backend) {
+            (Some(spec), Some(res_backend)) => {
+                Some(ResidualRuntime::new(spec.clone(), res_backend, expected_in, dim)?)
+            }
+            (None, None) => None,
+            (Some(_), None) => {
+                return Err(PolicyError::InvalidArtifact(
+                    "residual policy requires a residual backend".into(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(PolicyError::InvalidManifest(
+                    "residual backend provided without manifest 'residual' section".into(),
+                ));
+            }
+        };
+
         let perm = JointPermutation::from_arm_config(&contract, config)?;
         let reordered_limits = perm.reordered_limits(&config.limits)?;
         let policy_gripper_idx = config
@@ -95,7 +127,6 @@ impl PreparedPolicy {
             .as_ref()
             .map(|p| (p.closed_rad, p.open_rad));
 
-        let dim = contract.action_dim;
         let chunk_ring = ChunkRing::new(
             contract.chunking.chunk_size,
             dim,
@@ -106,6 +137,7 @@ impl PreparedPolicy {
             snapshot,
             contract,
             backend,
+            residual,
             perm,
             reordered_limits,
             policy_gripper_idx,
@@ -142,6 +174,10 @@ impl PreparedPolicy {
 
     pub fn contract(&self) -> &StrictPolicyContract {
         &self.contract
+    }
+
+    pub fn residual_enabled(&self) -> bool {
+        self.residual.is_some()
     }
 
     /// Drop all cached action-chunk predictions and source metadata, forcing a fresh
@@ -248,7 +284,17 @@ impl PreparedPolicy {
         let started = Instant::now();
         for _ in 0..n {
             let t0 = Instant::now();
-            self.backend.infer(&self.infer_in, &mut self.infer_out)?;
+            if let Some(ref mut res) = self.residual {
+                res.infer_and_combine(
+                    self.backend.as_mut(),
+                    &self.infer_in,
+                    &mut self.infer_out,
+                    &self.contract.normalization,
+                    &mut self.policy_act_units,
+                )?;
+            } else {
+                self.backend.infer(&self.infer_in, &mut self.infer_out)?;
+            }
             samples[taken] = t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
             taken += 1;
             if started.elapsed() >= max_total {
@@ -256,6 +302,10 @@ impl PreparedPolicy {
             }
         }
         self.infer_out.fill(0.0);
+        self.policy_act_units.fill(0.0);
+        if let Some(ref mut res) = self.residual {
+            res.clear_scratch();
+        }
         let kept = if taken > 1 { &mut samples[1..taken] } else { &mut samples[..taken] };
         kept.sort_unstable();
         Ok(WarmupInferUs {
@@ -396,6 +446,16 @@ impl PreparedPolicy {
         let chunking = self.contract.chunking;
         if chunking.chunk_size <= 1 {
             self.last_step_sources.clear();
+            if let Some(ref mut res) = self.residual {
+                res.infer_and_combine(
+                    self.backend.as_mut(),
+                    &self.infer_in,
+                    &mut self.infer_out,
+                    &self.contract.normalization,
+                    &mut self.policy_act_units,
+                )?;
+                return self.finalize_policy_units_target();
+            }
             self.backend.infer(&self.infer_in, &mut self.infer_out)?;
             for (idx, &v) in self.infer_out.iter().enumerate() {
                 if !v.is_finite() {
@@ -474,16 +534,31 @@ impl PreparedPolicy {
         self.prepare_infer_input(measured_arm_rad, vision_features)?;
 
         if chunking.chunk_size <= 1 {
-            self.backend.infer(&self.infer_in, &mut self.infer_out)?;
-            for (idx, &v) in self.infer_out.iter().enumerate() {
-                if !v.is_finite() {
-                    return Err(PolicyError::NonFinite(format!(
-                        "model output[{idx}] is non-finite: {v}"
-                    )));
+            self.staged_ready = false;
+            self.staged_period = None;
+            self.staged_infer_seq = None;
+            self.single_step_source = None;
+            if let Some(ref mut res) = self.residual {
+                res.infer_and_combine(
+                    self.backend.as_mut(),
+                    &self.infer_in,
+                    &mut self.infer_out,
+                    &self.contract.normalization,
+                    &mut self.policy_act_units,
+                )?;
+                let _ = self.finalize_policy_units_target()?;
+            } else {
+                self.backend.infer(&self.infer_in, &mut self.infer_out)?;
+                for (idx, &v) in self.infer_out.iter().enumerate() {
+                    if !v.is_finite() {
+                        return Err(PolicyError::NonFinite(format!(
+                            "model output[{idx}] is non-finite: {v}"
+                        )));
+                    }
                 }
+                self.step_out_norm.copy_from_slice(&self.infer_out[..dim]);
+                let _ = self.finalize_step_target()?;
             }
-            self.step_out_norm.copy_from_slice(&self.infer_out[..dim]);
-            let _ = self.finalize_step_target()?;
             let seq = self.single_step_seq;
             self.single_step_seq = self.single_step_seq.wrapping_add(1).max(1);
             source.infer_seq = seq;
@@ -548,7 +623,10 @@ impl PreparedPolicy {
         } else {
             self.policy_act_units.copy_from_slice(&self.step_out_norm);
         }
+        self.finalize_policy_units_target()
+    }
 
+    fn finalize_policy_units_target(&mut self) -> Result<Vec<f32>, PolicyError> {
         let act_rad = policy_units_to_rad(
             &self.policy_act_units,
             self.contract.unit_mode,
@@ -839,8 +917,13 @@ pub fn prepare_policy_from_snapshot(
         });
     }
 
-    let backend = load_backend(&snapshot, &contract)?;
-    PreparedPolicy::from_backend(snapshot, contract, backend, config)
+    if contract.residual.is_some() {
+        let (base_backend, res_backend) = load_residual_backends(&snapshot, &contract)?;
+        PreparedPolicy::from_backends(snapshot, contract, base_backend, Some(res_backend), config)
+    } else {
+        let backend = load_backend(&snapshot, &contract)?;
+        PreparedPolicy::from_backend(snapshot, contract, backend, config)
+    }
 }
 
 /// Load and validate a policy pack from `dir` against `config` without holding any supervisor lock.
