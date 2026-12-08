@@ -374,3 +374,35 @@ fn recovered_bus_partial_failure_with_fresh_cache_and_coalesced_completion_reset
     tick(&mut buffers, &control, &mut driver);
     assert!(control.operator_release_refusal(&estop, driver.now).is_none());
 }
+
+/// I2: Valid post-cutoff OFF proof after the FIRST new completion must still refuse (`BusLoss`);
+/// release is allowed ONLY after the SECOND completion.
+#[test]
+fn recovered_bus_valid_off_proof_after_first_completion_still_refuses_until_second() {
+    use OperatorReleaseStatus::BusLoss;
+
+    let (mut buffers, control, estop, mut driver, _auth, grant) =
+        startup_all_off_bus_loss_fixture();
+    driver.bus_ok = true;
+
+    // First new completion + valid post-cutoff OFF proof -> still BusLoss, zero dispatch.
+    advance_all_axes(&mut driver, Duration::from_millis(20));
+    driver.torque_off_verified_at = Some(driver.now);
+    tick(&mut buffers, &control, &mut driver);
+    assert!(control.operator_release_refusal(&estop, driver.now) == Some(BusLoss));
+    let submitter = control.try_lock_operator_release().unwrap();
+    control.submit_operator_release(grant, &submitter);
+    tick(&mut buffers, &control, &mut driver);
+    assert!(control.operator_release_status() == BusLoss);
+    assert_eq!(driver.submissions, 0);
+
+    // Second new completion + valid post-cutoff OFF proof -> becomes available and dispatches.
+    advance_all_axes(&mut driver, Duration::from_millis(20));
+    driver.torque_off_verified_at = Some(driver.now);
+    tick(&mut buffers, &control, &mut driver);
+    assert!(control.operator_release_refusal(&estop, driver.now).is_none());
+    control.submit_operator_release(grant, &submitter);
+    tick(&mut buffers, &control, &mut driver);
+    assert!(estop.release_dispatching());
+    assert_eq!(driver.submissions, 7);
+}

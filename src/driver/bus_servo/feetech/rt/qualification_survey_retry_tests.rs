@@ -110,6 +110,112 @@ fn feetech_survey_continuous_rx_and_read_error_fail_closed() {
     assert!(matches!(axes[0], AxisProbe::Unknown));
 }
 
+/// B1: Old OFF reply delivered just after the next matching TX (>= REPLY_LIFETIME later)
+/// with the new reply dropped -> rejected, no OFF credit; and reuse attempt < REPLY_LIFETIME
+/// -> no TX, unanswered.
+#[test]
+fn feetech_survey_cross_survey_reply_lifetime_and_reuse_guard() {
+    // 1) Reuse attempt < REPLY_LIFETIME (50ms < 100ms) -> no TX for that key, axis unanswered.
+    let mut driver = qualified([2048; 6], [0; 6]);
+    driver.line.transport_mut().drop_read_once = Some((3, feetech::REG_TORQUE_ENABLE));
+    let mut axes = [AxisProbe::Unknown; 6];
+    let report1 = driver.startup_probe(driver.clock_now() + SURVEY_BUDGET, &mut axes);
+    assert!(!report1.complete);
+    assert_eq!(
+        *driver
+            .transport()
+            .read_counts
+            .get(&(3, feetech::REG_TORQUE_ENABLE))
+            .unwrap_or(&0),
+        1
+    );
+
+    // Survey 1 + initial SHAPE_REUSE_GUARD span ~93ms (< REPLY_LIFETIME = 100ms), so
+    // calling startup_probe immediately again hits the < REPLY_LIFETIME reuse guard.
+    let report2 = driver.startup_probe(driver.clock_now() + SURVEY_BUDGET, &mut axes);
+    assert!(!report2.complete);
+    assert!(matches!(axes[2], AxisProbe::Unknown));
+    assert_eq!(
+        *driver
+            .transport()
+            .read_counts
+            .get(&(3, feetech::REG_TORQUE_ENABLE))
+            .unwrap_or(&0),
+        1,
+        "reuse < REPLY_LIFETIME must not transmit"
+    );
+
+    // 2) Old OFF reply from survey 1 delayed past REPLY_LIFETIME (105ms) while survey 2
+    // runs >= REPLY_LIFETIME later and drops its own reply -> rejected, no OFF credit.
+    let mut driver = qualified([2048; 6], [0; 6]);
+    {
+        let bus = driver.line.transport_mut();
+        bus.delay_read_once = Some((3, feetech::REG_TORQUE_ENABLE, Duration::from_millis(105)));
+        bus.drop_read_fn = Some(Box::new(|id, reg, count| {
+            id == 3 && reg == feetech::REG_TORQUE_ENABLE && count == 2
+        }));
+    }
+    let report1 = driver.startup_probe(driver.clock_now() + SURVEY_BUDGET, &mut axes);
+    assert!(!report1.complete);
+    driver.line.transport_mut().clock.advance(Duration::from_millis(105));
+    let report2 = driver.startup_probe(driver.clock_now() + SURVEY_BUDGET, &mut axes);
+    assert!(!report2.complete);
+    assert!(matches!(axes[2], AxisProbe::Unknown), "old reply must not grant OFF credit: {:?}", axes[2]);
+}
+
+/// I2: Assert probe cap (32 probes), byte cap (ByteCeilingExceeded), and deadline cap separately.
+#[test]
+fn feetech_survey_enforces_probe_byte_and_deadline_caps_separately() {
+    use crate::driver::bus_servo::feetech::line_shapes::TxRequest;
+    use crate::driver::bus_servo::feetech::line_types::{FenceSources, TxFence, TxRefusal};
+
+    // 1) Probe cap: 32-probe RX intake cap trips before TX even with clean noise.
+    let mut driver = qualified([2048; 6], [0; 6]);
+    driver.line.transport_mut().constant_rx_noise = Some(0xaa);
+    let mut axes = [AxisProbe::Unknown; 6];
+    let report = driver.startup_probe(driver.clock_now() + SURVEY_BUDGET, &mut axes);
+    assert!(!report.complete);
+    assert_eq!(report.tx, 0);
+    assert!(report.rx > 0);
+
+    // 2) Deadline cap: deadline <= REPLY_WINDOW (3 ms) -> fails immediately with ProbeFailure::Deadline.
+    let mut driver = qualified([2048; 6], [0; 6]);
+    let report = driver.startup_probe(driver.clock_now() + Duration::from_millis(2), &mut axes);
+    assert!(!report.complete && report.failure == Some(ProbeFailure::Deadline), "{report:?}");
+    assert_eq!(report.tx, 0);
+
+    // 3) Byte cap: Line::tx_exchange rejects a packet exceeding DEFAULT_BYTE_CEILING (56 B).
+    let mut driver = qualified([2048; 6], [0; 6]);
+    let now = driver.clock_now();
+    driver.line.begin_release(crate::driver::rt_contract::ReleaseIo {
+        release_seq: 0,
+        tx_cutoff: now + Duration::from_millis(10),
+        rx_remaining: 32,
+        tx_remaining: 1,
+    });
+    let mut pkt = [0u8; 64];
+    let used = feetech::write_sync_read_slice(&[1, 2, 3, 4], feetech::REG_TORQUE_ENABLE, 10, &mut pkt).unwrap();
+    let out = driver.line.tx_exchange(
+        TxRequest {
+            class: crate::driver::bus_servo::feetech::line_types::TxClass::TorqueRead,
+            expect_reply: true,
+            tx_deadline: now + Duration::from_millis(5),
+            close_deadline: Some(now + Duration::from_millis(10)),
+            positive_window: Some(Duration::from_millis(3)),
+            reply_window: Some(Duration::from_millis(3)),
+            min_close_reserve: Duration::from_millis(3),
+        },
+        &pkt[..used],
+        &TxFence::NONE,
+        &FenceSources::default(),
+    );
+    assert!(matches!(
+        out.tx,
+        crate::driver::bus_servo::feetech::line_types::Tx::NotSent(TxRefusal::ByteCeilingExceeded { .. })
+    ), "{:?}", out.tx);
+    let _ = driver.line.end_release();
+}
+
 /// No cross-attempt union: every joint answers in 3 of 4 surveys, yet each survey misses one
 /// servo -> enters detached SAFE-HOLD (contradictory).
 #[tokio::test]

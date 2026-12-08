@@ -504,6 +504,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             return false;
         }
         let track_all_axis_round = include_gripper && len == self.servo_ids.len();
+        let mut started_any = false;
         let mut seen_mask = 0u64;
         let mut all_valid = true;
         // Distinct releases must each supply a complete arm sample. Each
@@ -519,6 +520,9 @@ impl<T: Transport> FeetechArmDriver<T> {
             };
             let read = slot.ancillary_group(&mut self.line, group, &sources, fence);
             if let Some(read) = &read {
+                if !matches!(read.tx.tx, super::line_types::Tx::NotSent(_)) {
+                    started_any = true;
+                }
                 self.rt_scheduled_read(read, TorqueSampleSource::AncillaryRead, false, Some(slot.index));
                 if track_all_axis_round {
                     let now = self.clock_now();
@@ -542,7 +546,7 @@ impl<T: Transport> FeetechArmDriver<T> {
             }
             if !read.is_some_and(|read| read.complete()) {
                 self.rest_evidence.invalidate();
-                if track_all_axis_round {
+                if track_all_axis_round && started_any {
                     self.rt.feedback_rounds.rounds_failed =
                         self.rt.feedback_rounds.rounds_failed.wrapping_add(1);
                     self.rt.feedback_rounds.last_failure_at = Some(self.clock_now());

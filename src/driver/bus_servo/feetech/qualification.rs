@@ -19,6 +19,13 @@ const REPLY_WINDOW: Duration = Duration::from_millis(3);
 // At six axes: 30 × 5 ms + 5 × 15 ms = 225 ms, within the 250 ms owner survey.
 const EXCHANGE_BUDGET: Duration = Duration::from_millis(5);
 const RX_PROBES: u16 = 32;
+/// Feetech reply-lifetime bound: 100 ms.
+///
+/// Measured worst-case first reply on reCamera `ttySC0` with vision on is 13.6 ms
+/// (2026-11-30 bench), giving >7x margin. The SC16IS752 RX FIFO is drained by bounded
+/// clean intake before every TX, and no request with the same `(servo ID, register
+/// span / reply width)` key is transmitted again until `REPLY_LIFETIME` has elapsed.
+pub(super) const REPLY_LIFETIME: Duration = Duration::from_millis(100);
 pub(super) const SETTINGS_START: u8 = feetech::REG_PROTECTION_CURRENT_L;
 pub(super) const SETTINGS_LEN: u8 = feetech::REG_OVERLOAD_TORQUE - SETTINGS_START + 1;
 const OFFSET_INDEX: usize = (feetech::REG_HOMING_OFFSET_L - SETTINGS_START) as usize;
@@ -95,6 +102,8 @@ impl<T: Transport> FeetechArmDriver<T> {
             let id = self.servo_ids[axis];
             let result = (|| {
                 let model = self.qualification_read(
+                    axis,
+                    0,
                     id,
                     feetech::REG_MODEL_L,
                     2,
@@ -108,6 +117,8 @@ impl<T: Transport> FeetechArmDriver<T> {
                     return None;
                 }
                 let range = self.qualification_read(
+                    axis,
+                    1,
                     id,
                     feetech::REG_MIN_ANGLE_LIMIT_L,
                     4,
@@ -116,6 +127,8 @@ impl<T: Transport> FeetechArmDriver<T> {
                     &mut report,
                 )?;
                 let settings = self.qualification_read(
+                    axis,
+                    2,
                     id,
                     SETTINGS_START,
                     SETTINGS_LEN,
@@ -146,6 +159,8 @@ impl<T: Transport> FeetechArmDriver<T> {
                     );
                 }
                 let torque = self.qualification_read(
+                    axis,
+                    3,
                     id,
                     feetech::REG_TORQUE_ENABLE,
                     LENGTHS[2],
@@ -174,6 +189,8 @@ impl<T: Transport> FeetechArmDriver<T> {
                     };
                 }
                 let pose = self.qualification_read(
+                    axis,
+                    4,
                     id,
                     feetech::REG_PRESENT_POSITION,
                     8,
@@ -316,8 +333,11 @@ impl<T: Transport> FeetechArmDriver<T> {
         Ok((offset, settings.params[MODE_INDEX]))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn qualification_read(
         &mut self,
+        axis: usize,
+        key_idx: usize,
         id: u8,
         register: u8,
         len: u8,
@@ -326,6 +346,11 @@ impl<T: Transport> FeetechArmDriver<T> {
         report: &mut ProbeReport,
     ) -> Option<RxFrame> {
         let now = self.clock_now();
+        if self.feetech_survey_last_tx[axis][key_idx]
+            .is_some_and(|prev| now.saturating_duration_since(prev) < REPLY_LIFETIME)
+        {
+            return None;
+        }
         let cutoff = deadline.min(now + EXCHANGE_BUDGET);
         if cutoff.saturating_duration_since(now) <= REPLY_WINDOW {
             return None;
@@ -395,6 +420,9 @@ impl<T: Transport> FeetechArmDriver<T> {
                 &fence,
                 &sources,
             );
+            if !matches!(tx.tx, Tx::NotSent(_)) {
+                self.feetech_survey_last_tx[axis][key_idx] = Some(tx.started_at);
+            }
             let Tx::Proven { at: tx_complete_at } = tx.tx else {
                 return None;
             };

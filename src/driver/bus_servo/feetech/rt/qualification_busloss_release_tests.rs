@@ -177,3 +177,63 @@ async fn feetech_recovered_bus_all_off_startup_safe_hold_releases_via_http_route
     assert!(ctrl.bus_loss_latched(), "bus_loss_latched fault history retained");
     assert!(!ctrl.process_exit_requested(), "no ProcessExit");
 }
+
+/// I1: A scheduled rest-round attempt that sends no TX (slot headroom skip on first group)
+/// is NEUTRAL (does not increment rounds_failed), whereas a started round whose second group
+/// fails/drops increments rounds_failed.
+#[test]
+fn feetech_scheduled_rest_round_headroom_skip_is_neutral_and_started_partial_increments_failed() {
+    use crate::driver::rt_contract::{ReleaseIo, ReleaseSchedule, RtDriverExt};
+    use crate::driver::ArmDriver;
+
+    let mut driver = qualified([2048; 6], [0; 6]);
+    probe(&mut driver);
+    driver.set_rt_mode(true);
+    let now = driver.clock_now();
+    // 1) Headroom skip on first group: cutoff is only 400 us away (< CLOSE_RESERVE = 500 us)
+    // so ancillary_group returns None without sending any TX -> rounds_failed must stay 0.
+    let cutoff = now + Duration::from_micros(400);
+    driver.begin_release(ReleaseIo {
+        release_seq: 1,
+        tx_cutoff: cutoff,
+        rx_remaining: 64,
+        tx_remaining: 3,
+    });
+    driver.set_release_schedule(Some(ReleaseSchedule {
+        index: 1,
+        scheduled_at: now,
+        cutoff,
+    }));
+    driver.service_post_output().unwrap();
+    driver.end_release();
+    let stats = driver.feedback_round_stats().unwrap();
+    assert_eq!(stats.rounds_complete, 0);
+    assert_eq!(
+        stats.rounds_failed, 0,
+        "skipped first group (no TX) must be neutral, not a failure"
+    );
+
+    // 2) Started round (group 0 succeeds with fresh cached positions, group 1 drops servo 6) ->
+    // rounds_failed increments to 1 and last_failure_at is recorded.
+    driver.line.transport_mut().clock.advance(Duration::from_millis(20));
+    driver.line.transport_mut().drop_read_once = Some((6, feetech::REG_PRESENT_POSITION));
+    let now = driver.clock_now();
+    let cutoff = now + Duration::from_millis(18);
+    driver.begin_release(ReleaseIo {
+        release_seq: 2,
+        tx_cutoff: cutoff,
+        rx_remaining: 64,
+        tx_remaining: 3,
+    });
+    driver.set_release_schedule(Some(ReleaseSchedule {
+        index: 3,
+        scheduled_at: now,
+        cutoff,
+    }));
+    driver.service_post_output().unwrap();
+    driver.end_release();
+    let stats = driver.feedback_round_stats().unwrap();
+    assert_eq!(stats.rounds_complete, 0);
+    assert_eq!(stats.rounds_failed, 1);
+    assert!(stats.last_failure_at.is_some());
+}

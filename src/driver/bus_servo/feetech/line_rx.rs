@@ -447,7 +447,10 @@ impl<T: Transport> Line<T> {
         let Some(exchange) = self.exchange.as_mut() else {
             return false;
         };
-        if (exchange.explicit_close && now < exchange.tx_complete_at)
+        if (exchange.explicit_close
+            && (now < exchange.tx_complete_at
+                || now.saturating_duration_since(exchange.started_at)
+                    > super::qualification::REPLY_LIFETIME))
             || now >= exchange.expires_at
             || frame.params_len != exchange.params_len
         {
