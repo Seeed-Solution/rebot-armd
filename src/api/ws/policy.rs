@@ -502,28 +502,26 @@ pub(super) async fn handle_executor_ws_policy(
                     message: format!("Policy pack '{policy_id_load}' not found"),
                 }
             })?;
-            let mut prepared_policy = crate::policy_runtime::prepare_policy(&dir, &config_snap)
+            let snapshot = crate::policy_runtime::PolicySnapshot::load_from_dir(&dir)
                 .map_err(ArmError::from)?;
+            let contract = crate::policy_runtime::StrictPolicyContract::parse(
+                &snapshot.policy_json_bytes,
+            )
+            .map_err(ArmError::from)?;
             if is_cancelled() {
                 return Err(ArmError::Safety(SafetyError::Stopped));
             }
-            let infer_delay_ms = sandbox_load.policy_infer_delay_ms();
-            if infer_delay_ms > 0 {
-                prepared_policy = prepared_policy
-                    .with_infer_delay(std::time::Duration::from_millis(infer_delay_ms));
-            }
             let effective_fps = request_fps
-                .or(prepared_policy.contract().fps)
+                .or(contract.fps)
                 .unwrap_or(crate::policy_runtime::DEFAULT_POLICY_FPS);
             let effective_fps =
                 crate::policy_runtime::validate_policy_fps(request_mode, effective_fps)
                     .map_err(ArmError::from)?;
-            crate::policy_runtime::validate_chunking_horizon(
-                prepared_policy.contract().chunking,
-                effective_fps,
-            )
-            .map_err(ArmError::from)?;
+            crate::policy_runtime::validate_chunking_horizon(contract.chunking, effective_fps)
+                .map_err(ArmError::from)?;
 
+            // Verify captured bundle digest BEFORE decoding model bytes so a same-size tamper
+            // (including a broken RMLP header) fails closed with `RELEASE_GATE_INVALID`.
             let verified_release_gate = if let Some(ref deployment_ctx) = deployment {
                 let raw_gate = match inline_release_gate {
                     Some(v) => Some(v),
@@ -534,9 +532,9 @@ pub(super) async fn handle_executor_ws_policy(
                     Some(raw) => Some(
                         crate::policy_runtime::ReleaseGate::parse_and_verify(
                             &raw,
-                            prepared_policy.artifact_digest(),
+                            &snapshot.release_digest,
                             &config_snap,
-                            prepared_policy.contract(),
+                            &contract,
                             effective_fps,
                             deployment_ctx,
                         )
@@ -547,6 +545,23 @@ pub(super) async fn handle_executor_ws_policy(
             } else {
                 None
             };
+            if is_cancelled() {
+                return Err(ArmError::Safety(SafetyError::Stopped));
+            }
+            let mut prepared_policy = crate::policy_runtime::prepare_policy_from_snapshot(
+                snapshot,
+                contract,
+                &config_snap,
+            )
+            .map_err(ArmError::from)?;
+            if is_cancelled() {
+                return Err(ArmError::Safety(SafetyError::Stopped));
+            }
+            let infer_delay_ms = sandbox_load.policy_infer_delay_ms();
+            if infer_delay_ms > 0 {
+                prepared_policy = prepared_policy
+                    .with_infer_delay(std::time::Duration::from_millis(infer_delay_ms));
+            }
 
             let mut production_qualified_verified = false;
             if let Some(ref gate) = verified_release_gate {
@@ -581,7 +596,7 @@ pub(super) async fn handle_executor_ws_policy(
                     crate::policy_runtime::WARMUP_INFERENCES,
                     crate::policy_runtime::WARMUP_MAX_TOTAL,
                 )
-                .map_err(ArmError::from)?;
+                .map_err(crate::policy_runtime::runner::warmup_error_to_arm_error)?;
             if is_cancelled() {
                 return Err(ArmError::Safety(SafetyError::Stopped));
             }
@@ -782,6 +797,7 @@ pub(super) async fn handle_executor_ws_policy(
                                     gate_max_speed_scale,
                                     gate_is_production_release,
                                     production_qualified_verified,
+                                    residual_enabled: prepared_policy.residual_enabled(),
                                 };
                                 let begin_res = handle
                                     .submit_policy_command_async(

@@ -259,6 +259,12 @@ pub struct PolicyCancelSlots {
     active_run_token: AtomicU64,
     last_completed_policy_req_id: AtomicU64,
     alloc: Mutex<AllocState>,
+    #[cfg(any(test, feature = "testing"))]
+    servo_target_writes: AtomicU64,
+    #[cfg(any(test, feature = "testing"))]
+    pre_teardown_present: AtomicBool,
+    #[cfg(any(test, feature = "testing"))]
+    pre_teardown_j0_bits: std::sync::atomic::AtomicU32,
 }
 
 impl Default for PolicyCancelSlots {
@@ -278,7 +284,45 @@ impl PolicyCancelSlots {
                 next_token: 1,
                 entries: [AllocEntry::default(); POLICY_CANCEL_SLOTS],
             }),
+            #[cfg(any(test, feature = "testing"))]
+            servo_target_writes: AtomicU64::new(0),
+            #[cfg(any(test, feature = "testing"))]
+            pre_teardown_present: AtomicBool::new(false),
+            #[cfg(any(test, feature = "testing"))]
+            pre_teardown_j0_bits: std::sync::atomic::AtomicU32::new(0),
         }
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[inline]
+    pub(crate) fn record_servo_target_write_for_test(&self) {
+        self.servo_target_writes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    #[inline]
+    pub(crate) fn record_pre_teardown_servo_target_for_test(&self, target: Option<&[f32]>) {
+        match target.and_then(|t| t.first().copied()) {
+            Some(j0) => {
+                self.pre_teardown_j0_bits.store(j0.to_bits(), Ordering::Relaxed);
+                self.pre_teardown_present.store(true, Ordering::Release);
+            }
+            None => {
+                self.pre_teardown_present.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn test_servo_target_writes(&self) -> u64 {
+        self.servo_target_writes.load(Ordering::Acquire)
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn test_pre_teardown_servo_target_j0(&self) -> Option<f32> {
+        self.pre_teardown_present
+            .load(Ordering::Acquire)
+            .then(|| f32::from_bits(self.pre_teardown_j0_bits.load(Ordering::Relaxed)))
     }
 
     /// Claims an exclusive cancellation slot off-thread before submitting `ReserveLoad`.
@@ -486,6 +530,7 @@ pub struct BeginPolicySpec {
     pub gate_max_speed_scale: f64,
     pub gate_is_production_release: bool,
     pub production_qualified_verified: bool,
+    pub residual_enabled: bool,
 }
 
 /// `Copy` spec for `PolicyCommand::EndPolicy`.
@@ -879,10 +924,14 @@ fn install_begin_policy_body(
     run.max_input_age_ms = spec.max_input_age_ms;
     run.step_stats = crate::policy_runtime::PolicyStepStats::default();
     run.step_stats.set_period_us(spec.period_us);
+    run.step_stats.set_residual_enabled(spec.residual_enabled);
+    let initial_stats = run.step_stats.report();
+    this.set_action_policy_stats(action_id, initial_stats);
     run.deadline = spec.deadline;
     run.authorization.bind_action(action_id);
     run.max_vision_age_ms = spec.max_vision_age_ms;
     run.vision_stale_hold = spec.vision_stale_hold;
+    run.residual_enabled = spec.residual_enabled;
 
     if this.last_policy_obs.is_none() {
         this.last_policy_obs = this.last_policy_obs_spare.take();

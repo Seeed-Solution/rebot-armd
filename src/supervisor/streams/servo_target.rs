@@ -45,6 +45,18 @@ pub(crate) struct JogTargetState {
     /// can distinguish an already-reconciled expired lease from an unreconciled `0 -> N` grant.
     #[cfg(any(test, feature = "testing"))]
     pub(crate) last_zeroed_lease_gen: u64,
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) servo_target_writes: u64,
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) last_servo_target_written: [f32; crate::model::MAX_MOTION_DOF],
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) last_servo_target_written_len: usize,
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) pre_teardown_servo_target: [f32; crate::model::MAX_MOTION_DOF],
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) pre_teardown_servo_target_len: usize,
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) pre_teardown_servo_target_present: bool,
 }
 
 impl Default for JogTargetState {
@@ -66,6 +78,18 @@ impl Default for JogTargetState {
             echo: None,
             #[cfg(any(test, feature = "testing"))]
             last_zeroed_lease_gen: 0,
+            #[cfg(any(test, feature = "testing"))]
+            servo_target_writes: 0,
+            #[cfg(any(test, feature = "testing"))]
+            last_servo_target_written: [0.0; crate::model::MAX_MOTION_DOF],
+            #[cfg(any(test, feature = "testing"))]
+            last_servo_target_written_len: 0,
+            #[cfg(any(test, feature = "testing"))]
+            pre_teardown_servo_target: [0.0; crate::model::MAX_MOTION_DOF],
+            #[cfg(any(test, feature = "testing"))]
+            pre_teardown_servo_target_len: 0,
+            #[cfg(any(test, feature = "testing"))]
+            pre_teardown_servo_target_present: false,
         }
     }
 }
@@ -425,6 +449,34 @@ impl SupervisorInner {
         self.set_servo_target_with_jog(src, kin_hash, 0, 0, 0, None);
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    pub(crate) fn record_pre_teardown_servo_target_for_test(&mut self) {
+        match self.servo_target.as_deref() {
+            Some(t) => {
+                let n = t.len().min(crate::model::MAX_MOTION_DOF);
+                self.jog_rt.pre_teardown_servo_target[..n].copy_from_slice(&t[..n]);
+                self.jog_rt.pre_teardown_servo_target_len = n;
+                self.jog_rt.pre_teardown_servo_target_present = true;
+            }
+            None => {
+                self.jog_rt.pre_teardown_servo_target_len = 0;
+                self.jog_rt.pre_teardown_servo_target_present = false;
+            }
+        }
+        #[cfg(all(not(target_arch = "wasm32"), feature = "policy-runtime"))]
+        self.policy_cancel_slots.record_pre_teardown_servo_target_for_test(self.servo_target.as_deref());
+    }
+
+    #[cfg(any(test, feature = "testing"))]
+    pub fn test_servo_target_submission_audit(&self) -> (u64, Vec<f32>, Option<Vec<f32>>) {
+        let last = self.jog_rt.last_servo_target_written[..self.jog_rt.last_servo_target_written_len].to_vec();
+        let pre = self
+            .jog_rt
+            .pre_teardown_servo_target_present
+            .then(|| self.jog_rt.pre_teardown_servo_target[..self.jog_rt.pre_teardown_servo_target_len].to_vec());
+        (self.jog_rt.servo_target_writes, last, pre)
+    }
+
     /// Sets the servo target along with optional jog-gesture metadata (0 = non-jog).
     /// Installing a non-jog servo target over a retained jog-tagged target of the current gen
     /// advances `jog_gen` with `"SUPERSEDED"`.
@@ -463,6 +515,15 @@ impl SupervisorInner {
             self.servo_target = Some(v);
         } else {
             set_vec(&mut self.servo_target, src);
+        }
+        #[cfg(any(test, feature = "testing"))]
+        {
+            self.jog_rt.servo_target_writes = self.jog_rt.servo_target_writes.saturating_add(1);
+            let n = src.len().min(crate::model::MAX_MOTION_DOF);
+            self.jog_rt.last_servo_target_written[..n].copy_from_slice(&src[..n]);
+            self.jog_rt.last_servo_target_written_len = n;
+            #[cfg(all(not(target_arch = "wasm32"), feature = "policy-runtime"))]
+            self.policy_cancel_slots.record_servo_target_write_for_test();
         }
         if supersedes_current_jog {
             self.bump_jog_gen_rt("SUPERSEDED");

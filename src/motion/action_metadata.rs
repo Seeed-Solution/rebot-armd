@@ -14,6 +14,8 @@ pub struct PolicyStats {
     pub skipped: u64,
     pub infer_us: PolicyInferUs,
     pub period_us: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub residual_enabled: bool,
 }
 
 /// Inference time percentiles in microseconds.

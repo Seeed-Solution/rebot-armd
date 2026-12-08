@@ -60,6 +60,7 @@ pub(super) fn copy_policy_obs_with_vec_spare(
         }
     }
     dst.stop_reason = src.stop_reason;
+    dst.residual_enabled = src.residual_enabled;
 }
 
 /// Bounded copy into a preallocated `String` without ever reallocating past `buf.capacity()`.

@@ -829,6 +829,7 @@ async fn chunking_r3_rt_refusal_generation_handoff_prevents_stale_slot_survival(
                 gate_max_speed_scale: 1.0,
                 gate_is_production_release: false,
                 production_qualified_verified: false,
+                residual_enabled: prep.residual_enabled(),
             }),
             |req_id| token_guard.record_admitted_req(req_id.0),
         )

@@ -947,7 +947,7 @@ mod pr_y_policy_unit_tests {
             gate_calibration_digest: HolderLabel::new(r.fx.core.active_calibration_digest_str()),
             gate_max_speed_scale: gate_max_speed_scale.unwrap_or(1.0),
             gate_is_production_release: false,
-            production_qualified_verified: false,
+            production_qualified_verified: false, residual_enabled: false,
         };
         r._broker
             .submit(

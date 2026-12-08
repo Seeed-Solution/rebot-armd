@@ -3,6 +3,7 @@ use std::path::{Component, Path};
 
 use serde_json::Value;
 
+use super::residual::parse_residual_section;
 use super::snapshot::parse_model_file;
 use super::{
     ChunkingSpec, EmbeddingNorm, NormalizationStats, PolicyError, StrictPolicyContract, UnitMode,
@@ -23,6 +24,13 @@ impl StrictPolicyContract {
 
     pub fn expected_input_dim(&self) -> usize {
         self.action_dim + self.vision_feature_dim()
+    }
+
+    /// Expected residual model input width when `residual` is configured.
+    pub fn residual_expected_input_dim(&self) -> Option<usize> {
+        self.residual
+            .as_ref()
+            .and_then(|r| r.expected_input_dim(self.expected_input_dim(), self.action_dim))
     }
 
     /// Parse and strictly validate `policy.json` from raw JSON bytes without permissive defaults.
@@ -114,6 +122,19 @@ impl StrictPolicyContract {
         let max_first_step_rad =
             parse_optional_positive_f32(obj.get("max_first_step_rad"), "max_first_step_rad")?;
         let (vision, video_embedding) = parse_vision_section(obj.get("vision"), action_dim)?;
+        let vision_dim = if let Some(ref emb) = video_embedding {
+            emb.feature_dim()
+        } else {
+            vision.as_ref().map_or(0, |v| v.layout.feature_dim())
+        };
+        let residual = parse_residual_section(
+            obj.get("residual"),
+            &model_file,
+            action_dim,
+            &action_space,
+            chunking,
+            action_dim + vision_dim,
+        )?;
 
         Ok(Self {
             format,
@@ -131,6 +152,7 @@ impl StrictPolicyContract {
             vision,
             video_embedding,
             chunking,
+            residual,
         })
     }
 
@@ -588,7 +610,7 @@ fn require_sha256_hex_manifest(val: Option<&Value>, label: &str) -> Result<Strin
     Ok(s.to_ascii_lowercase())
 }
 
-fn validate_lexical_relative_path(rel: &str) -> Result<(), PolicyError> {
+pub(super) fn validate_lexical_relative_path(rel: &str) -> Result<(), PolicyError> {
     if rel.contains('\0') || rel.starts_with('/') || rel.starts_with('\\') {
         return Err(PolicyError::InvalidPath(format!(
             "model_file must be a safe relative path, got {rel:?}"
@@ -948,7 +970,7 @@ fn parse_stat_pair(
     }
 }
 
-fn parse_f32_vec(
+pub(super) fn parse_f32_vec(
     val: &Value,
     label: &str,
     expected_len: usize,

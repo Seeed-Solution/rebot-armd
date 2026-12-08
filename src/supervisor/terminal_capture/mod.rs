@@ -745,8 +745,20 @@ impl TerminalCaptureRecord {
         if self.has_durability_warning && !self.durability_warning.is_truncated() {
             dst.durability_warning = Some(self.durability_warning.as_str().to_owned());
         }
-        if self.policy_stats.is_some() {
-            dst.policy_stats = self.policy_stats;
+        if let Some(cap_stats) = self.policy_stats {
+            let keep_existing = dst.policy_stats.is_some_and(|cur| {
+                cur.steps > cap_stats.steps
+                    || (cur.steps == cap_stats.steps
+                        && (cur.skipped > cap_stats.skipped
+                            || (cap_stats.infer_us.max == 0 && cur.infer_us.max > 0)))
+            });
+            if !keep_existing {
+                dst.policy_stats = Some(cap_stats);
+            } else if cap_stats.residual_enabled {
+                if let Some(cur) = dst.policy_stats.as_mut() {
+                    cur.residual_enabled = true;
+                }
+            }
         }
         for i in 0..usize::from(self.phase_ms_len).min(self.phase_ms.len()) {
             let (k, v) = self.phase_ms[i];

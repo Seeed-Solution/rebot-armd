@@ -80,6 +80,7 @@ pub(super) fn make_chunk_snapshot_and_contract(
         policy_json_bytes: pj_bytes,
         model_rel_posix: "model.rmlp".into(),
         model_bytes: Vec::new(),
+        residual_model: None,
         release_digest: "0".repeat(64),
     };
     (snap, contract, cfg)

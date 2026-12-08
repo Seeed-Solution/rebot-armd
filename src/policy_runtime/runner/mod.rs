@@ -13,6 +13,7 @@ mod executor_gate;
 mod executor_loop;
 mod legacy_loop;
 mod prepared;
+mod residual;
 mod types;
 
 pub use chunk_ring::{
@@ -25,15 +26,15 @@ pub use executor_gate::ExecutorPolicyRunParams;
 #[cfg(not(target_arch = "wasm32"))]
 pub use executor_loop::spawn_executor_policy_runner;
 pub use legacy_loop::spawn_policy_runner;
-pub use prepared::{prepare_policy, PreparedPolicy};
+pub use prepared::{prepare_policy, prepare_policy_from_snapshot, PreparedPolicy};
 pub use types::{
     compute_policy_deadline, max_cached_chunk_source_age_ms, max_policy_input_age_ms,
-    parse_policy_start_request, period_us_for_fps, validate_policy_fps, PolicyAuthorization,
-    PolicyMode, PolicyRun, PolicyRunStart, PolicyStartRequest, PolicyStepStats, RtGateBinding,
-    SpeedGateReport, WarmupInferUs, DEFAULT_MAX_FIRST_STEP_RAD, DEFAULT_POLICY_FPS,
-    MAX_POLICY_FPS, MAX_POLICY_INPUT_AGE_MS, MAX_POLICY_SECONDS, MIN_LIVE_POLICY_FPS,
-    MIN_POLICY_FPS, MIN_POLICY_INPUT_AGE_MS, POLICY_STATS_RING, SPEED_GATE_PERIOD_FRACTION,
-    WARMUP_INFERENCES, WARMUP_MAX_TOTAL,
+    parse_policy_start_request, period_us_for_fps, validate_policy_fps, warmup_error_to_arm_error,
+    PolicyAuthorization, PolicyMode, PolicyRun, PolicyRunStart, PolicyStartRequest,
+    PolicyStepStats, RtGateBinding, SpeedGateReport, WarmupInferUs, DEFAULT_MAX_FIRST_STEP_RAD,
+    DEFAULT_POLICY_FPS, MAX_POLICY_FPS, MAX_POLICY_INPUT_AGE_MS, MAX_POLICY_SECONDS,
+    MIN_LIVE_POLICY_FPS, MIN_POLICY_FPS, MIN_POLICY_INPUT_AGE_MS, POLICY_STATS_RING,
+    SPEED_GATE_PERIOD_FRACTION, WARMUP_INFERENCES, WARMUP_MAX_TOTAL,
 };
 
 #[cfg(test)]
