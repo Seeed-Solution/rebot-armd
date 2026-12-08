@@ -539,6 +539,15 @@ impl Normalizer {
                         }
                     }
                 }
+                "t_s" if parent_key == Some("action") => {
+                    // Replay `t_s` can round through f32 (e.g. 0.18000000715255737 vs 0.18);
+                    // quantize to 10 us so real timing differences still fail.
+                    if let Some(n) = val.as_f64() {
+                        if n.is_finite() {
+                            return NormValue::from_f64((n * 100_000.0).round() / 100_000.0);
+                        }
+                    }
+                }
                 "phase_ms" if parent_key == Some("action") => {
                     if let Some(obj) = val.as_object() {
                         let mut out = BTreeMap::new();
