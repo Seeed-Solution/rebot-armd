@@ -52,6 +52,7 @@
       ],
       "expected_release_digest": "48222ee995c52ebcae1592a0254efaa942d820065afd85c242a7abeadfdd1cf7",
       "gripper_bounds": null,
+      "gripper_index": null,
       "manifest": {
         "action_dim": 6,
         "action_space": "joint_positions",
@@ -206,6 +207,7 @@
       ],
       "expected_release_digest": "b3e47d41b81d3f3440a5b7e6cc94aa5d19ca3a15c14852f6fc8a789d659b7882",
       "gripper_bounds": null,
+      "gripper_index": null,
       "manifest": {
         "action_dim": 6,
         "action_space": "joint_positions",
@@ -301,6 +303,7 @@
       ],
       "expected_release_digest": "8e0cdd5e0e738685a4a769d596ed87af29895b7d8bccc73831465daec5fc70ae",
       "gripper_bounds": null,
+      "gripper_index": null,
       "manifest": {
         "action_dim": 6,
         "action_space": "joint_positions",
@@ -389,6 +392,7 @@
       ],
       "expected_release_digest": "051f382598ace17b153634667eaf0b98dcc98e3f2661b00e15e3d7f535d8c72c",
       "gripper_bounds": null,
+      "gripper_index": null,
       "manifest": {
         "action_dim": 6,
         "action_space": "joint_positions",
@@ -467,26 +471,27 @@
       ],
       "base_rmlp_hex": "524d4c5001010000000c00000006000000028fc2f5bd0ad7a33d0ad7a3bd8fc2f53d0ad723bd0ad7233e000000000ad723be0ad7233d8fc2f5bd0ad7a33d0ad7a3bd8fc2f53d0ad723bd0ad7233e000000000ad723be0ad7233d8fc2f5bd0ad7a33d0ad7a3bd8fc2f53d0ad723bd0ad7233e000000000ad723be0ad7233d8fc2f5bd0ad7a33d0ad7a3bd8fc2f53d0ad723bd0ad7233e000000000ad723be0ad7233d8fc2f5bd0ad7a33d0ad7a3bd8fc2f53d0ad723bd0ad7233e000000000ad723be0ad7233d8fc2f5bd0ad7a33d0ad7a3bd8fc2f53d0ad723bd0ad7233e000000000ad723be0ad7233d8fc2f5bd0ad7a33d0ad7a3bd8fc2f53d0ad723bd0ad7233e000000000ad723be0ad7233d8fc2f5bd0ad7a33d0ad7a3bd8fc2f53d0ad723bd0ad7233e000000000ad723be0ad7233dcdcccc3dcdcc4cbd0ad7a33d0ad7a3bc8fc2753dcdcc4c3e",
       "expected_arm_target_rad": [
-        -0.1570650190114975,
-        0.019086437299847603,
-        0.18951348960399628,
-        -0.34117475152015686,
-        0.21106794476509094,
-        1.2189280986785889
+        -0.0023933411575853825,
+        0.06451430916786194,
+        0.16441801190376282,
+        -0.23945428431034088,
+        0.2456568032503128,
+        0.9111002683639526
       ],
       "expected_base_only_arm_rad": [
-        -0.21773561835289001,
-        0.037136275321245193,
-        0.17451216280460358,
-        -0.2628941833972931,
-        0.19776903092861176,
-        1.1824196577072144
+        -0.06120120361447334,
+        0.06698768585920334,
+        0.1042795479297638,
+        -0.14345428347587585,
+        0.24618518352508545,
+        0.8370307683944702
       ],
       "expected_release_digest": "bd2b13ce46e090782e09eaafef0996cf959a3fcbc4b01d54f10f61e32b0ea26a",
       "gripper_bounds": [
         0.0,
         1.5
       ],
+      "gripper_index": 5,
       "manifest": {
         "action_dim": 6,
         "action_space": "joint_positions",

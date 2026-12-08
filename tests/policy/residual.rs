@@ -1077,6 +1077,7 @@ fn build_residual_golden_fixture() -> Value {
         JointLimit::new("j5", -2.5, 2.5, 2.0, 10.0),
         JointLimit::new("j6", 0.0, 1.5, 2.0, 10.0),
     ];
+    so101_cfg.gripper_joint = Some(5);
     so101_cfg.gripper_policy = Some(GripperPolicy {
         closed_rad: 0.0,
         open_rad: 1.5,
@@ -1177,7 +1178,8 @@ fn build_residual_golden_fixture() -> Value {
         cases.push(json!({
             "name": name, "manifest": manifest, "policy_json_text": pj_str,
             "base_rmlp_hex": hex_encode(&base_bytes), "residual_rmlp_hex": hex_encode(&res_bytes),
-            "expected_release_digest": digest, "arm_limits": limits_json, "gripper_bounds": gripper_bounds,
+            "expected_release_digest": digest, "arm_limits": limits_json,
+            "gripper_index": arm_cfg.gripper_index(), "gripper_bounds": gripper_bounds,
             "measured_arm_rad": measured, "vision_features": vision,
             "expected_base_only_arm_rad": base_only_out, "expected_arm_target_rad": out
         }));
@@ -1219,6 +1221,9 @@ fn residual_golden_fixture_matches() {
         cfg.dof = lims.len();
         cfg.joint_names = lims.iter().map(|l| l["name"].as_str().unwrap().to_string()).collect();
         cfg.limits = lims.iter().map(|l| JointLimit::new(l["name"].as_str().unwrap().to_string(), l["min_position"].as_f64().unwrap() as f32, l["max_position"].as_f64().unwrap() as f32, 2.0, 10.0)).collect();
+        if let Some(gi) = case["gripper_index"].as_u64() {
+            cfg.gripper_joint = Some(gi as usize);
+        }
         if let Some(gb) = case["gripper_bounds"].as_array() {
             cfg.gripper_policy = Some(GripperPolicy { closed_rad: gb[0].as_f64().unwrap() as f32, open_rad: gb[1].as_f64().unwrap() as f32, ..GripperPolicy::rebot_dm() });
         }
@@ -1231,5 +1236,204 @@ fn residual_golden_fixture_matches() {
         for i in 0..actual.len() {
             assert!((actual[i] - expected[i]).abs() <= 1e-6, "case {name} axis {i}: got {}, exp {}", actual[i], expected[i]);
         }
+
+        // Independent reference verification (no production digest, MLP, unit, or residual helpers):
+        // 1. Hand-computed SHA-256 over `path || NUL || decimal_byte_length || NUL || bytes`.
+        let pj_bytes = case["policy_json_text"].as_str().unwrap().as_bytes();
+        let base_rel = case["manifest"]["model_file"].as_str().unwrap().trim_start_matches("./");
+        let res_rel = case["manifest"]["residual"]["model_file"].as_str().unwrap().trim_start_matches("./");
+        let base_bytes = hex_decode(case["base_rmlp_hex"].as_str().unwrap());
+        let res_bytes = hex_decode(case["residual_rmlp_hex"].as_str().unwrap());
+        let mut digest_stream = Vec::new();
+        for (p, b) in [("policy.json", pj_bytes), (base_rel, base_bytes.as_slice()), (res_rel, res_bytes.as_slice())] {
+            digest_stream.extend_from_slice(p.as_bytes());
+            digest_stream.push(0);
+            digest_stream.extend_from_slice(b.len().to_string().as_bytes());
+            digest_stream.push(0);
+            digest_stream.extend_from_slice(b);
+        }
+        assert_eq!(
+            ref_sha256_hex(&digest_stream),
+            case["expected_release_digest"].as_str().unwrap(),
+            "independent SHA-256 mismatch for case {name}"
+        );
+
+        // 2. Independent plain-f32 forward pass from raw RMLP bytes.
+        let (ref_base_arm, ref_res_arm) = ref_eval_residual_case(case, &base_bytes, &res_bytes);
+        let expected_base: Vec<f32> = case["expected_base_only_arm_rad"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect();
+        for i in 0..expected.len() {
+            assert!((ref_base_arm[i] - expected_base[i]).abs() <= 1e-6, "independent base ref mismatch on {name}[{i}]: ref={}, exp={}", ref_base_arm[i], expected_base[i]);
+            assert!((ref_res_arm[i] - expected[i]).abs() <= 1e-6, "independent residual ref mismatch on {name}[{i}]: ref={}, exp={}", ref_res_arm[i], expected[i]);
+        }
     }
+}
+
+/// Independent FIPS 180-4 SHA-256 for golden digest verification (no production digest code).
+fn ref_sha256_hex(msg: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (msg.len() as u64) * 8;
+    let mut buf = msg.to_vec();
+    buf.push(0x80);
+    while (buf.len() % 64) != 56 {
+        buf.push(0);
+    }
+    buf.extend_from_slice(&bit_len.to_be_bytes());
+    for chunk in buf.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes(chunk[4 * i..4 * i + 4].try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1); d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *slot = slot.wrapping_add(delta);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    hex_encode(&out)
+}
+
+/// Independent raw `RMLP\x01` f32 forward pass (no `MlpBackend`).
+fn ref_eval_rmlp_f32(bytes: &[u8], input: &[f32]) -> Vec<f32> {
+    assert_eq!(&bytes[..5], b"RMLP\x01");
+    let n_layers = u32::from_le_bytes(bytes[5..9].try_into().unwrap()) as usize;
+    let mut pos = 9usize;
+    let mut x = input.to_vec();
+    for _ in 0..n_layers {
+        let in_d = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let out_d = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let act = bytes[pos + 8];
+        pos += 9;
+        assert_eq!(x.len(), in_d);
+        let w_end = pos + in_d * out_d * 4;
+        let b_end = w_end + out_d * 4;
+        let w: Vec<f32> = bytes[pos..w_end].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        let b: Vec<f32> = bytes[w_end..b_end].chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        pos = b_end;
+        let mut y = vec![0.0f32; out_d];
+        for o in 0..out_d {
+            let mut acc = b[o];
+            for i in 0..in_d {
+                acc += w[o * in_d + i] * x[i];
+            }
+            y[o] = match act {
+                0 => acc,
+                1 => acc.max(0.0),
+                2 => acc.tanh(),
+                other => panic!("unexpected activation tag {other} in golden"),
+            };
+        }
+        x = y;
+    }
+    assert_eq!(pos, bytes.len());
+    x
+}
+
+/// Independent reference evaluation of a golden fixture case (no production pipeline helpers).
+fn ref_eval_residual_case(case: &Value, base_bytes: &[u8], res_bytes: &[u8]) -> (Vec<f32>, Vec<f32>) {
+    let manifest = &case["manifest"];
+    let lims = case["arm_limits"].as_array().unwrap();
+    let arm_names: Vec<&str> = lims.iter().map(|l| l["name"].as_str().unwrap()).collect();
+    let pol_names: Vec<&str> = manifest["joint_names"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    let dim = pol_names.len();
+    let arm_to_pol: Vec<usize> = pol_names.iter().map(|pn| arm_names.iter().position(|an| an == pn).unwrap()).collect();
+    let measured: Vec<f32> = case["measured_arm_rad"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap() as f32).collect();
+    let unit_mode = manifest["unit_mode"].as_str().unwrap();
+    let gripper_bounds = case["gripper_bounds"].as_array().map(|g| (g[0].as_f64().unwrap(), g[1].as_f64().unwrap()));
+
+    let mut obs_in = Vec::with_capacity(dim);
+    for (p_idx, &a_idx) in arm_to_pol.iter().enumerate() {
+        let q = measured[a_idx];
+        let u = if unit_mode == "so101_norm" {
+            if let (Some((c, o)), true) = (gripper_bounds, a_idx == dim - 1) {
+                (100.0 * ((q as f64).clamp(c.min(o), c.max(o)) - c) / (o - c)).clamp(0.0, 100.0) as f32
+            } else {
+                let lo = lims[a_idx]["min_position"].as_f64().unwrap();
+                let hi = lims[a_idx]["max_position"].as_f64().unwrap();
+                (200.0 * ((q as f64).clamp(lo, hi) - lo) / (hi - lo) - 100.0).clamp(-100.0, 100.0) as f32
+            }
+        } else {
+            q
+        };
+        let norm_u = match (manifest["normalization"]["state_mean"].as_array(), manifest["normalization"]["state_std"].as_array()) {
+            (Some(m), Some(s)) => (u - m[p_idx].as_f64().unwrap() as f32) / s[p_idx].as_f64().unwrap() as f32,
+            _ => u,
+        };
+        obs_in.push(norm_u);
+    }
+    if let Some(vf) = case["vision_features"].as_array() {
+        obs_in.extend(vf.iter().map(|v| v.as_f64().unwrap() as f32));
+    }
+
+    let base_raw = ref_eval_rmlp_f32(base_bytes, &obs_in);
+    let res_obj = &manifest["residual"];
+    let mut res_in = obs_in;
+    if res_obj["input_includes_base_action"].as_bool().unwrap() {
+        res_in.extend_from_slice(&base_raw);
+    }
+    let res_raw = ref_eval_rmlp_f32(res_bytes, &res_in);
+
+    let denorm = |raw: &[f32], obj: &Value| -> Vec<f32> {
+        match (obj["action_mean"].as_array(), obj["action_std"].as_array()) {
+            (Some(m), Some(s)) => (0..dim).map(|i| raw[i] * s[i].as_f64().unwrap() as f32 + m[i].as_f64().unwrap() as f32).collect(),
+            _ => raw.to_vec(),
+        }
+    };
+    let expand_vec = |v: &Value| -> Vec<f32> {
+        if let Some(a) = v.as_array() { a.iter().map(|x| x.as_f64().unwrap() as f32).collect() }
+        else { vec![v.as_f64().unwrap() as f32; dim] }
+    };
+    let base_u = denorm(&base_raw, &manifest["normalization"]);
+    let res_u = denorm(&res_raw, &res_obj["normalization"]);
+    let scale = expand_vec(&res_obj["scale"]);
+    let max_r = expand_vec(&res_obj["max_residual"]);
+    let combined_u: Vec<f32> = (0..dim).map(|i| base_u[i] + (scale[i] * res_u[i]).clamp(-max_r[i], max_r[i])).collect();
+
+    let to_arm_rad = |pol_u: &[f32]| -> Vec<f32> {
+        let mut arm = vec![0.0f32; dim];
+        for (p_idx, &a_idx) in arm_to_pol.iter().enumerate() {
+            let v = pol_u[p_idx];
+            arm[a_idx] = if unit_mode == "so101_norm" {
+                if let (Some((c, o)), true) = (gripper_bounds, a_idx == dim - 1) {
+                    (c + ((v as f64).clamp(0.0, 100.0) / 100.0) * (o - c)) as f32
+                } else {
+                    let lo = lims[a_idx]["min_position"].as_f64().unwrap();
+                    let hi = lims[a_idx]["max_position"].as_f64().unwrap();
+                    (lo + ((v as f64).clamp(-100.0, 100.0) + 100.0) / 200.0 * (hi - lo)) as f32
+                }
+            } else {
+                v
+            };
+        }
+        arm
+    };
+    (to_arm_rad(&base_u), to_arm_rad(&combined_u))
 }
