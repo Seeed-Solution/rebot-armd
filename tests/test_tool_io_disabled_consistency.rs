@@ -406,7 +406,11 @@ async fn disabled_tool_io_hides_suction_calib_and_measure_caps_and_refuses_endpo
 
     // 3. Direct calibration::apply_executor(dry_run: true) refuses with 400 UNSUPPORTED.
     let req = calibration::parse_apply(&sample_apply_body(true)).unwrap();
-    let deps = CalibrationDeps::default();
+    let deps = CalibrationDeps::new(
+        std::path::PathBuf::from("/tmp/unused-disabled-tool-io-cal.json"),
+        None,
+        armd::api::proxy::DetectorUpstream::parse("http://127.0.0.1:1").unwrap(),
+    );
     let auth = ExecutorCalibAuth {
         admission: sup.capture_admission_stamp(),
         lease_holder: None,
@@ -579,7 +583,11 @@ async fn non_suction_tool_hides_suction_calib_caps_and_refuses_endpoints() {
         "x_fingerprint": x_fp
     });
     let req = calibration::parse_apply(&suction_tool_apply).unwrap();
-    let deps = CalibrationDeps::default();
+    let deps = CalibrationDeps::new(
+        std::path::PathBuf::from("/tmp/unused-disabled-tool-io-cal.json"),
+        None,
+        armd::api::proxy::DetectorUpstream::parse("http://127.0.0.1:1").unwrap(),
+    );
     let auth = ExecutorCalibAuth {
         admission: stock_sup.capture_admission_stamp(),
         lease_holder: None,
