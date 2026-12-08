@@ -1182,3 +1182,49 @@ function setMode(ctl, input = S.input) {
 }
 $('mode-seg').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) setMode(b.dataset.mode); });
 $('input-seg').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) setMode(S.ctl, b.dataset.input); });
+
+/* Dual-zone external suction end-effector controls (Simple + Expert) */
+(() => {
+  const sendToolIo = (body) => {
+    if (leaseModalOrPending()) return;
+    if (S.leaseGeneration == null) { promptTakeControl(); return; }
+    commandRPC('/api/v1/tool/io', body, true, 5000)
+      .then((r) => syncEpoch(r.epoch_id))
+      .catch((e) => { if (!isCancelledErr(e)) toast(e.message || e.code || 'Tool I/O error', 'err', e.code); });
+  };
+  const sendVentRelease = () => {
+    const io = S.obs && S.obs.tool_io;
+    const safeHold = !!(S.obs && S.obs.safe_hold && S.obs.safe_hold.reason && S.obs.safe_hold.reason !== 'none');
+    const useLeasedWs = S.leaseGeneration != null && !isStopped() && !safeHold && !(io && io.retention_active);
+    if (useLeasedWs) {
+      commandRPC('/api/v1/tool/io', { action: 'release', zone: 'all', vent_ms: 800 }, true, 5000)
+        .then((r) => { syncEpoch(r.epoch_id); toast('已发送破真空释放（800 ms）', 'ok'); })
+        .catch((e) => { if (!isCancelledErr(e)) toast(e.message || e.code || '破真空释放失败', 'err', e.code); });
+      return;
+    }
+    // Escape hatch during E-Stop / Fault / BoundedRetention / unleased state
+    fetch('/api/v1/tool/io/release', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ zone: 'all', vent_ms: 800 }),
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          const j = await res.json().catch(() => ({}));
+          if (j.code === 'OPERATOR_REQUIRED') throw new Error(t('err.operator_required'));
+          throw new Error(j.message || j.error || ('HTTP ' + res.status));
+        }
+        toast('已发送破真空释放（800 ms）', 'ok');
+      })
+      .catch((e) => toast(e.message || '破真空释放失败', 'err'));
+  };
+  const bind = (id, fn) => { const el = $(id); if (el) el.addEventListener('click', fn); };
+  for (const bp of ['btn-suction-', 'ex-btn-suction-']) {
+    bind(bp + 'all', () => sendToolIo({ action: 'engage', zone: 'all', hold_ms: 0 }));
+    bind(bp + 'z1', () => sendToolIo({ action: 'engage', zone: 1, hold_ms: 0 }));
+    bind(bp + 'z2', () => sendToolIo({ action: 'engage', zone: 2, hold_ms: 0 }));
+    bind(bp + 'stop', () => sendToolIo({ action: 'emergency_cut' }));
+    bind(bp + 'takeover', () => sendToolIo({ action: 'takeover' }));
+    bind(bp + 'vent', sendVentRelease);
+  }
+})();

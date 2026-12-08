@@ -201,9 +201,16 @@ impl SupervisorInner {
     }
 
     /// Runtime grasp setup (`config.grasp`, with the camera tilt taken from `camera_mount`).
-    /// None when the profile cannot grasp (no kinematics, gripper policy or grasp section).
+    /// None when the profile cannot grasp (no kinematics, grasp section, or neither a gripper
+    /// policy nor an active suction tool).
     pub fn grasp_setup(&self) -> Option<crate::grasp::GraspSetup> {
-        if !self.config.has_cartesian_with_gripper() || self.config.kinematics.is_none() || self.config.gripper_policy.is_none() { return None; }
+        let is_suction = self.config.active_tool.kind == "suction";
+        if !self.config.has_cartesian_with_gripper()
+            || self.config.kinematics.is_none()
+            || (self.config.gripper_policy.is_none() && !is_suction)
+        {
+            return None;
+        }
         let mut s = self.config.grasp.clone()?;
         s.camera_tilt_deg = f64::from(self.config.camera_mount.tilt_deg);
         Some(s)

@@ -361,7 +361,7 @@
             </div>
             <div class="cart-side">
               <div class="tool-group"><span class="cap" data-i18n="step">步长</span><div class="seg seg-sm" id="step-seg" role="radiogroup" data-i18n-aria="step" aria-label="步长"></div></div>
-              <label class="grip-slider armui-jaw">
+              <label class="grip-slider armui-jaw" id="ex-grip-slider">
                 <span><b class="armui-jaw-key">J6</b><span data-i18n="grip">夹爪</span></span>
                 <input type="range" id="grip-range" min="0" max="100" step="1" value="0" data-i18n-aria="grip.opening" aria-label="夹爪开度">
                 <output id="grip-pct">--%</output>
@@ -409,6 +409,23 @@
             </div>
             <div class="stick-cap"><span class="ttl" data-i18n="stick.right">右摇杆</span><b>↕</b> <span data-i18n="stick.j3">J3 小臂</span> <b>↔</b> <span data-i18n="stick.j5">J5 腕转</span></div>
           </div>
+        </div>
+      </div>
+      <div class="suction-bar only-expert" id="ex-suction-panel" hidden>
+        <div class="suction-bar-head">
+          <span class="suction-title">吸盘 / Suction</span>
+          <span class="suction-badge" id="ex-suction-link">--</span>
+          <span class="suction-z" id="ex-suction-z1">Z1: OFF</span>
+          <span class="suction-z" id="ex-suction-z2">Z2: OFF</span>
+          <span class="suction-ret" id="ex-suction-ret" hidden>保压中</span>
+        </div>
+        <div class="suction-bar-acts">
+          <button class="btn btn-primary suction-btn" id="ex-btn-suction-all" type="button">双吸 (All)</button>
+          <button class="btn suction-btn" id="ex-btn-suction-z1" type="button">吸 Z1</button>
+          <button class="btn suction-btn" id="ex-btn-suction-z2" type="button">吸 Z2</button>
+          <button class="btn suction-btn suction-vent" id="ex-btn-suction-vent" type="button">立即破真空释放</button>
+          <button class="btn suction-btn" id="ex-btn-suction-stop" type="button">停泵</button>
+          <button class="btn suction-btn" id="ex-btn-suction-takeover" type="button" hidden>接管</button>
         </div>
       </div>
       <div class="ex-presets only-expert" id="ex-presets">
@@ -634,7 +651,7 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7l9-4 9 4-9 4z"/><path d="M3 7v10l9 4 9-4V7"/><path d="M12 11v10"/></svg><span class="pt"><span data-i18n="pre.park">收纳</span><small data-i18n="pre.park.d">折叠后断电</small></span>
             </button>
           </div>
-          <span class="grip-state armui-jaw"><span data-i18n="grip">夹爪</span> <em id="s-grip-state" style="font-style:normal">--</em><i class="gbar"><i id="s-grip-bar"></i></i><b id="s-grip-pct">--%</b></span>
+          <span class="grip-state armui-jaw" id="s-grip-top"><span data-i18n="grip">夹爪</span> <em id="s-grip-state" style="font-style:normal">--</em><i class="gbar"><i id="s-grip-bar"></i></i><b id="s-grip-pct">--%</b></span>
         </div>
         <div class="ck-mid">
           <div class="ck-left">
@@ -663,7 +680,7 @@
               <span class="vz t" data-ax="z" data-s="1" aria-hidden="true" data-i18n="d.rise">升</span><span class="vz b" data-ax="z" data-s="-1" aria-hidden="true" data-i18n="d.lower">降</span>
               <i class="knob"></i>
             </div>
-            <div class="cluster">
+            <div class="cluster" id="s-grip-cluster">
               <div class="disc vslot armui-jaw" id="pad-sgrip" role="slider" aria-orientation="vertical" data-i18n-aria="pad.grip" aria-label="夹爪连续点动滑杆" aria-valuemin="-1" aria-valuemax="1" aria-valuenow="0">
                 <span class="vz t" data-ax="grip" data-s="1" aria-hidden="true" data-i18n="d.open">开</span><span class="vz b" data-ax="grip" data-s="-1" aria-hidden="true" data-i18n="d.close">闭</span>
                 <i class="knob"></i>
@@ -671,6 +688,31 @@
               <div class="grip-jog-readout armui-jaw" id="s-grip-readout">
                 <span class="pct" id="s-grip-cmd-pct">--%</span>
                 <i class="gbar"><i id="s-grip-jog-bar"></i></i>
+              </div>
+            </div>
+            <div class="suction-panel" id="s-suction-panel" hidden>
+              <div class="suction-head">
+                <span class="suction-title">吸盘 / Suction</span>
+                <span class="suction-badge" id="s-suction-link">--</span>
+              </div>
+              <div class="suction-zones">
+                <span class="suction-z" id="s-suction-z1">Z1: OFF</span>
+                <span class="suction-z" id="s-suction-z2">Z2: OFF</span>
+              </div>
+              <div class="suction-ret" id="s-suction-ret" hidden>保压中</div>
+              <div class="suction-row">
+                <button class="btn btn-primary suction-btn" id="btn-suction-all" type="button">双吸 (All)</button>
+              </div>
+              <div class="suction-row">
+                <button class="btn suction-btn" id="btn-suction-z1" type="button">吸 Z1</button>
+                <button class="btn suction-btn" id="btn-suction-z2" type="button">吸 Z2</button>
+              </div>
+              <div class="suction-row">
+                <button class="btn suction-btn suction-vent" id="btn-suction-vent" type="button">立即破真空释放</button>
+              </div>
+              <div class="suction-row">
+                <button class="btn suction-btn" id="btn-suction-stop" type="button">停泵</button>
+                <button class="btn suction-btn" id="btn-suction-takeover" type="button" hidden>接管</button>
               </div>
             </div>
           </div>

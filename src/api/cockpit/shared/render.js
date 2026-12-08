@@ -311,6 +311,7 @@ function frame(ts) {
   }
   placeReady(simple);
   if (simple) renderSimple(live, op, ctrl);
+  renderSuctionPanel(live, ctrl);
 }
 
 // simple status line (#s-ready: lock reason, fault sentence + technical details): in the full-screen HUD the cockpit card
@@ -380,6 +381,84 @@ function renderIkStatus(live, op, ctrl, view = viewActive()) {
   setText(msg, !live ? t('wait_telemetry') : bad ? ikText(C.msg) : !op ? t('cart.enable_first') : !ctrl ? t(S.leaseReleased ? 'ready.released' : 'ready.readonly') : t('cart.following', { branch: view ? 'DLS' : (C.branch ?? '-'), tx: CFG.cart.tx === 'ws' ? t('cart.tx_ws') : t('cart.tx_rest') }));
   msg.classList.toggle('bad', bad);
   setText($('ik-us'), C.solveUs == null ? '' : 'IK ' + (C.solveUs < 1 ? C.solveUs.toFixed(2) : C.solveUs.toFixed(1)) + t('ik.per_solve'));
+}
+
+function renderSuctionPanel(live, ctrl) {
+  const sPanel = $('s-suction-panel');
+  const exPanel = $('ex-suction-panel');
+  if (!sPanel && !exPanel) return;
+  const io = S.obs && S.obs.tool_io;
+  const isSuction = !!(io || (S.activeTool && S.activeTool.kind === 'suction'));
+  if (sPanel) sPanel.hidden = !isSuction;
+  if (exPanel) exPanel.hidden = !isSuction;
+
+  // Hide jaw gripper controls in BOTH Simple and Expert views when a suction tool is active,
+  // without clobbering arm_ui.js's .armui-jaw hiding on non-gripper arms.
+  for (const id of ['s-grip-cluster', 's-grip-top', 'ex-grip-slider', 'grip-col']) {
+    const el = $(id);
+    if (!el) continue;
+    if (isSuction) el.hidden = true;
+    else if (!el.classList.contains('armui-jaw')) el.hidden = false;
+  }
+  if (!isSuction) return;
+
+  const link = (io && io.link) || 'disconnected';
+  const badgeText = !io ? '未接入' : link === 'ready' ? '已连接' : link === 'control_busy' ? '槽位占用' : link === 'preempted' ? '被抢占' : link === 'connecting' ? '连接中' : '未连接';
+  const badgeCls = 'suction-badge ' + (link === 'ready' ? 'ok' : (link === 'control_busy' || link === 'connecting') ? 'warn' : 'bad');
+  const act = (io && io.actuating_mask) || 0;
+  const vent = (io && io.venting_mask) || 0;
+  const retActive = !!(io && io.retention_active);
+  const rem = retActive && typeof io.retention_remaining_s === 'number' ? ` (${io.retention_remaining_s.toFixed(1)}s)` : '';
+  const retText = `保压中${rem} · 可点下方立即破真空`;
+
+  const ready = !!(io && link === 'ready');
+  const stopped = isStopped();
+  const safeHold = !!(S.obs && S.obs.safe_hold && S.obs.safe_hold.reason && S.obs.safe_hold.reason !== 'none');
+  // Engaging suction requires active lease + non-EStop/Fault/SAFE-HOLD + ready adapter; arm motors
+  // do NOT need to be torqued so operators can bench-test suction while disarmed.
+  const canEngage = live && !stopped && !safeHold && ctrl && ready;
+  const canStop = live && ctrl && !!io;
+  // Vent release is allowed via leased WS during normal op, or via escape hatch during
+  // E-Stop / Fault / SAFE-HOLD / retention / no-lease.
+  const canVent = !!io && (ctrl || stopped || safeHold || retActive || leaseOther() == null);
+  const showTake = !!(io && (link === 'preempted' || link === 'control_busy'));
+
+  const updateZone = (el, bit, name) => {
+    if (!el) return;
+    const isAct = (act & bit) !== 0;
+    const isVent = (vent & bit) !== 0;
+    setText(el, name + ': ' + (isAct ? (io.vacuum_engaged === true ? '吸牢' : '抽气') : isVent ? '放气' : '关'));
+    el.className = 'suction-z' + (isAct ? ' on' : isVent ? ' vent' : '');
+  };
+
+  for (const pfx of ['s', 'ex']) {
+    const badge = $(pfx + '-suction-link');
+    if (badge) { setText(badge, badgeText); badge.className = badgeCls; }
+    updateZone($(pfx + '-suction-z1'), 1, 'Z1');
+    updateZone($(pfx + '-suction-z2'), 2, 'Z2');
+    const retEl = $(pfx + '-suction-ret');
+    if (retEl) {
+      retEl.hidden = !retActive;
+      if (retActive) setText(retEl, retText);
+    }
+    const bp = pfx === 's' ? 'btn-suction-' : 'ex-btn-suction-';
+    for (const k of ['all', 'z1', 'z2']) {
+      const b = $(bp + k);
+      if (b) b.disabled = !canEngage;
+    }
+    const stopBtn = $(bp + 'stop');
+    if (stopBtn) stopBtn.disabled = !canStop;
+    const ventBtn = $(bp + 'vent');
+    if (ventBtn) {
+      ventBtn.disabled = !canVent;
+      ventBtn.classList.toggle('urgent', retActive || !!(io && io.vacuum));
+    }
+    const takeBtn = $(bp + 'takeover');
+    if (takeBtn) {
+      takeBtn.hidden = !showTake;
+      takeBtn.disabled = !(live && ctrl);
+    }
+  }
 }
 function renderCart(live, op, ctrl) {
   // readouts from daemon obs.tcp for measured state; local targets apply active_tool.tcp_offset_m once

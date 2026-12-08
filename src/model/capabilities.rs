@@ -266,9 +266,13 @@ impl Capabilities {
         let six_arm = config.arm_dof() == 6 && matches!(config.dof, 6 | 7);
         let gripper = config.gripper_index().is_some() && config.gripper_policy.is_some();
         #[cfg(not(target_arch = "wasm32"))]
-        let grasp = arm_with_gripper && kin && config.gripper_policy.is_some() && config.grasp.is_some();
+        let grasp_measure = arm_with_gripper
+            && kin
+            && config.grasp.is_some()
+            && (config.gripper_policy.is_some() || config.active_tool.kind == "suction");
         #[cfg(target_arch = "wasm32")]
-        let grasp = false;
+        let grasp_measure = false;
+        let grasp = grasp_measure && config.gripper_policy.is_some();
         #[cfg(not(target_arch = "wasm32"))]
         let grasp_backends = crate::grasp::backend_capabilities(config);
         #[cfg(target_arch = "wasm32")]
@@ -310,15 +314,15 @@ impl Capabilities {
             yaw_outward: arm_with_gripper && kin,
             move_path_joint: arm_with_gripper && kin,
             move_relative_jog: arm_with_gripper && kin,
-            grasp_measure: grasp,
+            grasp_measure,
             grasp_select: grasp && config.arm_dof() == 6,
             grasp_select_exec: grasp && config.arm_dof() == 6,
             grasp_backends,
-            measure_multiview: grasp,
+            measure_multiview: grasp_measure,
             grasp_multiview_evidence: grasp,
-            calibration_apply: grasp,
-            calibration_kinematics: grasp && config.arm_model.chain().is_none(),
-            calibration_verify: grasp && config.arm_model.chain().is_none(),
+            calibration_apply: grasp_measure,
+            calibration_kinematics: grasp_measure && config.arm_model.chain().is_none(),
+            calibration_verify: grasp_measure && config.arm_model.chain().is_none(),
             calibration_tools: None,
             #[cfg(not(target_arch = "wasm32"))]
             teach: Some(TeachCapabilities { version: TEACH_VERSION, episodes: true, sequences: true }),

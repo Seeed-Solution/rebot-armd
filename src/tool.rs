@@ -1407,8 +1407,11 @@ fn apply_tool_overlay_with_details(
         // Clear Damiao jaw-gripper pos_force drive alongside gripper_policy so J7 resolves to
         // standard POS_VEL (frozen at current angle) instead of failing startup validation.
         candidate.damiao_gripper = None;
+        // Suction tools keep the baseline `GraspSetup` so depth measurement and suction grasp
+        // planning stay operational while jaw-specific digest inputs (`effective_max_grasp_width_m`
+        // / `effective_grasp_height_m`) remain `None` to preserve the `v1:` digest contract.
         #[cfg(not(target_arch = "wasm32"))]
-        {
+        if pack.kind != "suction" {
             candidate.grasp = None;
         }
     } else {
@@ -2094,14 +2097,28 @@ mod tests {
         suction_pack.kind = "suction".into();
         // Declaring jaw policy/grasp on a non-gripper kind must fail closed.
         assert!(apply_tool_overlay(&base, &suction_pack).unwrap_err().contains("suction"));
-        // Clean suction pack disables jaw gripper_policy and grasp.
+        // Clean suction pack disables jaw gripper_policy while preserving GraspSetup for
+        // depth measurement and suction grasp planning, without altering the v1 digest contract.
         if let Some(a) = suction_pack.armd.as_mut() {
             a.gripper_policy = None;
             a.grasp = None;
         }
-        let suction_applied = apply_tool_overlay(&base, &suction_pack).unwrap();
+        let (suction_applied, suction_canonical_json) =
+            apply_tool_overlay_with_details(&base, &suction_pack, None).unwrap();
         assert!(suction_applied.gripper_policy.is_none());
-        assert!(suction_applied.grasp.is_none());
+        assert!(suction_applied.grasp.is_some());
+        let suction_canon_val: serde_json::Value =
+            serde_json::from_str(&suction_canonical_json).unwrap();
+        assert!(suction_canon_val["max_grasp_width_um"].is_null());
+        assert!(suction_canon_val["grasp_height_um"].is_null());
+        assert!(suction_canon_val["gripper_policy"].is_null());
+
+        // Non-suction non-gripper tool (screwdriver) still clears GraspSetup.
+        let mut driver_pack = suction_pack;
+        driver_pack.kind = "screwdriver".into();
+        let driver_applied = apply_tool_overlay(&base, &driver_pack).unwrap();
+        assert!(driver_applied.gripper_policy.is_none());
+        assert!(driver_applied.grasp.is_none());
 
         assert_eq!(
             serde_json::to_value(&base).unwrap(),

@@ -150,8 +150,8 @@ async fn rest_observation_schema_and_estop_override_release_flow() {
 
     let app = create_router(sup.clone(), OperatorAuth::disabled());
 
-    // 1. Schema advertises capabilities.tool_io=true while gripper=false and grasp stays false
-    //    (suction grasp/calibration capabilities are deferred to a follow-up PR).
+    // 1. Schema advertises capabilities.tool_io=true and suction calibration/measurement
+    //    capabilities while jaw gripper=false and autonomous grasp stays false.
     let resp = app
         .clone()
         .oneshot(
@@ -165,7 +165,10 @@ async fn rest_observation_schema_and_estop_override_release_flow() {
     assert_eq!(resp.status(), StatusCode::OK);
     let schema = json_body(resp).await;
     assert_eq!(schema["capabilities"]["tool_io"], true);
-    assert_eq!(schema["capabilities"]["grasp_measure"], false);
+    assert_eq!(schema["capabilities"]["grasp_measure"], true);
+    assert_eq!(schema["capabilities"]["measure_multiview"], true);
+    assert_eq!(schema["capabilities"]["calibration_apply"], true);
+    assert_eq!(schema["capabilities"]["calibration_verify"], true);
     assert_eq!(schema["capabilities"]["grasp"], false);
     assert_eq!(schema["capabilities"]["gripper"], false);
     assert_eq!(schema["active_tool"]["kind"], "suction");
@@ -441,7 +444,9 @@ fn v1_tool_config_digest_matches_origin_main_canonical_contract() {
     assert_eq!(applied.active_tool.config_digest, summary.config_digest);
     assert!(applied.damiao_gripper.is_none());
     assert!(applied.gripper_policy.is_none());
-    assert!(applied.grasp.is_none());
+    // Suction packs preserve baseline GraspSetup for depth measurement & calibration while
+    // keeping jaw-specific v1 digest inputs null.
+    assert!(applied.grasp.is_some());
 }
 
 async fn recv_ws_reply(

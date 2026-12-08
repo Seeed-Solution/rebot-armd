@@ -357,10 +357,18 @@ function teachRenderSeqs(body) {
   }
   body.appendChild(ol);
 }
+const teachIsSuction = () => !!((S.obs && S.obs.tool_io) || (S.activeTool && S.activeTool.kind === 'suction'));
+const teachZoneLabel = (z) => (String(z || 'all') === '1' ? t('tch.tool.z1') : String(z || 'all') === '2' ? t('tch.tool.z2') : t('tch.tool.all'));
 function teachStepTitle(st) {
   if (st.type === 'pose') { const p = teachPose(st.pose_id); return t('tch.st.pose', { n: p ? p.name : t('tch.missing') }); }
   if (st.type === 'replay') { const e = teachEp(st.episode_id); return t('tch.st.replay', { n: e ? teachEpName(e) + (Number.isFinite(Number(e.duration_s)) && e.duration_s != null ? ' · ' + epFmtDur(Number(e.duration_s)) : '') : t('tch.missing') }); }
   if (st.type === 'gripper') return st.action === 'move' ? t('tch.st.grip.move', { p: Math.round((st.fraction ?? 0) * 100) }) : t('tch.st.grip.' + (st.action === 'close' ? 'close' : 'open'));
+  if (st.type === 'tool_io') {
+    if (st.action === 'emergency_cut') return t('tch.st.tool.cut');
+    const z = teachZoneLabel(st.zone);
+    if (st.action === 'release') return t('tch.st.tool.release', { z, ms: st.vent_ms ?? 800 });
+    return t('tch.st.tool.engage', { z });
+  }
   if (st.type === 'wait') return t('tch.st.wait');
   return st.type;
 }
@@ -393,7 +401,9 @@ function teachRenderEditor(body) {
     const dirty = () => teachDirty();
     if (st.type === 'pose') {
       p.append(cwEl('span', 'tch-k', t('tch.speed')), tchSelect(TCH_SPEEDS.map((v) => [v, Math.round(v * 100) + '%']), TCH_SPEEDS.reduce((a, v) => (Math.abs(v - st.speed_scale) < Math.abs(a - st.speed_scale) ? v : a), 0.5), (v) => { st.speed_scale = Number(v); dirty(); }, t('tch.speed')));
-      p.append(cwEl('span', 'tch-k', t('tch.grip')), tchSelect([['keep', t('tch.grip.keep')], ['pose', t('tch.grip.pose')]], st.gripper === 'pose' ? 'pose' : 'keep', (v) => { st.gripper = v; dirty(); }, t('tch.grip')));
+      if (!teachIsSuction()) {
+        p.append(cwEl('span', 'tch-k', t('tch.grip')), tchSelect([['keep', t('tch.grip.keep')], ['pose', t('tch.grip.pose')]], st.gripper === 'pose' ? 'pose' : 'keep', (v) => { st.gripper = v; dirty(); }, t('tch.grip')));
+      }
     } else if (st.type === 'wait') {
       p.append(cwEl('span', 'tch-k', t('tch.wait.s')), tchInput(st.s, (v, el) => { const x = clamp(Number(v) || 0, 0, 60); st.s = x; el.value = String(x); dirty(); }, { type: 'number', min: 0, max: 60, step: 0.5, aria: t('tch.wait.s') }));
     } else if (st.type === 'gripper') {
@@ -403,6 +413,33 @@ function teachRenderEditor(body) {
       const rg = tchInput(f, (v) => { st.action = 'move'; st.fraction = Math.round(clamp(Number(v) || 0, 0, 1) * 100) / 100; setText(out, Math.round(st.fraction * 100) + '%'); setText(h.querySelector('b'), teachStepTitle(st)); dirty(); },
         { type: 'range', min: 0, max: 1, step: 0.05, aria: t('tch.grip.frac'), cls: 'grow' });
       p.append(cwEl('span', 'tch-k', t('tch.grip.frac')), rg, out);
+    } else if (st.type === 'tool_io') {
+      p.append(cwEl('span', 'tch-k', t('tch.tool.act')), tchSelect(
+        [['engage', t('tch.tool.engage')], ['release', t('tch.tool.release')], ['emergency_cut', t('tch.tool.cut')]],
+        st.action || 'engage',
+        (v) => {
+          st.action = v;
+          if (v === 'emergency_cut') { st.zone = 'all'; delete st.hold_ms; delete st.vent_ms; }
+          else if (v === 'release') { delete st.hold_ms; st.vent_ms = st.vent_ms || 800; }
+          else { delete st.vent_ms; }
+          dirty(); teachRender();
+        },
+        t('tch.tool.act'),
+      ));
+      if (st.action !== 'emergency_cut') {
+        p.append(cwEl('span', 'tch-k', t('tch.tool.zone')), tchSelect(
+          [['all', t('tch.tool.all')], ['1', t('tch.tool.z1')], ['2', t('tch.tool.z2')]],
+          String(st.zone || 'all'),
+          (v) => { st.zone = v; setText(h.querySelector('b'), teachStepTitle(st)); dirty(); },
+          t('tch.tool.zone'),
+        ));
+      }
+      if (st.action === 'release') {
+        p.append(cwEl('span', 'tch-k', t('tch.tool.vent_ms')), tchInput(st.vent_ms ?? 800, (v, el) => {
+          const x = clamp(Math.round(Number(v) || 800), 1, 60000);
+          st.vent_ms = x; el.value = String(x); setText(h.querySelector('b'), teachStepTitle(st)); dirty();
+        }, { type: 'number', min: 1, max: 60000, step: 100, aria: t('tch.tool.vent_ms') }));
+      }
     } else if (st.type === 'replay') {
       p.append(cwEl('span', 'tch-k', t('tch.speed')), tchSelect([[0.5, '0.5×'], [1, '1×']], st.speed === 1 ? 1 : 0.5, (v) => { st.speed = Number(v); dirty(); }, t('tch.speed')));
       const ck = cwEl('label', 'tch-chk'); const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = st.gripper !== false;
@@ -434,8 +471,16 @@ function teachRenderEditor(body) {
   esel.classList.add('grow');
   er.append(esel, tchBtn(t('tch.add.ep'), () => { if (esel.value) teachAddStep({ type: 'replay', episode_id: esel.value, speed: 1, gripper: true }); }, '', !TCH.eps.length || running));
   const gr = cwEl('div', 'tch-row');
-  gr.append(tchBtn(t('tch.add.grip'), () => teachAddStep({ type: 'gripper', action: 'move', fraction: teachGripFrac() }), '', running),
-    tchBtn(t('tch.add.wait'), () => teachAddStep({ type: 'wait', s: 1 }), '', running));
+  if (teachIsSuction()) {
+    gr.append(
+      tchBtn(t('tch.add.suction'), () => teachAddStep({ type: 'tool_io', action: 'engage', zone: 'all' }), '', running),
+      tchBtn(t('tch.add.vent'), () => teachAddStep({ type: 'tool_io', action: 'release', zone: 'all', vent_ms: 800 }), '', running),
+      tchBtn(t('tch.add.wait'), () => teachAddStep({ type: 'wait', s: 1 }), '', running),
+    );
+  } else {
+    gr.append(tchBtn(t('tch.add.grip'), () => teachAddStep({ type: 'gripper', action: 'move', fraction: teachGripFrac() }), '', running),
+      tchBtn(t('tch.add.wait'), () => teachAddStep({ type: 'wait', s: 1 }), '', running));
+  }
   add.append(pr, er, gr);
   body.appendChild(add);
   // run
@@ -755,7 +800,7 @@ async function teachSavePose(name, append = false) {
     if (ps && typeof ps.revision === 'number') PS.rev = ps.revision;
     const p = (r && r.pose && r.pose.id) ? r.pose : TCH.poses.find((x) => x.name === name);
     toast(t('pose.saved', { name }), 'ok');
-    if (append && TCH.cur && p && p.id) { teachAddStep({ type: 'pose', pose_id: p.id, speed_scale: 0.5, gripper: 'pose' }); await teachStripSave(); }
+    if (append && TCH.cur && p && p.id) { teachAddStep({ type: 'pose', pose_id: p.id, speed_scale: 0.5, gripper: teachIsSuction() ? 'keep' : 'pose' }); await teachStripSave(); }
     else {
       // from the strip without an open motion the new pose is ticked: record a few, then "play in ticked order"
       if (append && p && p.id && !TCH.pick.includes(p.id)) TCH.pick.push(p.id);
@@ -791,7 +836,7 @@ async function teachDelPose(p) {
 }
 
 // the ticked poses as steps of a motion (each restores the gripper opening saved with the pose)
-const teachPickSteps = () => TCH.pick.filter((id) => teachPose(id)).map((id) => ({ type: 'pose', pose_id: id, speed_scale: 0.5, gripper: 'pose' }));
+const teachPickSteps = () => TCH.pick.filter((id) => teachPose(id)).map((id) => ({ type: 'pose', pose_id: id, speed_scale: 0.5, gripper: teachIsSuction() ? 'keep' : 'pose' }));
 function teachAutoSeqName() {
   const used = new Set(TCH.seqs.map((s) => s.name));
   for (let k = 1; k < 1000; k++) { const n = t('tch.pick.auto', { n: k }); if (!used.has(n)) return n; }

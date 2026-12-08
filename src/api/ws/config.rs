@@ -230,6 +230,16 @@ fn check_sequence_steps_pub(pub_cfg: &PublishedConfig, steps: &Value) -> Result<
                     _ => {}
                 }
             }
+            Step::ToolIo { action, zone, hold_ms, vent_ms } => {
+                crate::sequences::validate_tool_io_step(
+                    &pub_cfg.config.active_tool.kind,
+                    *action,
+                    *zone,
+                    *hold_ms,
+                    *vent_ms,
+                )
+                .map_err(bad)?;
+            }
             Step::Wait { s } => {
                 if !s.is_finite() || !(0.0..=MAX_WAIT_S).contains(s) {
                     return Err(bad(format!("s must be in [0, {MAX_WAIT_S}]")));

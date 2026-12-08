@@ -1517,7 +1517,7 @@ fn after_state_from_published(
             let tool = ToolCalibration {
                 tool_id: t.tool_id.clone(),
                 tip_cam_m: t.tip_cam_m,
-                edge_to_low_m: spec.and_then(|s| s.edge_to_low_m),
+                edge_to_low_m: spec.and_then(|s| s.edge_to_low_m).or_else(|| (pub_cfg.config.active_tool.kind == "suction").then_some(0.0)),
                 gripper_opening: t.gripper_opening,
                 measured_at: t
                     .measured_at

@@ -1253,3 +1253,5 @@ it is refused (`409 LEASE_REQUIRED`) during ordinary leased operation and moving
 Release clears retention and disables keepalive. An acknowledgement confirms the release command,
 not that physical detachment has completed: allow the full vent pulse before moving the payload.
 A successful pulse is not cut short by the safety interlock.
+
+Sequence steps (`Step::ToolIo`, `{"type": "tool_io", "action": "engage" | "release" | "emergency_cut", "zone"?: "all" | "1" | "2" | 1 | 2, "hold_ms"?: 0..60000, "vent_ms"?: 1..60000}`): mutually exclusive with `Step::Gripper` and valid only when the active tool has `kind == "suction"` (otherwise `400 INVALID_COMMAND` on save and `409 TOOL_MISMATCH` at `run_sequence` prepare). Runs containing `Step::ToolIo` fail closed with `TOOL_IO_NOT_READY` before step 0 if the suction controller is unattached or not ready. `release` blocks for the full `vent_ms` pulse before advancing. If a sequence that engaged suction is cancelled normally it vents on exit; on E-Stop, Fault, or SAFE-HOLD it defers to `BoundedRetention`.

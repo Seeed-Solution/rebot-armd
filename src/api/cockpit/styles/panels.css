@@ -998,6 +998,29 @@ body.op-locked .tool-item[data-op] > b::after { content: "\00a0🔒"; font-size:
 .preempt-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 4px; }
 .preempt-actions .btn { min-width: 96px; justify-content: center; }
 @keyframes tin { from { opacity: 0; transform: translateY(-6px); } }
+.suction-panel { display: flex; flex-direction: column; gap: 6px; min-width: 148px; padding: 8px 10px; border-radius: var(--sc-radius-md); background: var(--sc-color-bg-sunken); border: 1px solid var(--sc-color-border-neutral); }
+.suction-panel[hidden] { display: none; }
+.suction-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 12px; font-weight: 600; }
+.suction-badge { padding: 1px 6px; border-radius: 999px; font-size: 11px; background: var(--sc-color-bg-muted, #e5e7eb); color: var(--sc-color-text-secondary); }
+.suction-badge.ok { background: var(--sc-status-success-bg, #dcfce7); color: var(--sc-status-success-fg, #166534); }
+.suction-badge.warn { background: var(--sc-status-warning-bg); color: var(--sc-status-warning-fg); }
+.suction-badge.bad { background: var(--sc-status-danger-bg); color: var(--sc-status-danger-fg); }
+.suction-zones { display: flex; gap: 6px; font-size: 11px; font-variant-numeric: tabular-nums; }
+.suction-z { flex: 1; text-align: center; padding: 2px 4px; border-radius: 6px; background: rgba(0, 0, 0, 0.05); color: var(--sc-color-text-secondary); }
+.suction-z.on { background: var(--sc-status-success-bg, #dcfce7); color: var(--sc-status-success-fg, #166534); font-weight: 600; }
+.suction-z.vent { background: var(--sc-status-warning-bg); color: var(--sc-status-warning-fg); font-weight: 600; }
+.suction-ret { padding: 4px 6px; border-radius: 6px; font-size: 11px; font-weight: 600; text-align: center; background: var(--sc-status-warning-bg); color: var(--sc-status-warning-fg); border: 1px solid #ffd591; }
+.suction-ret[hidden] { display: none; }
+.suction-row { display: flex; gap: 6px; }
+.suction-btn { flex: 1; min-height: 30px; padding: 4px 8px; font-size: 12px; justify-content: center; }
+.suction-vent.urgent { background: var(--sc-status-danger-bg); color: var(--sc-status-danger-fg); border-color: currentColor; font-weight: 600; }
+.suction-bar { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; padding: 8px 10px; border-radius: var(--sc-radius-md); background: var(--sc-color-bg-sunken); border: 1px solid var(--sc-color-border-neutral); }
+.suction-bar[hidden] { display: none; }
+.suction-bar-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; }
+.suction-bar-head .suction-z { flex: 0 0 auto; min-width: 64px; }
+.suction-bar-acts { display: flex; flex-wrap: wrap; gap: 6px; }
+.suction-bar-acts .suction-btn { flex: 0 1 auto; min-width: 72px; }
+
 
 /* descriptor-hidden controls (shared/arm_ui.js armUiApply): [hidden] wins over the control display rules */
 .armui-cart[hidden], .armui-jaw[hidden] { display: none !important; }

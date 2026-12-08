@@ -124,7 +124,8 @@ mod tool_io_cli_tests {
         assert_eq!(applied.active_tool.kind, "suction");
         assert!(applied.gripper_policy.is_none());
         assert!(applied.damiao_gripper.is_none());
-        assert!(applied.grasp.is_none());
+        // Suction preserves baseline GraspSetup for depth measurement & calibration.
+        assert!(applied.grasp.is_some());
         assert!(!applied.dynamics_qualified);
         assert!(applied.active_tool.commissioning_required);
     }

@@ -16,6 +16,9 @@ end-effector (vacuum suction, screwdriver, etc.) to `rebot-armd`.
 - `apply_tool_overlay` clears `gripper_policy` and `damiao_gripper` for non-jaw tools so J7
   resolves to standard POS_VEL and stays frozen during Home/Park (`src/rt_core/requests/motion.rs`,
   `src/supervisor/motion.rs`), without altering the `v1:<sha256>` canonical digest contract.
+  Suction packs (`kind == "suction"`) preserve baseline `GraspSetup` so depth measurement
+  (`measure_multiview`) and calibration (`calibration_apply`/`kinematics`/`verify`) remain available;
+  non-suction non-jaw tools continue to clear `grasp`.
 
 **Done when**: `armd --tool-info <path> --robot b601dm` validates and `apply_tool_overlay` passes
 startup validation on `rebot-dm`.
@@ -44,7 +47,16 @@ startup validation on `rebot-dm`.
   (`src/api/routes.rs`) and WS (`src/api/ws/dispatch.rs::safe_hold()`).
 - Keep the route-table policy tests in `src/api/routes.rs` updated whenever changing `Allowed` routes.
 
-## 4. Verification gates (matching `.github/workflows/ci.yml`)
+## 4. Suction TCP & camera calibration (`scripts/pivot_tcp_calib.py`, `src/calibration.rs`, `src/api/cockpit/panels/calibration/verify.js`)
+
+- Calibrate the suction TCP offset in `end_link` frame via 4+ multi-tilt poses (varying J4/J5 tilt,
+  not J6 alone) with `python3 scripts/pivot_tcp_calib.py --url http://<armd>:8080`, then paste
+  the solved `tcp_offset` into `tool.json` (or `/userdata/rebot-teleop/tools/<name>/tool.json`).
+- In the Cockpit calibration wizard (`verify.js`), suction tools bypass the jaw fingertip sticker
+  and jaw-closed check, synthesize `tip_cam_m = X⁻¹ · tcp_offset_m` with `edge_to_low_m = 0.0`,
+  and refuse with a warning if `tcp_offset_m` is still `[0, 0, 0]`.
+
+## 5. Verification gates (matching `.github/workflows/ci.yml`)
 
 - `cargo clippy --all-targets --locked --features testing -- -D warnings`
 - `cargo test --workspace --features testing --locked` and `cargo test --doc --locked`

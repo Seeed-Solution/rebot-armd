@@ -39,6 +39,12 @@ pub enum PoseGripper { #[default] Keep, Pose }
 #[serde(rename_all = "lowercase")]
 pub enum GripperAction { Open, Close, Move }
 
+#[path = "sequences_tool_io.rs"]
+mod tool_io_steps;
+pub use tool_io_steps::{
+    validate_tool_io_step, ToolIoAction, ToolIoZoneSpec, MAX_TOOL_IO_HOLD_MS, MAX_TOOL_IO_VENT_MS,
+};
+
 fn one() -> f64 { 1.0 }
 fn half() -> f64 { crate::replay::DEFAULT_REPLAY_SPEED }
 fn yes() -> bool { true }
@@ -58,6 +64,15 @@ pub enum Step {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         fraction: Option<f64>,
     },
+    ToolIo {
+        action: ToolIoAction,
+        #[serde(default)]
+        zone: ToolIoZoneSpec,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hold_ms: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vent_ms: Option<u32>,
+    },
     Wait { s: f64 },
     Replay {
         episode_id: String,
@@ -70,7 +85,7 @@ pub enum Step {
 
 impl Step {
     pub fn kind(&self) -> &'static str {
-        match self { Self::Pose { .. } => "pose", Self::Gripper { .. } => "gripper", Self::Wait { .. } => "wait", Self::Replay { .. } => "replay" }
+        match self { Self::Pose { .. } => "pose", Self::Gripper { .. } => "gripper", Self::ToolIo { .. } => "tool_io", Self::Wait { .. } => "wait", Self::Replay { .. } => "replay" }
     }
 
     /// Steps that move the arm (rechecks before each one).
@@ -345,6 +360,10 @@ pub fn check_steps(inner: &SupervisorInner, steps: &Value) -> Result<Vec<Step>, 
                     _ => {}
                 }
             }
+            Step::ToolIo { action, zone, hold_ms, vent_ms } => {
+                validate_tool_io_step(&inner.config.active_tool.kind, *action, *zone, *hold_ms, *vent_ms)
+                    .map_err(bad)?;
+            }
             Step::Wait { s } => {
                 if !s.is_finite() || !(0.0..=MAX_WAIT_S).contains(s) { return Err(bad(format!("s must be in [0, {MAX_WAIT_S}]"))); }
             }
@@ -586,13 +605,20 @@ pub fn parse_run(body: &Value) -> Result<RunRequest, ArmError> {
 pub enum PinnedStep {
     Pose { positions: Vec<f32>, speed_scale: f64, gripper: PoseGripper, pose_id: String },
     Gripper { action: GripperAction, fraction: Option<f64> },
+    ToolIo { action: ToolIoAction, zone: ToolIoZoneSpec, hold_ms: Option<u32>, vent_ms: Option<u32> },
     Wait { s: f64 },
     Replay { episode_id: String, speed: f64, gripper: bool },
 }
 
 impl PinnedStep {
     fn kind(&self) -> &'static str {
-        match self { Self::Pose { .. } => "pose", Self::Gripper { .. } => "gripper", Self::Wait { .. } => "wait", Self::Replay { .. } => "replay" }
+        match self {
+            Self::Pose { .. } => "pose",
+            Self::Gripper { .. } => "gripper",
+            Self::ToolIo { .. } => "tool_io",
+            Self::Wait { .. } => "wait",
+            Self::Replay { .. } => "replay",
+        }
     }
 }
 
@@ -706,6 +732,15 @@ fn prepare_run_from_snapshot_inner(
                 PinnedStep::Pose { positions: p.positions.clone(), speed_scale: *speed_scale, gripper: *gripper, pose_id: pose_id.clone() }
             }
             Step::Gripper { action, fraction } => PinnedStep::Gripper { action: *action, fraction: *fraction },
+            Step::ToolIo { action, zone, hold_ms, vent_ms } => {
+                if snap.env.config.active_tool.kind != "suction" {
+                    return Err(rejected(409, "TOOL_MISMATCH", format!(
+                        "step {i}: tool_io step requires active suction tool (active='{}', kind='{}')",
+                        snap.env.config.active_tool.id, snap.env.config.active_tool.kind
+                    )));
+                }
+                PinnedStep::ToolIo { action: *action, zone: *zone, hold_ms: *hold_ms, vent_ms: *vent_ms }
+            }
             Step::Wait { s } => PinnedStep::Wait { s: *s },
             Step::Replay { episode_id, speed, gripper } => {
                 let e = snap.env.episodes.get(episode_id).ok_or_else(|| missing(format!("no episode '{episode_id}'")))?;
@@ -829,6 +864,7 @@ pub fn expected_duration_from_snapshot(
                         _ => 0.0,
                     };
                 }
+                PinnedStep::ToolIo { action, vent_ms, .. } => once += tool_io_steps::step_duration_s(*action, *vent_ms),
                 PinnedStep::Wait { s } => once += s,
                 PinnedStep::Replay { episode_id, speed, gripper } => {
                     let e = snap.env.episodes.get(episode_id);
@@ -1189,6 +1225,11 @@ async fn run(
     };
     let total = (plan.steps.len() as f32 * plan.repeats as f32).max(1.0);
     let owner = crate::teach::RecorderOwner::Sequence { action_id: id };
+    // Fail closed before step 0 if the plan uses `Step::ToolIo` and the suction controller isn't ready.
+    if let Some((idx, stop)) = tool_io_steps::check_ready_for_run(&sup, &plan.steps) {
+        return end(&ctx, Err(stop), Some(idx), false).await;
+    }
+    let mut tool_io_engaged_in_run = false;
     // the step that ran last (failed_step when the run ends between steps)
     let mut current: Option<usize> = None;
     for r in 0..plan.repeats {
@@ -1197,16 +1238,16 @@ async fn run(
                 dataset: dataset.clone(), task: task.clone().unwrap_or_else(|| plan.sequence.name.clone()), source: "sequence".into(),
                 sequence_id: Some(plan.sequence.id.clone()), repeat_index: Some(r),
             };
-            if !ctx.alive().await { return end(&ctx, Err(Stop::Cancelled), current).await; }
+            if !ctx.alive().await { return end(&ctx, Err(Stop::Cancelled), current, tool_io_engaged_in_run).await; }
             if let Err(e) = sup.start_recording_as(owner.clone(), options, None, None).await {
-                return end(&ctx, Err(arm_fail(e)), plan.steps.first().map(|s| s.0)).await;
+                return end(&ctx, Err(arm_fail(e)), plan.steps.first().map(|s| s.0), tool_io_engaged_in_run).await;
             }
         }
         for (k, (index, step)) in plan.steps.iter().enumerate() {
             let progress = (r as f32 * plan.steps.len() as f32 + k as f32) / total;
             if !ctx.is_executor() {
                 let mut inner = sup.inner().write().await;
-                if !inner.macro_alive(id) { drop(inner); return end(&ctx, Err(Stop::Cancelled), current).await; }
+                if !inner.macro_alive(id) { drop(inner); return end(&ctx, Err(Stop::Cancelled), current, tool_io_engaged_in_run).await; }
                 inner.update_action(id, |a| {
                     a.step_index = Some(*index);
                     a.step_type = Some(step.kind().into());
@@ -1215,7 +1256,7 @@ async fn run(
                 inner.set_action_phase(id, step.kind(), progress, None, None);
             } else {
                 if !ctx.alive().await {
-                    return end(&ctx, Err(Stop::Cancelled), current).await;
+                    return end(&ctx, Err(Stop::Cancelled), current, tool_io_engaged_in_run).await;
                 }
                 sup.update_sequence_rich_status_off_rt(id, |a| {
                     a.step_index = Some(*index);
@@ -1225,10 +1266,15 @@ async fn run(
                 ctx.publish_executor_phase(step.kind(), progress);
             }
             current = Some(*index);
-            if let Err(stop) = run_step(&ctx, &plan, step).await { return end(&ctx, Err(stop), current).await; }
+            if matches!(step, PinnedStep::ToolIo { action: ToolIoAction::Engage, .. }) {
+                tool_io_engaged_in_run = true;
+            }
+            if let Err(stop) = run_step(&ctx, &plan, step).await {
+                return end(&ctx, Err(stop), current, tool_io_engaged_in_run).await;
+            }
         }
         if plan.request.record.is_some() {
-            if !ctx.alive().await { return end(&ctx, Err(Stop::Cancelled), current).await; }
+            if !ctx.alive().await { return end(&ctx, Err(Stop::Cancelled), current, tool_io_engaged_in_run).await; }
             match sup.stop_recording_as(crate::teach::Stopper::Owner(owner.clone()), true, Some("ok"), None).await {
                 Ok(crate::teach::Stopped::Saved { sidecar, .. }) => {
                     // On executor, `run_stop_recording_executor` attaches `sidecar.id` to
@@ -1239,19 +1285,22 @@ async fn run(
                 }
                 Ok(_) => {}
                 Err(ArmError::Safety(crate::safety::SafetyError::Stopped)) => {
-                    return end(&ctx, Err(Stop::Cancelled), current).await;
+                    return end(&ctx, Err(Stop::Cancelled), current, tool_io_engaged_in_run).await;
                 }
-                Err(e) => return end(&ctx, Err(arm_fail(e)), current).await,
+                Err(e) => return end(&ctx, Err(arm_fail(e)), current, tool_io_engaged_in_run).await,
             }
         }
     }
-    end(&ctx, Ok(()), None).await
+    end(&ctx, Ok(()), None, false).await
 }
 
 /// End the run; a run that did not finish records `failed_step` (also when a stop, lease loss
 /// or fault ended it while the step ran).
-async fn end(ctx: &MacroCtx, result: Result<(), Stop>, step: Option<usize>) {
+async fn end(ctx: &MacroCtx, result: Result<(), Stop>, step: Option<usize>, cleanup_tool_io: bool) {
     use crate::rt_core::requests::actions::{FinishState, HeldUpdate};
+    if result.is_err() && cleanup_tool_io {
+        tool_io_steps::cleanup_after_error(ctx).await;
+    }
     match result {
         Ok(()) => {
             ctx.finish(FinishState::Done, None, None, None, None, HeldUpdate::Unchanged)
@@ -1360,6 +1409,10 @@ async fn run_step(ctx: &MacroCtx, plan: &RunPlan, step: &PinnedStep) -> Result<(
                 GripperAction::Close => ctx.gripper("gripper", crate::motion::GripperCommand::Close).await.map(|_| ()),
                 GripperAction::Move => ctx.gripper_move("gripper", fraction.unwrap_or(0.0)).await.map(|_| ()),
             }
+        }
+        PinnedStep::ToolIo { action, zone, hold_ms, vent_ms } => {
+            recheck(ctx, plan).await?;
+            tool_io_steps::execute_step(ctx, *action, *zone, *hold_ms, *vent_ms).await
         }
         PinnedStep::Replay { episode_id, speed, gripper } => {
             recheck(ctx, plan).await?;

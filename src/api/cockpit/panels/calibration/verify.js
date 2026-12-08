@@ -11,8 +11,10 @@ const CWV = { tip: null, tipBusy: false, roi: null, frames: 0, hover: null, plan
    that opening only: the measurement needs the gripper closed, the hovers (plan, start, resume, confirm) the opening
    of the measurement. */
 const CWV_GRIP_CLOSED = 0.15, CWV_GRIP_TOL = 0.05;
+const cwvIsSuction = () => !!(S.activeTool && S.activeTool.kind === 'suction');
 const cwvGrip = () => { const g = S.obs && S.obs.gripper; return g && Number.isFinite(g.fraction) ? g.fraction : null; };
 function cwvGripOff() {
+  if (cwvIsSuction()) return null;
   const now = cwvGrip(), then = CWV.tool ? CWV.tool.gripper_opening : null;
   return now != null && then != null && Math.abs(now - then) > CWV_GRIP_TOL ? { now, then } : null;
 }
@@ -79,9 +81,11 @@ function cwvRoiImage(gray, det) {
 async function cwvTipMeasure() {
   if (CWV.tipBusy || CWZ.busy) return;
   const CW = CWZ.CW, o = S.obs || {};
-  if (!o.is_torqued) { cwSetStatus(t('cw.tip.torque'), 'warn'); return; }
-  const g0 = cwvGrip();
-  if (g0 != null && g0 > CWV_GRIP_CLOSED) { cwSetStatus(t('cw.tip.open', { f: g0.toFixed(2) }), 'warn'); cwRender(); return; }
+  if (!cwvIsSuction()) {
+    if (!o.is_torqued) { cwSetStatus(t('cw.tip.torque'), 'warn'); return; }
+    const g0 = cwvGrip();
+    if (g0 != null && g0 > CWV_GRIP_CLOSED) { cwSetStatus(t('cw.tip.open', { f: g0.toFixed(2) }), 'warn'); cwRender(); return; }
+  }
   CWV.tipBusy = true; CWV.tip = null; CWV.roi = null; CWV.frames = 0; cwSetStatus(t('cw.tip.busy'));
   const want = 16, frames = [];
   let last = null, lastDet = null, tries = 0;
@@ -100,6 +104,41 @@ async function cwvTipMeasure() {
     CWV.tipBusy = false;
     cwSetStatus(t('cw.err', { m: 'active tool check failed: ' + (e && e.message ? e.message : e) }), 'warn');
     cwRender();
+    return;
+  }
+  if (cwvIsSuction()) {
+    try {
+      const tcpEnd = (S.activeTool && Array.isArray(S.activeTool.tcp_offset_m) && S.activeTool.tcp_offset_m.length === 3)
+        ? S.activeTool.tcp_offset_m.map(Number)
+        : (Array.isArray(S.tcpOffset) && S.tcpOffset.length === 3 ? S.tcpOffset.map(Number) : [0, 0, 0]);
+      if (!tcpEnd.every(Number.isFinite) || Math.hypot(...tcpEnd) < 1e-4) {
+        cwSetStatus('Suction tcp_offset_m is [0,0,0]; run scripts/pivot_tcp_calib.py and update tool.json first', 'warn');
+        return;
+      }
+      const { X } = cwvCand();
+      const tipCam = CW.posOf(CW.mul(CW.inv(X), CW.make([[1, 0, 0], [0, 1, 0], [0, 0, 1]], tcpEnd)));
+      S.physicalContactEnd = tcpEnd.slice();
+      const base = { ...CWZ.solve.apply, dry_run: true };
+      const d1 = await commandRPC('/api/v1/calibration/apply', base, true, 15000);
+      CWV.xfp = d1.after && d1.after.x_fingerprint;
+      const tool = {
+        tool_id: capToolId,
+        ...(capToolDigest ? { tool_config_digest: capToolDigest } : {}),
+        tip_cam_m: tipCam.map((v) => +v.toFixed(6)),
+        gripper_opening: null,
+        x_fingerprint: CWV.xfp,
+      };
+      const d2 = await commandRPC('/api/v1/calibration/apply', { ...base, tool }, true, 15000);
+      CWV.fp = d2.after && d2.after.fingerprint;
+      CWV.edge = (d2.after && d2.after.tool && Number.isFinite(d2.after.tool.edge_to_low_m))
+        ? d2.after.tool.edge_to_low_m
+        : 0;
+      CWV.tool = tool;
+      CWV.toolId = capToolId;
+      CWV.tip = { ok: true, tip_cam_m: tipCam, suction_synthesized: true };
+      cwSetStatus(t('cw.tip.ok', { mm: (tipCam.map((v) => (v * 1000).toFixed(1))).join(', ') }), 'ok');
+    } catch (e) { if (isCancelledErr(e)) { cwSetStatus(''); return; } cwSetStatus(t('cw.err', { m: (e.code ? e.code + ': ' : '') + e.message }), 'warn'); }
+    finally { CWV.tipBusy = false; cwRender(); }
     return;
   }
   try {
@@ -287,10 +326,15 @@ function cwvGripBox(body, msg) {
   body.appendChild(box);
 }
 function cwRenderTip(body, p, acts) {
-  const CW = CWZ.CW, tip = CWV.tip;
+  const CW = CWZ.CW, tip = CWV.tip, suction = cwvIsSuction();
   p(t('cw.tip.lead'), 'cwiz-lead');
-  p(t('cw.tip.hint'));
-  const ill = cwEl('div', 'cwiz-illu'); ill.innerHTML = CWV_ILLU; body.appendChild(ill);
+  if (suction) {
+    const tcpMm = (S.tcpOffset || [0, 0, 0]).map((v) => (v * 1000).toFixed(1)).join(', ');
+    p(`Suction tool (${S.activeTool.id}): bypasses jaw fingertip sticker and derives tipCam = X⁻¹ · tcp_offset (${tcpMm} mm), edgeToLow = 0.`);
+  } else {
+    p(t('cw.tip.hint'));
+    const ill = cwEl('div', 'cwiz-illu'); ill.innerHTML = CWV_ILLU; body.appendChild(ill);
+  }
   if (CWV.tipBusy) body.appendChild(cwEl('div', 'calib-count mono', t('cw.tip.count', { n: CWV.frames })));
   if (tip && !tip.ok) {
     body.appendChild(cwEl('div', 'cwiz-msg', t('cw.tip.align')));
@@ -307,13 +351,13 @@ function cwRenderTip(body, p, acts) {
     row(t('cw.tip.r.tool'), (CWV.toolId || '--') + ' · ' + (CWV.edge != null ? t('cw.tip.r.edge', { mm: (CWV.edge * 1000).toFixed(1) }) : t('cw.tip.r.noedge')));
     if (cwExpert()) row('fingerprint', (CWV.xfp || '--') + ' / ' + (CWV.fp || '--'));
     body.appendChild(box);
-    const rm = cwEl('div', 'cwiz-msg ok', t('cw.tip.remove')); rm.id = 'cwiz-tip-remove'; body.appendChild(rm);
+    if (!suction) { const rm = cwEl('div', 'cwiz-msg ok', t('cw.tip.remove')); rm.id = 'cwiz-tip-remove'; body.appendChild(rm); }
   }
   const g = cwvGrip();
-  if (!(tip && tip.ok) && g != null && g > CWV_GRIP_CLOSED) cwvGripBox(body, t('cw.tip.open', { f: g.toFixed(2) }));
+  if (!suction && !(tip && tip.ok) && g != null && g > CWV_GRIP_CLOSED) cwvGripBox(body, t('cw.tip.open', { f: g.toFixed(2) }));
   acts(cwBtn(t('cw.back'), () => { CWZ.step = 'solve'; CWZ.status = ''; cwRender(); }, { cls: 'act-back', disabled: CWV.tipBusy }),
-    cwBtn(t('cw.board.sticker'), cwPrintSticker, { id: 'cwiz-sticker' }),
-    cwBtn(t(tip ? 'cw.tip.again' : 'cw.tip.measure'), cwvTipMeasure, { cls: tip && tip.ok ? '' : 'btn-primary', disabled: CWV.tipBusy || CWZ.busy, id: 'cwiz-tip-measure' }),
+    suction ? null : cwBtn(t('cw.board.sticker'), cwPrintSticker, { id: 'cwiz-sticker' }),
+    cwBtn(suction ? 'Use Suction TCP Offset' : t(tip ? 'cw.tip.again' : 'cw.tip.measure'), cwvTipMeasure, { cls: tip && tip.ok ? '' : 'btn-primary', disabled: CWV.tipBusy || CWZ.busy, id: 'cwiz-tip-measure' }),
     tip && tip.ok && CWV.fp ? cwBtn(t('cw.tip.next'), () => { CWZ.step = 'hover'; CWZ.status = ''; cwRender(); }, { cls: 'btn-primary', id: 'cwiz-tip-next' }) : null);
 }
 function cwRenderHover(body, p, acts) {
@@ -1200,7 +1244,9 @@ async function loadSchema() {
       S.tcpOffset = (sc.active_tool && Array.isArray(sc.active_tool.tcp_offset_m)) ? sc.active_tool.tcp_offset_m.map(Number) : [0, 0, 0];
       S.physicalContactEnd = Array.isArray(sc.physical_contact_end_m) && sc.physical_contact_end_m.length === 3 && sc.physical_contact_end_m.every(Number.isFinite)
         ? sc.physical_contact_end_m.map(Number)
-        : (sc.physical_contact_end_m === null || (sc.active_tool && sc.active_tool.is_stock === false) ? null : [0, 0, 0]);
+        : (sc.active_tool && sc.active_tool.kind === 'suction' && Math.hypot(...S.tcpOffset) >= 1e-4
+          ? S.tcpOffset.slice()
+          : (sc.physical_contact_end_m === null || (sc.active_tool && sc.active_tool.is_stock === false) ? null : [0, 0, 0]));
       // calibrated mount (camera calibration wizard): q_end_cam replaces camFlip / camRotDeg
       const qEnd = sc.camera_mount && Array.isArray(sc.camera_mount.q_end_cam) ? sc.camera_mount.q_end_cam : null;
       if (JSON.stringify(qEnd) !== JSON.stringify(CFG.view.qEndCam || null)) { CFG.view.qEndCam = qEnd; camMountNow(); V3.key = ''; }
