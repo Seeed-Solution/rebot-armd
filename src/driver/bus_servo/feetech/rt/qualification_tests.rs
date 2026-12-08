@@ -1206,10 +1206,11 @@ fn drooped_wrist_bus() -> QualificationBus {
     bus
 }
 
-async fn start_drooped(bus: QualificationBus) -> (
+async fn start_drooped(mut bus: QualificationBus) -> (
     Arc<crate::ArmSupervisor>,
     Result<crate::rt_core::executor::RtExecutorHandle, crate::ArmError>,
 ) {
+    bus.use_wall_clock = true;
     let mut config = crate::model::ArmConfig::from_profile_file("profiles/so_arm101.json").unwrap();
     // Per-unit wrist_flex range of the 2026-12-02 arm; the drooped pose is inside it.
     config.limits[3].min_position = -1.9731;

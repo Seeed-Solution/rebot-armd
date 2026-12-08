@@ -49,6 +49,7 @@ pub(super) struct QualificationBus {
     pub reads: Vec<(u8, u8, usize, u8)>,
     pub writes: Vec<Vec<u8>>,
     pub live_motion_writes: Option<Arc<AtomicUsize>>,
+    pub use_wall_clock: bool,
     pub dropped: Option<Arc<AtomicBool>>,
     pub torque: Vec<u8>,
 }
@@ -100,6 +101,7 @@ impl QualificationBus {
             reads: Vec::new(),
             writes: Vec::new(),
             live_motion_writes: None,
+            use_wall_clock: false,
             dropped: None,
             torque: vec![0; N],
         }
@@ -202,7 +204,7 @@ impl QualificationBus {
 
 impl Transport for QualificationBus {
     fn clock(&self) -> Option<Arc<dyn DriverClock>> {
-        if self.live_motion_writes.is_some() {
+        if self.use_wall_clock || self.live_motion_writes.is_some() {
             None
         } else {
             Some(Arc::new(self.clock.clone()))
@@ -354,7 +356,7 @@ impl Transport for QualificationBus {
                     return self.try_read_nonblocking(out);
                 }
             }
-            if self.live_motion_writes.is_some() {
+            if self.use_wall_clock || self.live_motion_writes.is_some() {
                 let rem = deadline.saturating_duration_since(Instant::now());
                 if !rem.is_zero() {
                     std::thread::sleep(rem);
