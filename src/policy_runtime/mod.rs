@@ -23,8 +23,9 @@ pub use manifest::{
     MAX_POLICY_JSON_BYTES, MAX_TEMPORAL_ENSEMBLE_K, MAX_VISION_STALENESS_MS,
 };
 pub use mlp::{
-    encode_rmlp_bytes, Activation, MlpBackend, MlpLayerSpec, RMLP_MAGIC, MAX_DIM, MAX_LAYERS,
-    MAX_MACS, MAX_MLP_JSON_BYTES, MAX_PARAMS,
+    encode_rmlp_bytes, preflight_rmlp_budget, preflight_rmlp_pair_budget, Activation, MlpBackend,
+    MlpLayerSpec, RmlpBudget, RMLP_MAGIC, MAX_DIM, MAX_LAYERS, MAX_MACS, MAX_MLP_JSON_BYTES,
+    MAX_PARAMS,
 };
 pub use release_gate::{
     canonical_robot_id, load_release_gate_json, ActiveDeploymentContext, AuthorizationTier,
@@ -133,6 +134,71 @@ pub fn load_backend(
     }
 
     Ok(backend)
+}
+
+/// Preflight and construct both `.rmlp` backends for a residual policy bundle.
+///
+/// Enforces combined parameter/MAC limits and both models' input/output dimensions BEFORE
+/// allocating weights or scratch buffers.
+pub fn load_residual_backends(
+    snapshot: &PolicySnapshot,
+    contract: &StrictPolicyContract,
+) -> Result<(Box<dyn PolicyBackend>, Box<dyn PolicyBackend>), PolicyError> {
+    let res_spec = contract.residual.as_ref().ok_or_else(|| {
+        PolicyError::InvalidManifest("load_residual_backends requires contract.residual".into())
+    })?;
+    let res_snap = snapshot.residual_model.as_ref().ok_or_else(|| {
+        PolicyError::InvalidArtifact("policy snapshot is missing captured residual model bytes".into())
+    })?;
+    if !manifest::is_rmlp_path(&snapshot.model_rel_posix) {
+        return Err(PolicyError::UnsupportedBackend(format!(
+            "residual policies require .rmlp base model, got {:?}",
+            snapshot.model_rel_posix
+        )));
+    }
+    if !manifest::is_rmlp_path(&res_snap.model_rel_posix) {
+        return Err(PolicyError::UnsupportedBackend(format!(
+            "residual policies require .rmlp residual model, got {:?}",
+            res_snap.model_rel_posix
+        )));
+    }
+
+    let (base_budget, res_budget) =
+        preflight_rmlp_pair_budget(&snapshot.model_bytes, &res_snap.model_bytes)?;
+
+    let expected_base_in = contract.expected_input_dim();
+    if base_budget.input_dim != expected_base_in {
+        return Err(PolicyError::DimensionMismatch {
+            expected: expected_base_in,
+            actual: base_budget.input_dim,
+        });
+    }
+    let expected_base_out = contract.expected_output_dim();
+    if base_budget.output_dim != expected_base_out {
+        return Err(PolicyError::DimensionMismatch {
+            expected: expected_base_out,
+            actual: base_budget.output_dim,
+        });
+    }
+    let expected_res_in = res_spec
+        .expected_input_dim(expected_base_in, contract.action_dim)
+        .ok_or_else(|| PolicyError::InvalidManifest("residual input width overflow".into()))?;
+    if res_budget.input_dim != expected_res_in {
+        return Err(PolicyError::DimensionMismatch {
+            expected: expected_res_in,
+            actual: res_budget.input_dim,
+        });
+    }
+    if res_budget.output_dim != contract.action_dim {
+        return Err(PolicyError::DimensionMismatch {
+            expected: contract.action_dim,
+            actual: res_budget.output_dim,
+        });
+    }
+
+    let base_backend = Box::new(MlpBackend::from_rmlp_bytes(&snapshot.model_bytes)?);
+    let res_backend = Box::new(MlpBackend::from_rmlp_bytes(&res_snap.model_bytes)?);
+    Ok((base_backend, res_backend))
 }
 
 #[cfg(feature = "policy-tract")]

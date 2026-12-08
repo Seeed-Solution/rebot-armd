@@ -113,6 +113,153 @@ impl MlpLayerSpec {
     }
 }
 
+/// Zero-allocation preflight summary of an `RMLP\x01` artifact's layer table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RmlpBudget {
+    pub num_layers: usize,
+    pub input_dim: usize,
+    pub output_dim: usize,
+    pub params: usize,
+    pub macs: usize,
+}
+
+/// Preflight an `RMLP\x01` binary artifact without allocating weights or scratch buffers.
+///
+/// Validates magic, layer count, layer dimensions, activation tags, checked parameter and MAC
+/// counts against [`MAX_PARAMS`] and [`MAX_MACS`], and exact payload byte length.
+pub fn preflight_rmlp_budget(bytes: &[u8]) -> Result<RmlpBudget, PolicyError> {
+    if bytes.len() < 9 || &bytes[..5] != RMLP_MAGIC {
+        return Err(PolicyError::InvalidArtifact(
+            "invalid RMLP header (expected magic RMLP\\x01)".into(),
+        ));
+    }
+    let num_layers = u32::from_le_bytes(bytes[5..9].try_into().unwrap()) as usize;
+    if num_layers == 0 || num_layers > MAX_LAYERS {
+        return Err(PolicyError::InvalidArtifact(format!(
+            "RMLP num_layers {num_layers} must be in 1..={MAX_LAYERS}"
+        )));
+    }
+
+    let mut pos = 9usize;
+    let mut total_params: usize = 0;
+    let mut total_macs: usize = 0;
+    let mut first_in_dim: usize = 0;
+    let mut prev_out_dim: Option<usize> = None;
+
+    for idx in 0..num_layers {
+        if pos + 9 > bytes.len() {
+            return Err(PolicyError::InvalidArtifact(format!(
+                "truncated RMLP layer {idx} header"
+            )));
+        }
+        let in_dim = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
+        let out_dim = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        let _act = Activation::from_tag(bytes[pos + 8])?;
+        pos += 9;
+
+        if in_dim == 0 || in_dim > MAX_DIM || out_dim == 0 || out_dim > MAX_DIM {
+            return Err(PolicyError::InvalidArtifact(format!(
+                "RMLP layer {idx} dims ({in_dim}, {out_dim}) must be in 1..={MAX_DIM}"
+            )));
+        }
+        if idx == 0 {
+            first_in_dim = in_dim;
+        }
+        if let Some(prev) = prev_out_dim {
+            if in_dim != prev {
+                return Err(PolicyError::DimensionMismatch {
+                    expected: prev,
+                    actual: in_dim,
+                });
+            }
+        }
+        prev_out_dim = Some(out_dim);
+
+        let w_count = in_dim.checked_mul(out_dim).ok_or_else(|| {
+            PolicyError::ResourceBudget("RMLP weight count overflow".into())
+        })?;
+        total_macs = total_macs
+            .checked_add(w_count)
+            .ok_or_else(|| PolicyError::ResourceBudget("RMLP MAC count overflow".into()))?;
+        total_params = total_params
+            .checked_add(w_count)
+            .and_then(|p| p.checked_add(out_dim))
+            .ok_or_else(|| PolicyError::ResourceBudget("RMLP param count overflow".into()))?;
+
+        if total_params > MAX_PARAMS {
+            return Err(PolicyError::ResourceBudget(format!(
+                "RMLP parameter count {total_params} exceeds MAX_PARAMS ({MAX_PARAMS})"
+            )));
+        }
+        if total_macs > MAX_MACS {
+            return Err(PolicyError::ResourceBudget(format!(
+                "RMLP MAC count {total_macs} exceeds MAX_MACS ({MAX_MACS})"
+            )));
+        }
+
+        let w_bytes = w_count.checked_mul(4).ok_or_else(|| {
+            PolicyError::ResourceBudget("RMLP weight byte size overflow".into())
+        })?;
+        let b_bytes = out_dim.checked_mul(4).ok_or_else(|| {
+            PolicyError::ResourceBudget("RMLP bias byte size overflow".into())
+        })?;
+        let needed = w_bytes.checked_add(b_bytes).ok_or_else(|| {
+            PolicyError::ResourceBudget("RMLP layer byte size overflow".into())
+        })?;
+        let next_pos = pos.checked_add(needed).ok_or_else(|| {
+            PolicyError::InvalidArtifact(format!("truncated RMLP layer {idx} payload"))
+        })?;
+        if next_pos > bytes.len() {
+            return Err(PolicyError::InvalidArtifact(format!(
+                "truncated RMLP layer {idx} payload"
+            )));
+        }
+        pos = next_pos;
+    }
+
+    if pos != bytes.len() {
+        return Err(PolicyError::InvalidArtifact(format!(
+            "RMLP payload has {} trailing bytes",
+            bytes.len() - pos
+        )));
+    }
+
+    Ok(RmlpBudget {
+        num_layers,
+        input_dim: first_in_dim,
+        output_dim: prev_out_dim.unwrap_or(0),
+        params: total_params,
+        macs: total_macs,
+    })
+}
+
+/// Preflight a base + residual `RMLP\x01` pair without allocating weights or scratch, enforcing
+/// [`MAX_PARAMS`] and [`MAX_MACS`] across the combined pair.
+pub fn preflight_rmlp_pair_budget(
+    base_bytes: &[u8],
+    residual_bytes: &[u8],
+) -> Result<(RmlpBudget, RmlpBudget), PolicyError> {
+    let base = preflight_rmlp_budget(base_bytes)?;
+    let residual = preflight_rmlp_budget(residual_bytes)?;
+    let combined_params = base.params.checked_add(residual.params).ok_or_else(|| {
+        PolicyError::ResourceBudget("combined RMLP parameter count overflow".into())
+    })?;
+    if combined_params > MAX_PARAMS {
+        return Err(PolicyError::ResourceBudget(format!(
+            "combined base + residual RMLP parameter count {combined_params} exceeds MAX_PARAMS ({MAX_PARAMS})"
+        )));
+    }
+    let combined_macs = base.macs.checked_add(residual.macs).ok_or_else(|| {
+        PolicyError::ResourceBudget("combined RMLP MAC count overflow".into())
+    })?;
+    if combined_macs > MAX_MACS {
+        return Err(PolicyError::ResourceBudget(format!(
+            "combined base + residual RMLP MAC count {combined_macs} exceeds MAX_MACS ({MAX_MACS})"
+        )));
+    }
+    Ok((base, residual))
+}
+
 pub struct MlpBackend {
     layers: Vec<MlpLayerSpec>,
     input_dim: usize,
@@ -170,12 +317,12 @@ impl MlpBackend {
                 .and_then(|p| p.checked_add(layer.out_dim))
                 .ok_or_else(|| PolicyError::InvalidArtifact("MLP param count overflow".into()))?;
             if total_params > MAX_PARAMS {
-                return Err(PolicyError::InvalidArtifact(format!(
+                return Err(PolicyError::ResourceBudget(format!(
                     "MLP parameter count {total_params} exceeds MAX_PARAMS ({MAX_PARAMS})"
                 )));
             }
             if total_macs > MAX_MACS {
-                return Err(PolicyError::InvalidArtifact(format!(
+                return Err(PolicyError::ResourceBudget(format!(
                     "MLP MAC count {total_macs} exceeds MAX_MACS ({MAX_MACS})"
                 )));
             }
@@ -211,86 +358,20 @@ impl MlpBackend {
 
     /// Decode binary `RMLP\x01` format, enforcing hard limits BEFORE allocating layer vectors.
     pub fn from_rmlp_bytes(bytes: &[u8]) -> Result<Self, PolicyError> {
-        if bytes.len() < 9 || &bytes[..5] != RMLP_MAGIC {
-            return Err(PolicyError::InvalidArtifact(
-                "invalid RMLP header (expected magic RMLP\\x01)".into(),
-            ));
-        }
-        let num_layers = u32::from_le_bytes(bytes[5..9].try_into().unwrap()) as usize;
-        if num_layers == 0 || num_layers > MAX_LAYERS {
-            return Err(PolicyError::InvalidArtifact(format!(
-                "RMLP num_layers {num_layers} must be in 1..={MAX_LAYERS}"
-            )));
-        }
-
+        let budget = preflight_rmlp_budget(bytes)?;
+        let num_layers = budget.num_layers;
         let mut pos = 9usize;
-        let mut total_params: usize = 0;
-        let mut total_macs: usize = 0;
-        let mut prev_out_dim: Option<usize> = None;
         let mut layers = Vec::with_capacity(num_layers);
 
         for idx in 0..num_layers {
-            if pos + 9 > bytes.len() {
-                return Err(PolicyError::InvalidArtifact(format!(
-                    "truncated RMLP layer {idx} header"
-                )));
-            }
             let in_dim = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap()) as usize;
             let out_dim = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
             let act = Activation::from_tag(bytes[pos + 8])?;
             pos += 9;
 
-            if in_dim == 0 || in_dim > MAX_DIM || out_dim == 0 || out_dim > MAX_DIM {
-                return Err(PolicyError::InvalidArtifact(format!(
-                    "RMLP layer {idx} dims ({in_dim}, {out_dim}) must be in 1..={MAX_DIM}"
-                )));
-            }
-            if let Some(prev) = prev_out_dim {
-                if in_dim != prev {
-                    return Err(PolicyError::DimensionMismatch {
-                        expected: prev,
-                        actual: in_dim,
-                    });
-                }
-            }
-            prev_out_dim = Some(out_dim);
-
-            let w_count = in_dim.checked_mul(out_dim).ok_or_else(|| {
-                PolicyError::InvalidArtifact("RMLP weight count overflow".into())
-            })?;
-            total_macs = total_macs
-                .checked_add(w_count)
-                .ok_or_else(|| PolicyError::InvalidArtifact("RMLP MAC count overflow".into()))?;
-            total_params = total_params
-                .checked_add(w_count)
-                .and_then(|p| p.checked_add(out_dim))
-                .ok_or_else(|| PolicyError::InvalidArtifact("RMLP param count overflow".into()))?;
-
-            if total_params > MAX_PARAMS {
-                return Err(PolicyError::InvalidArtifact(format!(
-                    "RMLP parameter count {total_params} exceeds MAX_PARAMS ({MAX_PARAMS})"
-                )));
-            }
-            if total_macs > MAX_MACS {
-                return Err(PolicyError::InvalidArtifact(format!(
-                    "RMLP MAC count {total_macs} exceeds MAX_MACS ({MAX_MACS})"
-                )));
-            }
-
-            let w_bytes = w_count.checked_mul(4).ok_or_else(|| {
-                PolicyError::InvalidArtifact("RMLP weight byte size overflow".into())
-            })?;
-            let b_bytes = out_dim.checked_mul(4).ok_or_else(|| {
-                PolicyError::InvalidArtifact("RMLP bias byte size overflow".into())
-            })?;
-            let needed = w_bytes.checked_add(b_bytes).ok_or_else(|| {
-                PolicyError::InvalidArtifact("RMLP layer byte size overflow".into())
-            })?;
-            if pos + needed > bytes.len() {
-                return Err(PolicyError::InvalidArtifact(format!(
-                    "truncated RMLP layer {idx} payload"
-                )));
-            }
+            let w_count = in_dim * out_dim;
+            let w_bytes = w_count * 4;
+            let b_bytes = out_dim * 4;
 
             let mut weights = Vec::with_capacity(w_count);
             for c in bytes[pos..pos + w_bytes].chunks_exact(4) {
@@ -317,13 +398,6 @@ impl MlpBackend {
             pos += b_bytes;
 
             layers.push(MlpLayerSpec::new(in_dim, out_dim, act, weights, bias));
-        }
-
-        if pos != bytes.len() {
-            return Err(PolicyError::InvalidArtifact(format!(
-                "RMLP payload has {} trailing bytes",
-                bytes.len() - pos
-            )));
         }
 
         Self::from_layers(layers)
@@ -412,12 +486,12 @@ impl MlpBackend {
                 .and_then(|p| p.checked_add(out_dim))
                 .ok_or_else(|| PolicyError::InvalidArtifact("MLP param count overflow".into()))?;
             if total_params > MAX_PARAMS {
-                return Err(PolicyError::InvalidArtifact(format!(
+                return Err(PolicyError::ResourceBudget(format!(
                     "MLP parameter count {total_params} exceeds MAX_PARAMS ({MAX_PARAMS})"
                 )));
             }
             if total_macs > MAX_MACS {
-                return Err(PolicyError::InvalidArtifact(format!(
+                return Err(PolicyError::ResourceBudget(format!(
                     "MLP MAC count {total_macs} exceeds MAX_MACS ({MAX_MACS})"
                 )));
             }
