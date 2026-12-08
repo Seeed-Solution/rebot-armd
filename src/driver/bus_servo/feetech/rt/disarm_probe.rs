@@ -24,6 +24,7 @@ const PROBE_CLOSE_RESERVE: Duration = Duration::from_micros(500);
 
 enum StepOutcome { Continue, Sleep, AbortFail }
 
+#[allow(clippy::large_enum_variant)]
 enum ExchangeOutcome {
     Completed { frames: RxSinkBuf, started_at: Instant, group_mask: u64, complete: bool, negative_axes: u64 },
     FailedTx { group_mask: u64 },

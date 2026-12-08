@@ -445,7 +445,7 @@ async fn feetech_torqued_stall_enters_safe_hold() {
     assert!(matches!(outcome, PanicDisableOutcome::Confirmed | PanicDisableOutcome::Unconfirmed));
     assert!(active && !was_dropped);
     assert_eq!(status.safe_hold_state, "active");
-    assert_eq!(status.safe_hold_reason.as_deref(), Some("teardown_while_energized"));
+    assert_eq!(status.safe_hold_reason, Some("teardown_while_energized"));
 }
 
 async fn assert_failed_idle_probe_enters_safe_hold(
@@ -462,7 +462,7 @@ async fn assert_failed_idle_probe_enters_safe_hold(
 
     assert!(active && !was_dropped && pre_writes.is_empty());
     assert_eq!(status.safe_hold_state, "active");
-    assert_eq!(status.safe_hold_reason.as_deref(), Some("teardown_while_energized"));
+    assert_eq!(status.safe_hold_reason, Some("teardown_while_energized"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -642,7 +642,7 @@ async fn feetech_idle_stall_process_exit_during_probe_yields_and_disables() {
     assert!(pe_elapsed < Duration::from_millis(160), "silent probe must yield immediately (elapsed={pe_elapsed:?})");
     assert!(matches!(outcome_silent, PanicDisableOutcome::Confirmed | PanicDisableOutcome::Unconfirmed), "got {outcome_silent:?}");
     assert_eq!(status_silent.safe_hold_state, "exited");
-    assert_eq!(status_silent.safe_hold_reason.as_deref(), Some("teardown_while_energized"));
+    assert_eq!(status_silent.safe_hold_reason, Some("teardown_while_energized"));
     let emitted_torque_off = writes_silent.iter().any(|pkt| {
         pkt.len() >= 9
             && pkt[4] == feetech::INST_SYNC_WRITE
