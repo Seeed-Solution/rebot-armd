@@ -103,15 +103,40 @@ impl SupervisorInner {
         self.resting_pose_violation().is_none()
     }
 
-    /// Position-only resting check (no enable/velocity/feedback-age conditions), usable while
-    /// the arm is disarmed. Used by the tool I/O interlock to tell a controlled stow apart from
-    /// a protective torque-off away from the rest pose.
+    /// Position-only resting check with feedback freshness enforcement, usable while
+    /// the arm is disarmed. Used by the tool I/O interlock and shutdown vent gate to tell
+    /// a controlled stow apart from a protective torque-off away from the rest pose.
     pub fn is_at_rest_position(&self) -> bool {
+        self.is_at_rest_position_with_sample(None)
+    }
+
+    pub(crate) fn is_at_rest_position_with_sample(&self, sampled_at: Option<Instant>) -> bool {
         let dof = self.config.dof;
         let Some(policy) = self.resting_policy() else { return false };
+        let n = self.config.resting_arm_joints();
         let rest = self.config.resting_positions();
-        if self.measured_positions.len() < dof || rest.len() < dof {
+        if self.measured_positions.len() < dof || rest.len() < dof || policy.position_tolerances.len() < n {
             return false;
+        }
+        let max_age = Duration::from_millis(policy.feedback_max_age_ms);
+        if let Some(t) = sampled_at {
+            if Instant::now().saturating_duration_since(t) > max_age {
+                return false;
+            }
+        }
+        if let Some(ref d) = self.driver {
+            if !self.feedback_numeric_valid {
+                return false;
+            }
+            let fresh = d
+                .try_with_ref(|drv| {
+                    drv.feedback_all_within(n, max_age)
+                        && self.feetech_native_fresh_with(drv, max_age)
+                })
+                .unwrap_or(false);
+            if !fresh {
+                return false;
+            }
         }
         let mut total = 0.0;
         for (i, tol) in policy.position_tolerances.iter().enumerate().take(dof) {

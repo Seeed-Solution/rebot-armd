@@ -462,13 +462,8 @@ impl ArmSupervisor {
         inner.is_at_safe_resting_pose()
     }
 
-    /// Position-only check against live feedback, never the Executor's detached shell.
+    /// Position-only check against fresh live feedback, never the Executor's detached shell.
     pub fn try_is_at_rest_position(&self) -> bool {
-        if self.owner_mode() == OWNER_LEGACY {
-            return self.inner.try_read().ok()
-                .filter(|inner| !inner.detached)
-                .is_some_and(|inner| inner.is_at_rest_position());
-        }
         self.hub.latest().is_some_and(|snap| self.is_at_rest_position_from(&snap))
     }
 
@@ -476,7 +471,14 @@ impl ArmSupervisor {
     /// configuration/feedback cannot prove rest and must retain vacuum instead.
     pub(crate) fn is_at_rest_position_from(&self, snap: &crate::rt_core::publish::Snapshot) -> bool {
         if self.owner_mode() == OWNER_LEGACY {
-            return self.try_is_at_rest_position();
+            return self
+                .inner
+                .try_read()
+                .ok()
+                .filter(|inner| !inner.detached)
+                .is_some_and(|inner| {
+                    inner.is_at_rest_position_with_sample(Some(snap.meta.sampled_at))
+                });
         }
         let Some(cfg) = self.hub.motion_config() else { return false };
         if cfg.motion_config_revision != snap.rt.motion_config_revision

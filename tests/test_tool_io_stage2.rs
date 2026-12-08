@@ -787,3 +787,114 @@ async fn tool_io_rechecks_safety_lease_and_escape_hatch_after_acquiring_command_
         );
     }
 }
+
+struct ConfigurableAgeDriver {
+    age: Arc<Mutex<Duration>>,
+}
+
+#[cfg(feature = "testing")]
+armd::memory_rt_ext!(ConfigurableAgeDriver);
+
+impl armd::driver::ArmDriver for ConfigurableAgeDriver {
+    #[cfg(feature = "testing")]
+    armd::memory_rt_ext!(accessors);
+
+    fn capabilities(&self) -> armd::driver::DriverCapabilities {
+        armd::driver::DriverCapabilities {
+            velocity_feedback: true,
+            torque_feedback: true,
+            temperature_feedback: true,
+            torque_feedforward: false,
+            enable_feedback: true,
+            load_feedback: false,
+        }
+    }
+    fn enable_state(&self) -> armd::driver::EnableState {
+        armd::driver::EnableState::Disabled
+    }
+    fn is_enabled(&self) -> bool { false }
+    fn is_feedback_valid(&self) -> bool {
+        *self.age.lock().unwrap() <= Duration::from_millis(250)
+    }
+    fn feedback_ages(&self) -> Vec<Option<Duration>> {
+        vec![Some(*self.age.lock().unwrap()); 7]
+    }
+    fn read_joint_states(&mut self) -> Result<Vec<armd::model::JointState>, armd::driver::ArmDriverError> {
+        Ok(vec![armd::model::JointState::default(); 7])
+    }
+    fn write_joint_targets(&mut self, _: &[armd::driver::JointTarget]) -> Result<(), armd::driver::ArmDriverError> {
+        Ok(())
+    }
+    fn set_torque(&mut self, _: bool) -> Result<(), armd::driver::ArmDriverError> { Ok(()) }
+}
+
+#[tokio::test]
+async fn legacy_rest_check_rejects_stale_feedback_and_retains_vacuum() {
+    // Part 1: Legacy mode without driver — stale published sample (> 100ms) cannot prove rest.
+    {
+        let sup = Arc::new(ArmSupervisor::new(suction_config()));
+        let fake = FakeSuction::new();
+        let rt = ToolIoRuntime::new(fake.clone(), ToolIoSafetyConfig { vent_ms: 10, ..Default::default() });
+        rt.engage(EndEffectorZone::All, Some(0)).await.unwrap();
+
+        {
+            let mut inner = sup.inner().write().await;
+            inner.is_torqued = true;
+            inner.tick_publish(0.02, 1, false);
+        }
+        assert!(sup.try_is_at_rest_position(), "fresh legacy rest sample must pass");
+        rt.step_interlock(ArmSafetyView::sample_from(&sup), Instant::now()).await;
+
+        // Disarm while sample is stale (> feedback_max_age_ms = 100 ms): must RETAIN, not vent!
+        {
+            let mut inner = sup.inner().write().await;
+            inner.is_torqued = false;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            !sup.try_is_at_rest_position(),
+            "stale legacy cached positions must NOT prove rest"
+        );
+        let stale_view = ArmSafetyView::sample_from(&sup);
+        assert!(!stale_view.at_rest, "stale ArmSafetyView must report at_rest=false");
+        rt.step_interlock(stale_view, Instant::now()).await;
+        assert!(rt.observation().retention_active, "must enter retention when rest feedback is stale");
+        assert_eq!(fake.calls(), vec!["engage:All:Some(0)"], "must NOT vent on stale legacy rest");
+    }
+
+    // Part 2: Legacy mode with mounted driver — fresh tick but stale hardware feedback age (> 100 ms).
+    {
+        let sup = Arc::new(ArmSupervisor::new(suction_config()));
+        let age = Arc::new(Mutex::new(Duration::from_millis(250)));
+        sup.try_mount_startup_driver(Box::new(ConfigurableAgeDriver { age: age.clone() }))
+            .await
+            .unwrap();
+        {
+            let mut inner = sup.inner().write().await;
+            inner.feedback_numeric_valid = true;
+            inner.tick_publish(0.02, 1, false);
+        }
+        assert!(
+            !sup.try_is_at_rest_position(),
+            "legacy driver with 250ms feedback age must NOT prove rest"
+        );
+        {
+            let inner = sup.inner().read().await;
+            assert!(
+                !inner.is_at_rest_position(),
+                "SupervisorInner::is_at_rest_position must reject stale driver feedback"
+            );
+        }
+
+        // Now refresh hardware feedback age to 5ms and tick -> must prove rest.
+        *age.lock().unwrap() = Duration::from_millis(5);
+        {
+            let mut inner = sup.inner().write().await;
+            inner.tick_publish(0.02, 2, false);
+        }
+        assert!(
+            sup.try_is_at_rest_position(),
+            "legacy driver with fresh 5ms feedback at rest must prove rest"
+        );
+    }
+}
