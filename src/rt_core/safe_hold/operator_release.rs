@@ -378,7 +378,8 @@ impl OperatorRelease {
         let has_seqs = dof > 0 && sequences.len() >= dof;
         let round_seq = drv
             .rt_ext()
-            .and_then(crate::driver::rt_contract::RtDriverExt::complete_feedback_round_seq);
+            .and_then(crate::driver::rt_contract::RtDriverExt::feedback_round_stats)
+            .map(|stats| stats.rounds_complete);
         let round_feedback_ok = all_bus_fresh
             && rx_ok
             && !rx_exhausted

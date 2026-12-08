@@ -183,8 +183,13 @@ impl RtDriverExt for ReleaseDriver {
         0
     }
 
-    fn complete_feedback_round_seq(&self) -> Option<u64> {
-        self.has_seqs.then_some(self.poll_round_seq)
+    fn feedback_round_stats(&self) -> Option<crate::driver::rt_contract::FeedbackRoundStats> {
+        self.has_seqs
+            .then_some(crate::driver::rt_contract::FeedbackRoundStats {
+                rounds_complete: self.poll_round_seq,
+                rounds_failed: 0,
+                last_failure_at: None,
+            })
     }
 
     fn startup_all_off_verified_since(&self, since: Instant) -> Option<Instant> {

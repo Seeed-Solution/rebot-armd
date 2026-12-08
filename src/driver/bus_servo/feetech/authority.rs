@@ -503,6 +503,9 @@ impl<T: Transport> FeetechArmDriver<T> {
         if len == 0 {
             return false;
         }
+        let track_all_axis_round = include_gripper && len == self.servo_ids.len();
+        let mut seen_mask = 0u64;
+        let mut all_valid = true;
         // Distinct releases must each supply a complete arm sample. Each
         // exchange closes before the next intake under the same slot budget.
         self.rest_evidence.start_round();
@@ -517,14 +520,46 @@ impl<T: Transport> FeetechArmDriver<T> {
             let read = slot.ancillary_group(&mut self.line, group, &sources, fence);
             if let Some(read) = &read {
                 self.rt_scheduled_read(read, TorqueSampleSource::AncillaryRead, false, Some(slot.index));
+                if track_all_axis_round {
+                    let now = self.clock_now();
+                    for frame in read.frames.as_slice() {
+                        if frame.attributed && !frame.late && frame.error == 0 {
+                            if let Some(axis) = self.servo_ids.iter().position(|&id| id == frame.id) {
+                                let fresh = self.last_feedback_instant[axis].is_some_and(|at| {
+                                    at <= now
+                                        && now.saturating_duration_since(at)
+                                            <= crate::driver::STOPPED_DISABLE_FEEDBACK_MAX_AGE
+                                });
+                                if fresh && self.cached_states[axis].position.is_finite() {
+                                    seen_mask |= 1 << axis;
+                                } else {
+                                    all_valid = false;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if !read.is_some_and(|read| read.complete()) {
                 self.rest_evidence.invalidate();
+                if track_all_axis_round {
+                    self.rt.feedback_rounds.rounds_failed =
+                        self.rt.feedback_rounds.rounds_failed.wrapping_add(1);
+                    self.rt.feedback_rounds.last_failure_at = Some(self.clock_now());
+                }
                 return false;
             }
         }
-        if include_gripper {
-            self.rt.complete_poll_rounds = self.rt.complete_poll_rounds.wrapping_add(1);
+        if track_all_axis_round {
+            if all_valid && seen_mask == self.axis_mask() {
+                self.rt.feedback_rounds.rounds_complete =
+                    self.rt.feedback_rounds.rounds_complete.wrapping_add(1);
+            } else {
+                self.rt.feedback_rounds.rounds_failed =
+                    self.rt.feedback_rounds.rounds_failed.wrapping_add(1);
+                self.rt.feedback_rounds.last_failure_at = Some(self.clock_now());
+                return false;
+            }
         }
         true
     }

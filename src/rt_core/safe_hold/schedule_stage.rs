@@ -24,6 +24,7 @@ impl HoldScheduleStager {
         hold_tick: u64,
         drv_now: Instant,
         drv_cap: Instant,
+        allow_from_startup: bool,
     ) {
         let Some(rt) = drv.rt_ext_mut() else {
             return;
@@ -31,8 +32,10 @@ impl HoldScheduleStager {
         if !rt.supports_feetech_release_schedule() {
             return;
         }
-        let Some(driver_last) = rt.last_release_schedule_index() else {
-            return;
+        let driver_last = match rt.last_release_schedule_index() {
+            Some(last) => last,
+            None if allow_from_startup => 0,
+            None => return,
         };
         let base = *self.base_index.get_or_insert(driver_last);
         let floor = driver_last

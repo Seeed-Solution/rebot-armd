@@ -312,8 +312,8 @@ impl<T: Transport> RtDriverExt for FeetechArmDriver<T> {
         count
     }
 
-    fn complete_feedback_round_seq(&self) -> Option<u64> {
-        Some(self.rt.complete_poll_rounds)
+    fn feedback_round_stats(&self) -> Option<rt_contract::FeedbackRoundStats> {
+        Some(self.rt.feedback_rounds)
     }
 
     fn startup_all_off_verified_since(&self, since: Instant) -> Option<Instant> {

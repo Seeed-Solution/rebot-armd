@@ -744,7 +744,13 @@ impl SafeHoldBuffers {
             drv_now,
             &mut release.adapter_release,
         );
-        self.schedule_stager.stage(release.driver, release_seq, drv_now, drv_cap);
+        self.schedule_stager.stage(
+            release.driver,
+            release_seq,
+            drv_now,
+            drv_cap,
+            self.startup_all_off_entry,
+        );
         release.legacy_deadline_staged = !adapter_meters_io;
         let drv = &mut *release.driver;
         if !adapter_meters_io {

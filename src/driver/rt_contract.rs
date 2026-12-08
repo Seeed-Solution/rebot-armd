@@ -186,7 +186,15 @@ impl TorqueEvidence {
     };
 }
 
-/// Bounded, zero-allocation driver snapshot of one per-axis position inhibit latch.
+/// Per-adapter scheduled all-axis feedback round accounting (zero allocation).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FeedbackRoundStats {
+    pub rounds_complete: u64,
+    pub rounds_failed: u64,
+    pub last_failure_at: Option<Instant>,
+}
+
+/// Bounded, zero-allocation driver snapshot of one position inhibit latch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AxisPositionInhibit {
     pub joint: u8,
@@ -324,9 +332,9 @@ pub trait RtDriverExt {
     /// This method performs no I/O and does not allocate.
     fn torque_evidence_into(&self, out: &mut [TorqueEvidence]) -> usize;
 
-    /// Monotonic counter incremented each time the adapter completes a full-axis
-    /// feedback poll round cleanly (zero allocation).
-    fn complete_feedback_round_seq(&self) -> Option<u64> {
+    /// Scheduled all-axis feedback round accounting snapshot (zero allocation).
+    /// Unscheduled polls and intentional subsets are neutral and do not update this.
+    fn feedback_round_stats(&self) -> Option<FeedbackRoundStats> {
         None
     }
 
