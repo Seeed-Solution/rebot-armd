@@ -597,26 +597,6 @@ impl<T: Transport> Line<T> {
         else { None }
     }
 
-    pub(super) fn drain_discard_rx_until(&mut self, until: Instant, pause: &mut dyn FnMut(Duration)) {
-        let mut scratch = [0u8; 64];
-        loop {
-            while let Ok(n) = self.transport.try_read_nonblocking(&mut scratch) {
-                if n == 0 {
-                    break;
-                }
-                self.last_rx_at = self.clock_now();
-            }
-            self.input_len = 0;
-            self.echo_len = 0;
-            self.echo_matched = 0;
-            let now = self.clock_now();
-            let Some(rem) = until.checked_duration_since(now).filter(|d| !d.is_zero()) else {
-                break;
-            };
-            pause(rem.min(Duration::from_millis(2)));
-        }
-    }
-
     pub fn close_exchange(&mut self, close_deadline: Option<Instant>) -> ExchangeClosure {
         let now = self.clock_now();
         if let Some(retired) = self.last_retired.take() { return retired; }

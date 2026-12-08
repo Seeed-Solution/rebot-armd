@@ -41,6 +41,8 @@ pub(super) struct QualificationBus {
     pub truncate_read_once: Option<(u8, u8)>,
     pub late_read_once: Option<(u8, u8, Duration)>,
     pub delay_read_once: Option<(u8, u8, Duration)>,
+    pub constant_rx_noise: Option<u8>,
+    pub read_error_once: bool,
     pending_read_delay: Option<Duration>,
     pub delay_next_range_reply: Option<Duration>,
     pub delayed_reply: Option<(Instant, Vec<u8>)>,
@@ -90,6 +92,8 @@ impl QualificationBus {
             truncate_read_once: None,
             late_read_once: None,
             delay_read_once: None,
+            constant_rx_noise: None,
+            read_error_once: false,
             pending_read_delay: None,
             delay_next_range_reply: None,
             delayed_reply: None,
@@ -304,6 +308,16 @@ impl Transport for QualificationBus {
     }
 
     fn try_read_nonblocking(&mut self, out: &mut [u8]) -> Result<usize, BoundedIoError> {
+        if self.read_error_once {
+            self.read_error_once = false;
+            return Err(BoundedIoError::TransportFault("MOCK_RX_ERROR"));
+        }
+        if let Some(byte) = self.constant_rx_noise {
+            if !out.is_empty() {
+                out[0] = byte;
+                return Ok(1);
+            }
+        }
         if self
             .delayed_reply
             .as_ref()

@@ -33,11 +33,7 @@ async fn start_timed(bus: QualificationBus) -> (bool, crate::api::rest::OwnerSta
 #[tokio::test]
 async fn feetech_lost_torque_reply_is_resurveyed_and_starts_idle() {
     let mut bus = resting_bus();
-    // Drop both the first-pass read and the single in-survey retry so survey 1
-    // stays incomplete and triggers a cross-survey resurvey.
-    bus.drop_read_fn = Some(Box::new(|id, reg, count| {
-        id == 6 && reg == feetech::REG_TORQUE_ENABLE && count <= 2
-    }));
+    bus.drop_read_once = Some((6, feetech::REG_TORQUE_ENABLE));
     let (ok, status, elapsed) = start_timed(bus).await;
     assert!(ok, "start_state {}", status.start_state);
     assert_eq!(status.start_state, "disarmed_confirmed");

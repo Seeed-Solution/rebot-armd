@@ -31,10 +31,10 @@ fn resting_wall_bus() -> (QualificationBus, Arc<AtomicUsize>, Arc<AtomicBool>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn feetech_recovered_bus_all_off_startup_safe_hold_releases_via_http_without_process_exit() {
     let (mut bus, writes, dropped) = resting_wall_bus();
-    // Drop servo 6 REG_TORQUE_ENABLE on all 4 startup surveys (first pass + retry = 8 reads).
+    // Drop servo 6 REG_TORQUE_ENABLE on all 4 startup surveys (1 read per survey = 4 reads).
     // Once SAFE-HOLD starts its background polling, every servo replies cleanly with torque OFF.
     bus.drop_read_fn = Some(Box::new(|id, reg, count| {
-        id == 6 && reg == feetech::REG_TORQUE_ENABLE && count <= 8
+        id == 6 && reg == feetech::REG_TORQUE_ENABLE && count <= 4
     }));
     let (supervisor, started) = start_drooped(bus).await;
     assert!(started.is_err(), "exhausted startup surveys must enter SAFE-HOLD");
@@ -101,7 +101,7 @@ async fn feetech_recovered_bus_all_off_away_from_rest_refuses_off_rest_with_zero
     let (mut bus, writes, dropped) = resting_wall_bus();
     bus.present[3] = 884; // drooped wrist away from resting pose
     bus.drop_read_fn = Some(Box::new(|id, reg, count| {
-        id == 6 && reg == feetech::REG_TORQUE_ENABLE && count <= 8
+        id == 6 && reg == feetech::REG_TORQUE_ENABLE && count <= 4
     }));
     let (supervisor, started) = start_drooped(bus).await;
     assert!(started.is_err());
@@ -143,7 +143,7 @@ async fn feetech_recovered_bus_all_off_startup_safe_hold_releases_via_http_route
 
     let (mut bus, writes, dropped) = resting_wall_bus();
     bus.drop_read_fn = Some(Box::new(|id, reg, count| {
-        id == 6 && reg == feetech::REG_TORQUE_ENABLE && count <= 8
+        id == 6 && reg == feetech::REG_TORQUE_ENABLE && count <= 4
     }));
     let (supervisor, started) = start_drooped(bus).await;
     assert!(started.is_err());
