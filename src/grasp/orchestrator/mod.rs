@@ -2,6 +2,7 @@ mod adaptive;
 pub mod gate;
 mod multiview;
 mod probes;
+mod suction;
 mod tilt;
 mod tracking;
 
@@ -44,6 +45,10 @@ pub struct Orchestrator {
     pub cam: CamModel,
     /// Points kept above the table on every sub-motion ([`crate::grasp::envelope`]).
     pub envelope: Vec<Vec3>,
+    /// Rigid-only points kept above the table during compliant vertical suction descents.
+    pub rigid_envelope: Vec<Vec3>,
+    /// Active tool physical contact point in `end_link` frame (m), if configured.
+    pub physical_contact_end_m: Option<[f64; 3]>,
     /// Active tool TCP offset in `end_link` frame (m).
     pub tcp_offset: [f64; 3],
     /// Each centring step triggers its own frame (perception API 2) instead of reading the
@@ -386,7 +391,7 @@ impl Orchestrator {
         self.update_action_if_legacy(|a| a.width_source = Some(source.into())).await;
     }
 
-    /// Dispatches either Phase B adaptive execution or legacy visual-servo execution.
+    /// Dispatches suction, Phase B adaptive execution, or legacy visual-servo execution.
     async fn run_selected(&self, planned: &PlannedGrasp) -> Result<(bool, Option<f32>), Stop> {
         self.report_multiview_evidence(planned).await;
         if let Some(gate) = planned
@@ -399,7 +404,9 @@ impl Orchestrator {
                 .await
                 .map_err(crate::macro_action::arm_fail)?;
         }
-        if let Some(pa) = planned.adaptive.as_ref() {
+        if planned.suction {
+            self.run_suction(planned).await
+        } else if let Some(pa) = planned.adaptive.as_ref() {
             self.report_tool_tilt(planned.tool_tilt_deg).await;
             self.run_adaptive(planned, pa).await
         } else {
@@ -1207,11 +1214,33 @@ pub(in crate::grasp) async fn run(
     } else {
         sup.inner().read().await.config.effective_physical_contact_end_m()
     };
-    let envelope = envelope_with_contact(planned.input.ws.as_ref(), &planned.input.cam, &cam.rec, contact_end_m);
+    let base_envelope = envelope_with_contact(planned.input.ws.as_ref(), &planned.input.cam, &cam.rec, contact_end_m);
+    let (envelope, rigid_envelope) = if planned.suction {
+        let spec = setup.suction_spec();
+        (
+            super::suction_full_envelope(&base_envelope, &planned.input.tcp_offset, &spec),
+            super::suction_rigid_envelope(&base_envelope, &planned.input.tcp_offset, &spec),
+        )
+    } else {
+        (base_envelope.clone(), base_envelope)
+    };
     let lens_known = planned.input.cam.offset_m.is_some();
     let orch = Orchestrator {
-        ctx, source: source.clone(), setup, cam, envelope, tcp_offset: planned.input.tcp_offset,
-        triggered, lens_known, depth_available, generation, instance_id, last_inference_time_ms: Mutex::new(None), label_flips: Default::default(),
+        ctx,
+        source: source.clone(),
+        setup,
+        cam,
+        envelope,
+        rigid_envelope,
+        physical_contact_end_m: contact_end_m,
+        tcp_offset: planned.input.tcp_offset,
+        triggered,
+        lens_known,
+        depth_available,
+        generation,
+        instance_id,
+        last_inference_time_ms: Mutex::new(None),
+        label_flips: Default::default(),
     };
     if orch.is_executor() {
         orch.emit_diag(crate::rt_core::action_diag::ActionDiagKind::Phase {
@@ -1423,6 +1452,8 @@ mod tests {
             setup: setup.clone(),
             cam,
             envelope: vec![],
+            rigid_envelope: vec![],
+            physical_contact_end_m: None,
             tcp_offset: [0.0; 3],
             triggered: false,
             lens_known: false,

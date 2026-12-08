@@ -1114,6 +1114,13 @@ impl ArmSupervisor {
                     schema.capabilities.tool_io = true;
                     schema.capabilities.tool_io_reason = None;
                 }
+                if schema.capabilities.grasp_measure {
+                    schema.capabilities.grasp = true;
+                    schema.capabilities.grasp_tasks = true;
+                }
+                if schema.capabilities.cartesian {
+                    schema.capabilities.place = true;
+                }
             } else {
                 schema.capabilities.tool_io = tool_io_enabled;
                 if !tool_io_enabled && schema.active_tool.kind == "suction" {
@@ -1128,7 +1135,10 @@ impl ArmSupervisor {
 
     async fn owner_schema(&self) -> Result<ObservationSchema, ArmError> {
         if self.safety_route().is_some() {
-            return self.hub.latest_cached_schema().map(|schema| (*schema).clone())
+            return self
+                .hub
+                .latest_cached_schema()
+                .map(|schema| (*schema).clone())
                 .ok_or_else(observation_unavailable);
         }
         if self.owner_mode() == OWNER_LEGACY {

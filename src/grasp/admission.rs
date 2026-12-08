@@ -158,6 +158,9 @@ pub fn begin_with_stamp(
     source: Arc<dyn DetectionSource>,
     mut planned: PlannedGrasp,
 ) -> Result<(u64, f64), ArmError> {
+    if planned.suction {
+        super::check_suction_tool_io_ready(supervisor)?;
+    }
     use crate::rt_core::requests::actions::{
         ActionStamp, OwnerCheckCtx, DEFAULT_ACTION_DEADLINE,
     };
@@ -229,6 +232,9 @@ pub async fn start(supervisor: &Arc<ArmSupervisor>, stamp: crate::supervisor::Ad
         body,
         stamp.estop_epoch,
     )?;
+    if pending.suction {
+        super::check_suction_tool_io_ready(supervisor)?;
+    }
     let mut planned = tokio::task::spawn_blocking(move || plan(pending)).await
         .map_err(|e| ArmError::Internal(format!("planner task failed: {e}")))??;
     preflight(source.as_ref(), &mut planned).await?;
@@ -291,6 +297,9 @@ async fn begin_executor_inner(
     wire_tracker: Option<Arc<crate::rt_core::reply_router::WsWireAckTracker>>,
 ) -> Result<((u64, f64), crate::rt_core::reply_router::AckCommitGuard), ArmError> {
     use crate::rt_core::requests::actions::{ActionStamp, DEFAULT_ACTION_DEADLINE};
+    if planned.suction {
+        super::check_suction_tool_io_ready(supervisor)?;
+    }
     recheck_multiview_executor(supervisor, &planned, &stamp)?;
     let handle = supervisor.executor_handle().ok_or_else(|| ArmError::Rejected {
         status: 503,

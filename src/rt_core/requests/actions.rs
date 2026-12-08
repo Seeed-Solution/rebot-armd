@@ -389,6 +389,8 @@ impl StagedAction {
 }
 
 mod begin_macro;
+mod child;
+use child::precheck_macro_child;
 pub use begin_macro::BeginMacroSpec;
 
 /// Request descriptor payload for `FinishMacro` (A7). Reserves ACK/Refused only; triggers
@@ -5105,45 +5107,6 @@ fn check_macro_parent_authority(
     Ok(())
 }
 
-/// Shared parent liveness, parent authority, parent deadline, strict monotonic `child_seq`,
-/// quiescence, and start-position freshness prechecks run BEFORE consuming A1 admission or
-/// mutating state.
-fn precheck_macro_child(
-    inner: &SupervisorInner,
-    stamp: &ActionStamp,
-    ctx: &OwnerCheckCtx,
-    spec: &ChildSpec,
-    start: &[f32],
-    hold_j7: Option<usize>,
-) -> Result<u64, ActionRefusal> {
-    let id = spec.ticket.parent.0;
-    if id == 0 || id != stamp.parent_generation {
-        return Err(ActionRefusal::new("PARENT_REPLACED"));
-    }
-    let Some(run) = inner
-        .macro_run
-        .as_ref()
-        .filter(|m| m.id == id && inner.macro_alive(id))
-    else {
-        return Err(ActionRefusal::new("PARENT_REPLACED"));
-    };
-    check_macro_parent_authority(run, stamp)?;
-    if run.deadline.is_some_and(|d| ctx.now > d) {
-        return Err(ActionRefusal::new("DEADLINE_EXPIRED"));
-    }
-    let Some(expected_seq) = run.next_child_seq() else {
-        return Err(ActionRefusal::new("PLAN_STALE"));
-    };
-    if spec.ticket.child_seq != expected_seq {
-        return Err(ActionRefusal::new("PLAN_STALE"));
-    }
-    if inner.macro_child_running(id) {
-        return Err(ActionRefusal::new("MOTION_BUSY"));
-    }
-    if !SupervisorInner::start_matches(start, &inner.commanded_positions, hold_j7) { return Err(ActionRefusal::new("PLAN_STALE")); }
-    Ok(id)
-}
-
 fn arm_child_deadline_clamped(
     inner: &mut SupervisorInner,
     parent_id: u64,
@@ -5220,6 +5183,7 @@ fn install_macro_child_slot_rt(
             if lock_j7_hold && approach_then.is_some() {
                 return Err(CommitRefusal::code("INVALID_COMMAND"));
             }
+            child::check_compliant_descent_guard(inner, stamp, &spec, slot.return_cert.as_ref(), approach_then.is_some())?;
             inner.validate_prepared_joint_path(dof, &slot.path, duration_s)?;
             if hold_j7.is_none() && !inner.cartesian_samples_keep_j7(start, slot.path.samples()) { return Err(CommitRefusal::code("PLAN_STALE")); }
             let last_slice = &slot.path.samples()[slot.path.len() - 1][..dof];

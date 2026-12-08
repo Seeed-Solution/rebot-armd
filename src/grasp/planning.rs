@@ -153,11 +153,33 @@ pub struct PendingGrasp {
     /// Legacy requests: the same snapshot state, for the shared admission of the top-down
     /// candidate ([`crate::grasp_select::admission::plan_legacy_top_down`]).
     pub shared: Option<Box<PendingAdaptive>>,
+    /// Active tool is a vacuum suction end-effector (`active_tool.kind == "suction"`).
+    pub suction: bool,
     /// Unconditional fresh-target verification gate for any request carrying `measurement_ref`
     /// (preserved across quality-gate and geometry-disagreement fallbacks).
     pub fresh_target_gate: Option<super::multiview::FreshTargetGate>,
     /// Correlation metadata for adaptive route-selection logs.
     pub log_ctx: crate::grasp_select::SelectionLogContext,
+}
+
+/// Fail-closed check ensuring a suction tool has an attached and `ready` external tool I/O runtime.
+pub fn check_suction_tool_io_ready(supervisor: &ArmSupervisor) -> Result<(), ArmError> {
+    let Some(rt) = supervisor.tool_io() else {
+        return Err(ArmError::Rejected {
+            status: 503,
+            code: "TOOL_IO_NOT_READY".into(),
+            message: "Suction tool I/O runtime is not attached (--tool-url required)".into(),
+        });
+    };
+    let obs = rt.observation();
+    if obs.link != "ready" {
+        return Err(ArmError::Rejected {
+            status: 503,
+            code: "TOOL_IO_NOT_READY".into(),
+            message: format!("Suction tool I/O is not ready (link={})", obs.link),
+        });
+    }
+    Ok(())
 }
 
 impl PendingGrasp {
@@ -216,6 +238,8 @@ pub struct PlannedGrasp {
     pub adaptive: Option<Box<PlannedAdaptive>>,
     /// Legacy: the admitted jaw fit (re-checked on the live measured width).
     pub jaw: Option<crate::grasp_select::admission::JawAdmission>,
+    /// Active tool is a vacuum suction end-effector (`active_tool.kind == "suction"`).
+    pub suction: bool,
     /// Validated multiview measurement evidence applied to this grasp (None on single-view or
     /// fallback).
     pub multiview: Option<crate::grasp_select::MultiviewEvidence>,
@@ -412,11 +436,12 @@ fn prepare_from_env_parts(
             .into(),
         ));
     }
+    let is_suction = env.config.active_tool.kind == "suction";
     let Some(base) = env.grasp_setup.clone() else {
         return Err(wrap(
             "snapshot",
             MotionError::Unsupported(
-                "Grasp needs a profile with kinematics, a gripper policy and a grasp setup".into(),
+                "Grasp needs a profile with kinematics, a gripper policy (or suction tool) and a grasp setup".into(),
             )
             .into(),
         ));
@@ -424,8 +449,13 @@ fn prepare_from_env_parts(
     if env.camera_calibrated {
         refuse_calibrated_request(&base, body).map_err(|e| wrap("request", e.into()))?;
     }
-    let Some(policy) = env.config.gripper_policy.clone() else {
-        return Err(wrap("snapshot", MotionError::Unsupported("Grasp needs a gripper policy".into()).into()));
+    let open_rad = if is_suction {
+        0.0
+    } else {
+        let Some(policy) = env.config.gripper_policy.clone() else {
+            return Err(wrap("snapshot", MotionError::Unsupported("Grasp needs a gripper policy".into()).into()));
+        };
+        policy.open_rad
     };
     let request = parse_grasp(body, &base).map_err(|e| wrap("request", e.into()))?;
     let adaptive = request.planner == Planner::Adaptive;
@@ -436,13 +466,27 @@ fn prepare_from_env_parts(
     let mut pending = PendingGrasp {
         input,
         request: Box::new(request),
-        open_rad: policy.open_rad,
+        open_rad,
         physical_contact_end_m: env.config.effective_physical_contact_end_m(),
         adaptive: None,
         shared: None,
+        suction: is_suction,
         fresh_target_gate: None,
         log_ctx: crate::grasp_select::SelectionLogContext::default(),
     };
+    if is_suction {
+        if adaptive {
+            return Err(adaptive_planner_err(
+                "request",
+                source,
+                MotionError::Unsupported(
+                    "Adaptive grasp strategy is not supported for suction tools; use top-down legacy strategy".into(),
+                )
+                .into(),
+            ));
+        }
+        return Ok(pending);
+    }
     let state = shared_env(env, commanded_positions, &pending, body, adaptive);
     if adaptive {
         pending.adaptive = Some(state.map_err(|e| adaptive_planner_err("snapshot", source, e))?);
@@ -569,6 +613,7 @@ pub fn planned_top_down(
         mode: None,
         adaptive: None,
         jaw: Some(tr.jaw),
+        suction: false,
         multiview: None,
         evidence_from: "single_view",
         multiview_fallback_reason: None,
@@ -588,6 +633,123 @@ fn snapshot_multiview_outcome(
     }
 }
 
+/// Top-down planner for vacuum suction end-effectors (`active_tool.kind == "suction"`).
+///
+/// Enforces:
+/// - `suction_full_envelope` (including both compliant cup lips) on `Approach` and `Transition`
+///   against `table_z_m + TABLE_CLEARANCE_M` and unmodified `floor_z_m`;
+/// - `suction_rigid_envelope` + compliant lip `floor_z_m - max_bellows_overtravel_m` split
+///   on nominal vertical `Descend` down to `suction_descend_z_goal(table_z_m, grasp_height_m)`.
+fn plan_suction_top_down(
+    input: PlanInput,
+    request: GraspRequest,
+    physical_contact_end_m: Option<[f64; 3]>,
+) -> Result<PlannedGrasp, ArmError> {
+    use super::suction::{
+        check_suction_lip_workspace, split_workspace_for_suction_descend,
+        suction_compliant_descent, suction_descend_z_goal, suction_full_envelope,
+        suction_rigid_envelope,
+    };
+    let s = &request.setup;
+    let spec = s.suction_spec();
+    let cam = CamModel::assumed(&input.arm, s, &input.cam);
+    let base_env = super::envelope_with_contact(input.ws.as_ref(), &input.cam, &cam.rec, physical_contact_end_m);
+    let full_env = suction_full_envelope(&base_env, &input.tcp_offset, &spec);
+    let rigid_env = suction_rigid_envelope(&base_env, &input.tcp_offset, &spec);
+    let table_bound = s.table_z_m + super::TABLE_CLEARANCE_M;
+
+    let td = top_down_pose(&input, s, &cam, &full_env, &request.box_norm)?;
+    let approach_speed = motion::Speed {
+        linear: s.approach_speed_mps,
+        angular: motion::DEFAULT_ANGULAR_RPS,
+    };
+    let mut approach_input = input.clone();
+    approach_input.goal_frame = if td.camera_down {
+        GoalFrame::EndLink
+    } else {
+        GoalFrame::Tcp
+    };
+    let yaw_free = input.arm.arm_dof() == 5;
+    let approach_path = motion::plan_cartesian_ex(&approach_input, td.goal, approach_speed, yaw_free)?;
+    crate::backlash::check_table_clear(
+        &input.arm,
+        &full_env,
+        table_bound,
+        approach_path.q.iter().map(|q| q.as_slice()),
+    )
+    .map_err(|v| ArmError::from(v.into_motion_error()))?;
+
+    let mut cur = input.clone();
+    cur.goal_frame = GoalFrame::Tcp;
+    let last_app = approach_path.last();
+    cur.q0 = std::array::from_fn(|i| f64::from(last_app[i]));
+
+    let transition_duration = if td.camera_down {
+        let tr_path = motion::plan_cartesian_ex(&cur, td.tool, approach_speed, yaw_free)?;
+        crate::backlash::check_table_clear(
+            &input.arm,
+            &full_env,
+            table_bound,
+            tr_path.q.iter().map(|q| q.as_slice()),
+        )
+        .map_err(|v| ArmError::from(v.into_motion_error()))?;
+        let last_tr = tr_path.last();
+        cur.q0 = std::array::from_fn(|i| f64::from(last_tr[i]));
+        tr_path.duration
+    } else {
+        0.0
+    };
+
+    // Nominal vertical descent verification (rigid points keep floor_z_m and table_z_m + 5 mm;
+    // compliant lips may compress down to floor_z_m - max_bellows_overtravel_m).
+    let z_nom = suction_descend_z_goal(s.table_z_m, s.grasp_height_m, &spec);
+    let descend_goal = Pose::new(td.tool.r, [td.target[0], td.target[1], z_nom]);
+    let descend_speed = motion::Speed {
+        linear: s.descend_speed_mps,
+        angular: motion::DEFAULT_ANGULAR_RPS,
+    };
+    let compliant = suction_compliant_descent(input.tcp_offset, physical_contact_end_m, &spec);
+    let ws_lip = if let Some(ref ws) = cur.ws {
+        let (ws_rigid, ws_lip) =
+            split_workspace_for_suction_descend(ws, cur.tcp_offset, &compliant);
+        cur.ws = Some(ws_rigid);
+        Some(ws_lip)
+    } else {
+        None
+    };
+    let descend_path = motion::plan_cartesian_ex(&cur, descend_goal, descend_speed, yaw_free)?;
+    if let Some(ref lip) = ws_lip {
+        check_suction_lip_workspace(&cur, lip, &descend_path)?;
+    }
+    crate::backlash::check_table_clear(
+        &input.arm,
+        &rigid_env,
+        table_bound,
+        descend_path.q.iter().map(|q| q.as_slice()),
+    )
+    .map_err(|v| ArmError::from(v.into_motion_error()))?;
+
+    Ok(PlannedGrasp {
+        input,
+        request,
+        target: td.target,
+        approach_duration: approach_path.duration,
+        camera_down: td.camera_down,
+        transition_duration,
+        mode: None,
+        adaptive: None,
+        jaw: None,
+        suction: true,
+        tool_tilt_deg: 0.0,
+        multiview: None,
+        evidence_from: "single_view",
+        multiview_fallback_reason: None,
+        fresh_target_gate: None,
+        fresh_target_verified: false,
+        selection_measurement: None,
+    })
+}
+
 /// Outside the lock: estimate the target from the box-centre ray and plan the approach
 /// (legacy) or select & preflight the whole adaptive route (`strategy: "adaptive"`).
 pub fn plan(pending: PendingGrasp) -> Result<PlannedGrasp, ArmError> {
@@ -595,12 +757,18 @@ pub fn plan(pending: PendingGrasp) -> Result<PlannedGrasp, ArmError> {
         input,
         request,
         open_rad: _,
-        physical_contact_end_m: _,
+        physical_contact_end_m,
         adaptive,
         shared,
+        suction,
         fresh_target_gate,
         log_ctx,
     } = pending;
+    if suction {
+        let mut out = plan_suction_top_down(input, *request, physical_contact_end_m)?;
+        out.fresh_target_gate = fresh_target_gate;
+        return Ok(out);
+    }
     if let Some(pa) = adaptive {
         let sel = crate::grasp_select::select_adaptive_route(
             &pa.snapshot,
@@ -661,6 +829,7 @@ pub fn plan(pending: PendingGrasp) -> Result<PlannedGrasp, ArmError> {
                             expected_generation: None,
                         })),
                         jaw: None,
+                        suction: false,
                         multiview: mv_ev,
                         evidence_from,
                         multiview_fallback_reason: mv_fallback,
@@ -1109,6 +1278,12 @@ async fn dry_run_plan(
             Ok(ro) => prepare_from_read_only(&ro, store, body),
             Err(e) => Err(e),
         };
+    let pending_res = pending_res.and_then(|p| {
+        if p.suction {
+            check_suction_tool_io_ready(supervisor)?;
+        }
+        Ok(p)
+    });
     match pending_res {
         Ok(mut pending) => {
             let has_mv_ref = pending.request.measurement_ref.is_some();

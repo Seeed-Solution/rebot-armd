@@ -152,6 +152,10 @@ pub struct GraspSetup {
     /// with `task`. Changed only as a whole through the setup (`/api/v1/grasp/setup`, the
     /// setup file); request and task `overrides` cannot contain it.
     pub tasks: BTreeMap<String, GraspTask>,
+    /// Suction end-effector parameters (single source of truth for suction grasp/place; hot-updatable
+    /// via `/api/v1/grasp/setup` without changing `tool.json` or `v1:` digest).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suction: Option<Box<super::suction::SuctionGraspSpec>>,
 }
 
 
@@ -285,6 +289,7 @@ impl Default for GraspSetup {
             width_sources: vec![WidthSource::Mask, WidthSource::Depth],
             width_record: Vec::new(),
             tasks: BTreeMap::new(),
+            suction: None,
         }
     }
 }
@@ -302,8 +307,17 @@ impl GraspSetup {
         let check = |ok: bool, msg: &str| if ok { Ok(()) } else { Err(msg.to_string()) };
         check((0.0..=20.0).contains(&self.max_tool_tilt_deg), "max_tool_tilt_deg must be in [0, 20]")?;
         check((-0.5..=0.5).contains(&self.table_z_m), "table_z_m must be in [-0.5, 0.5] m")?;
-        // >= TABLE_CLEARANCE_M: the jaw tips (TCP) at the grasp height are within the clearance rule
-        check(self.grasp_height_m >= TABLE_CLEARANCE_M && self.grasp_height_m <= 0.2, "grasp_height_m must be in [0.005, 0.2] m")?;
+        // >= TABLE_CLEARANCE_M for rigid jaws; suction allows down to 0.0 m (thin sheets/PCBs)
+        // because compliant bellows compress onto the top surface under rigid/lip floor splitting.
+        let min_grasp_h = if self.suction.is_some() { 0.0 } else { TABLE_CLEARANCE_M };
+        check(
+            self.grasp_height_m >= min_grasp_h && self.grasp_height_m <= 0.2,
+            if self.suction.is_some() {
+                "grasp_height_m must be in [0.0, 0.2] m for suction"
+            } else {
+                "grasp_height_m must be in [0.005, 0.2] m"
+            },
+        )?;
         check(self.approach_height_m >= self.grasp_height_m + 0.02 && self.approach_height_m <= 0.4,
             "approach_height_m must be at least grasp_height_m + 0.02 and at most 0.4 m")?;
         check(self.lift_height_m >= self.grasp_height_m + 0.02 && self.lift_height_m <= 0.4,
@@ -366,7 +380,15 @@ impl GraspSetup {
                 base.apply_fields(&task.overrides).and_then(|s| s.validate()).map_err(|e| format!("grasp task {name}: {e}"))?;
             }
         }
+        if let Some(suction) = &self.suction {
+            suction.validate()?;
+        }
         Ok(())
+    }
+
+    /// Effective suction parameters (`self.suction` if configured, else defaults).
+    pub fn suction_spec(&self) -> super::suction::SuctionGraspSpec {
+        self.suction.as_deref().cloned().unwrap_or_default()
     }
 
     /// This setup with an empty task registry.
@@ -444,7 +466,7 @@ impl GraspSetup {
 }
 
 /// Setup fields left out of the JSON while unset (`null` in a patch unsets them).
-const OPTIONAL_FIELDS: [&str; 2] = ["cx_px", "cy_px"];
+const OPTIONAL_FIELDS: [&str; 3] = ["cx_px", "cy_px", "suction"];
 
 /// Setup file path: `ARMD_GRASP_SETUP` or [`DEFAULT_SETUP_PATH`].
 pub fn setup_path_from_env() -> PathBuf {

@@ -124,6 +124,16 @@ fn parse_place_with(
     })
 }
 
+/// Suction-specific placement parameters carried from `prepare` through `plan` and `phases`.
+#[derive(Debug, Clone)]
+pub struct SuctionPlaceContext {
+    pub spec: crate::grasp::SuctionGraspSpec,
+    /// Rigid-only table clearance enforced strictly during the final vertical `descend`.
+    pub rigid_table_clearance: Option<(Vec<Vec3>, f64)>,
+    pub physical_contact_end_m: Option<[f64; 3]>,
+    pub contact_stop_nm: f64,
+}
+
 /// A request checked under the lock, ready to be planned outside it.
 pub struct PendingPlace {
     pub input: PlanInput,
@@ -132,6 +142,7 @@ pub struct PendingPlace {
     pub held_spill_safe: bool,
     pub spill_max_tilt_deg: f64,
     pub table_clearance: Option<(Vec<Vec3>, f64)>,
+    pub suction: Option<SuctionPlaceContext>,
 }
 
 /// A place whose phases were found feasible from the start state.
@@ -145,6 +156,7 @@ pub struct PlannedPlace {
     pub durations: [f64; 4],
     pub orientation_levelled: bool,
     pub table_clearance: Option<(Vec<Vec3>, f64)>,
+    pub suction: Option<SuctionPlaceContext>,
 }
 
 /// Prepare a `place` action from a published [`ActionSnapshot`] (0 `SupervisorLock` on
@@ -163,13 +175,18 @@ pub fn prepare_from_snapshot(
         )
         .into());
     }
+    let is_suction = snap.env.config.active_tool.kind == "suction";
     if !snap.env.config.has_cartesian_with_gripper() || snap.env.config.kinematics.is_none() {
-        return Err(MotionError::Unsupported("Place needs an arm with kinematics and a gripper policy".into()).into());
+        return Err(MotionError::Unsupported("Place needs an arm with kinematics and a gripper policy (or suction tool)".into()).into());
     }
-    let Some(policy) = snap.env.config.gripper_policy.as_ref() else {
-        return Err(MotionError::Unsupported("Place needs a gripper policy".into()).into());
+    let open_rad = if is_suction {
+        0.0
+    } else {
+        let Some(policy) = snap.env.config.gripper_policy.as_ref() else {
+            return Err(MotionError::Unsupported("Place needs a gripper policy".into()).into());
+        };
+        policy.open_rad
     };
-    let open_rad = policy.open_rad;
     let request = parse_place_with(&snap.env.config, &snap.env.poses, body)?;
     if epoch != snap.owner.authority.epoch {
         return Err(crate::safety::SafetyError::EpochMismatch {
@@ -180,19 +197,21 @@ pub fn prepare_from_snapshot(
     }
     let input = snap.plan_input_in(GoalFrame::Tcp)?;
     let held_spill_safe = snap.owner.held.as_ref().is_some_and(|h| h.spill_safe);
-    let spill_max_tilt_deg = snap.env.grasp_setup.as_ref().map_or(8.0, |s| s.spill_max_tilt_deg);
-    let table_clearance = match (snap.env.workspace_policy.as_ref(), snap.env.grasp_setup.as_ref()) {
-        (Some(w), gs) => {
-            let rec = gs
+    let gs = snap.env.grasp_setup.as_ref();
+    let spill_max_tilt_deg = gs.map_or(8.0, |s| s.spill_max_tilt_deg);
+    let contact_end_m = snap.env.config.effective_physical_contact_end_m();
+    let base_table_clearance = match (snap.env.workspace_policy.as_ref(), gs) {
+        (Some(w), gs_opt) => {
+            let rec = gs_opt
                 .map(|s| crate::grasp::CamModel::assumed(&snap.env.config.arm_model, s, &snap.env.config.camera_mount).rec)
                 .unwrap_or_else(|| crate::kinematics::rpy_to_r(0.0, 0.0, f64::from(snap.env.config.camera_mount.rot_deg).to_radians()));
             let pts = crate::grasp::envelope_with_contact(
                 Some(w),
                 &snap.env.config.camera_mount,
                 &rec,
-                snap.env.config.effective_physical_contact_end_m(),
+                contact_end_m,
             );
-            let bound = gs
+            let bound = gs_opt
                 .map(|s| s.table_z_m + crate::grasp::TABLE_CLEARANCE_M)
                 .unwrap_or_else(|| f64::from(w.floor_z_m));
             Some((pts, bound))
@@ -203,13 +222,50 @@ pub fn prepare_from_snapshot(
                 None,
                 &snap.env.config.camera_mount,
                 &rec,
-                snap.env.config.effective_physical_contact_end_m(),
+                contact_end_m,
             );
             Some((pts, s.table_z_m + crate::grasp::TABLE_CLEARANCE_M))
         }
         (None, None) => None,
     };
-    Ok(PendingPlace { input, request, open_rad, held_spill_safe, spill_max_tilt_deg, table_clearance })
+    let (table_clearance, suction) = if is_suction {
+        let spec = gs.map_or_else(crate::grasp::SuctionGraspSpec::default, |s| s.suction_spec());
+        let full_tc = base_table_clearance.as_ref().map(|(pts, bound)| {
+            (
+                crate::grasp::suction_full_envelope(pts, &input.tcp_offset, &spec),
+                *bound,
+            )
+        });
+        let rigid_tc = base_table_clearance.as_ref().map(|(pts, bound)| {
+            (
+                crate::grasp::suction_rigid_envelope(pts, &input.tcp_offset, &spec),
+                *bound,
+            )
+        });
+        let contact_stop_nm = gs
+            .and_then(|s| s.descend_contact_stop_nm)
+            .unwrap_or(spec.contact_stop_nm);
+        (
+            full_tc,
+            Some(SuctionPlaceContext {
+                spec,
+                rigid_table_clearance: rigid_tc,
+                physical_contact_end_m: contact_end_m,
+                contact_stop_nm,
+            }),
+        )
+    } else {
+        (base_table_clearance, None)
+    };
+    Ok(PendingPlace {
+        input,
+        request,
+        open_rad,
+        held_spill_safe,
+        spill_max_tilt_deg,
+        table_clearance,
+        suction,
+    })
 }
 
 /// Height the lift phase goes to from `z`.
@@ -219,7 +275,7 @@ fn above(req: &PlaceRequest) -> Vec3 { [req.target[0], req.target[1], req.target
 
 /// Outside the lock: plan lift → approach → descend → retreat chained from the start state.
 pub fn plan(pending: PendingPlace) -> Result<PlannedPlace, ArmError> {
-    let PendingPlace { input, request, open_rad, held_spill_safe, spill_max_tilt_deg, table_clearance } = pending;
+    let PendingPlace { input, request, open_rad, held_spill_safe, spill_max_tilt_deg, table_clearance, suction } = pending;
     let speed = request.speed();
     let start = motion::start_pose(&input);
     let mut r_place = request.orientation.unwrap_or(start.r);
@@ -249,8 +305,8 @@ pub fn plan(pending: PendingPlace) -> Result<PlannedPlace, ArmError> {
         cur.q0 = std::array::from_fn(|i| f64::from(last[i]));
         Ok(path)
     };
-    let check_table = |q: &[[f32; 7]]| -> Result<(), ArmError> {
-        if let Some((points, bound)) = table_clearance.as_ref() {
+    let check_table_with = |tc: Option<&(Vec<Vec3>, f64)>, q: &[[f32; 7]]| -> Result<(), ArmError> {
+        if let Some((points, bound)) = tc {
             crate::backlash::check_table_clear(&input.arm, points, *bound, q.iter().map(|q| q.as_slice()))
                 .map_err(|v| ArmError::from(v.into_motion_error()))?;
         }
@@ -259,34 +315,83 @@ pub fn plan(pending: PendingPlace) -> Result<PlannedPlace, ArmError> {
     let z = lift_z(start.p[2], &request);
     let lift = if z - start.p[2] > LIFT_EPS_M {
         let lift_path = step(&mut cur, Pose::new(start.r, [start.p[0], start.p[1], z]), false)?;
-        check_table(&lift_path.q)?;
+        check_table_with(table_clearance.as_ref(), &lift_path.q)?;
         lift_path.duration
     } else {
         0.0
     };
     let approach_path = step(&mut cur, Pose::new(r_place, above(&request)), request.yaw_outward)?;
-    check_table(&approach_path.q)?;
+    check_table_with(table_clearance.as_ref(), &approach_path.q)?;
     let approach = approach_path.duration;
     let r_descend = if yaw_free && request.orientation.is_none() { motion::start_pose(&cur).r } else { r_place };
-    let descend_path = step(&mut cur, Pose::new(r_descend, request.target), request.yaw_outward)?;
-    check_table(&descend_path.q)?;
+    let descend_path = if let Some(ref sc) = suction {
+        let mut descend_in = cur.clone();
+        let compliant = crate::grasp::suction_compliant_descent(
+            descend_in.tcp_offset,
+            sc.physical_contact_end_m,
+            &sc.spec,
+        );
+        let ws_lip = if let Some(ref ws) = descend_in.ws {
+            let (ws_rigid, ws_lip) = crate::grasp::split_workspace_for_suction_descend(
+                ws,
+                descend_in.tcp_offset,
+                &compliant,
+            );
+            descend_in.ws = Some(ws_rigid);
+            Some(ws_lip)
+        } else {
+            None
+        };
+        let path = motion::plan_cartesian_opts(
+            &descend_in,
+            Pose::new(r_descend, request.target),
+            speed,
+            motion::PathOpts { yaw_free, yaw_outward: request.yaw_outward },
+        )?;
+        if let Some(ref lip) = ws_lip {
+            crate::grasp::check_suction_lip_workspace(&descend_in, lip, &path)?;
+        }
+        let last = path.last();
+        cur.q0 = std::array::from_fn(|i| f64::from(last[i]));
+        check_table_with(sc.rigid_table_clearance.as_ref(), &path.q)?;
+        path
+    } else {
+        let path = step(&mut cur, Pose::new(r_descend, request.target), request.yaw_outward)?;
+        check_table_with(table_clearance.as_ref(), &path.q)?;
+        path
+    };
     let descend = descend_path.duration;
-    if request.release { cur.j7 = open_rad; }
+    if request.release && suction.is_none() { cur.j7 = open_rad; }
     // as the runtime phase: straight up by approach_m from where descend ended, same orientation
     let retreat = if request.retreat {
         let p = motion::start_pose(&cur).p;
         let goal = motion::resolve_goal(&cur, &GoalSpec::Absolute { p: [p[0], p[1], p[2] + request.approach_m], r: None });
         let retreat_path = step(&mut cur, goal, false)?;
-        check_table(&retreat_path.q)?;
+        check_table_with(table_clearance.as_ref(), &retreat_path.q)?;
         retreat_path.duration
     } else { 0.0 };
-    Ok(PlannedPlace { input, request, r_place, durations: [lift, approach, descend, retreat], orientation_levelled, table_clearance })
+    Ok(PlannedPlace {
+        input,
+        request,
+        r_place,
+        durations: [lift, approach, descend, retreat],
+        orientation_levelled,
+        table_clearance,
+        suction,
+    })
 }
 
-/// Rough total duration for the ack (paths + 0.5 s settle each, gripper open 2 s).
+/// Rough total duration for the ack (paths + 0.5 s settle each, gripper open 2 s or suction vent).
 pub fn expected_duration(planned: &PlannedPlace) -> f64 {
     let moves: f64 = planned.durations.iter().filter(|d| **d > 0.0).map(|d| d + 0.5).sum();
-    moves + if planned.request.release { 2.0 } else { 0.0 }
+    let release_s = if !planned.request.release {
+        0.0
+    } else if let Some(ref sc) = planned.suction {
+        f64::from(sc.spec.vent_ms) / 1000.0 + 0.2
+    } else {
+        2.0
+    };
+    moves + release_s
 }
 
 /// Build the A7 [`BeginMacroSpec`] for a planned `place` macro (shared by Legacy and RT Executor).
@@ -328,6 +433,9 @@ pub fn begin_with_stamp(
     supervisor: &Arc<ArmSupervisor>,
     planned: PlannedPlace,
 ) -> Result<(u64, f64), ArmError> {
+    if planned.suction.is_some() {
+        crate::grasp::check_suction_tool_io_ready(supervisor)?;
+    }
     use crate::rt_core::requests::actions::{
         install_begin_macro, ActionStamp, OwnerCheckCtx, DEFAULT_ACTION_DEADLINE,
     };
@@ -382,6 +490,9 @@ pub async fn start(supervisor: &Arc<ArmSupervisor>, stamp: crate::supervisor::Ad
     )
     .await?;
     let pending = prepare_from_snapshot(&snap, body, stamp.estop_epoch)?;
+    if pending.suction.is_some() {
+        crate::grasp::check_suction_tool_io_ready(supervisor)?;
+    }
     let planned = tokio::task::spawn_blocking(move || plan(pending)).await
         .map_err(|e| ArmError::Internal(format!("planner task failed: {e}")))??;
     let mut inner = supervisor.inner().write().await;
@@ -436,6 +547,9 @@ async fn begin_executor_inner(
     wire_tracker: Option<Arc<crate::rt_core::reply_router::WsWireAckTracker>>,
 ) -> Result<((u64, f64), crate::rt_core::reply_router::AckCommitGuard), ArmError> {
     use crate::rt_core::requests::actions::{ActionStamp, DEFAULT_ACTION_DEADLINE};
+    if planned.suction.is_some() {
+        crate::grasp::check_suction_tool_io_ready(supervisor)?;
+    }
     let handle = supervisor.executor_handle().ok_or_else(|| ArmError::Rejected {
         status: 503,
         code: "EXECUTOR_UNAVAILABLE".into(),
@@ -551,19 +665,87 @@ async fn phases(ctx: &MacroCtx, planned: &PlannedPlace) -> Result<(), Stop> {
 
     ctx.phase("descend", 0.55).await?;
     let r_descend = if yaw_free && req.orientation.is_none() { None } else { Some(planned.r_place) };
-    // same-side approach (`place_final`, src/backlash.rs): the descent ends at the pre-target, the
-    // short segment (phase final_approach) reaches the target, never rising to it from below
-    let final_approach = crate::macro_action::FinalApproach {
-        use_: "place_final",
-        request: req.approach,
-        rules: crate::backlash::DescentRules {
-            table: planned.table_clearance.clone(),
-            ..crate::backlash::DescentRules::tcp_at(planned.input.tcp_offset)
-        },
-    };
-    ctx.move_arm_with_in(GoalFrame::Tcp, "descend", outward(GoalSpec::AbsoluteEx { p: req.target, r: r_descend, auto_yaw: yaw_free }), speed, Some(final_approach)).await?;
+    if let Some(ref sc) = planned.suction {
+        // Suction final vertical descent: rigid-only envelope + compliant-lip overtravel floor
+        // allowance + 50 Hz J2/J3 ContactGuard so thin workpieces reach the table without
+        // WORKSPACE_VIOLATION while rigid hardware stays strictly above floor_z_m / table+5mm.
+        let final_approach = crate::macro_action::FinalApproach {
+            use_: "place_final",
+            request: req.approach,
+            rules: crate::backlash::DescentRules {
+                table: sc.rigid_table_clearance.clone(),
+                ..crate::backlash::DescentRules::tcp_at(planned.input.tcp_offset)
+            },
+        };
+        let lim = sc.contact_stop_nm as f32;
+        let mut max_residual_nm = [0.0; crate::rt_core::mailbox::MAX_DOF];
+        max_residual_nm[1] = lim;
+        max_residual_nm[2] = lim;
+        let guard = crate::macro_action::ContactGuard {
+            max_residual_nm,
+            stop_code: None,
+        };
+        let compliant = crate::grasp::suction_compliant_descent(
+            planned.input.tcp_offset,
+            sc.physical_contact_end_m,
+            &sc.spec,
+        );
+        ctx.move_arm_staged_in_with_table_guarded_compliant(
+            GoalFrame::Tcp,
+            "descend",
+            outward(GoalSpec::AbsoluteEx { p: req.target, r: r_descend, auto_yaw: yaw_free }),
+            speed,
+            Some(final_approach),
+            sc.rigid_table_clearance.clone(),
+            Some(guard),
+            Some(compliant),
+        )
+        .await
+        .map_err(|(s, _)| s)?;
+    } else {
+        // same-side approach (`place_final`, src/backlash.rs): the descent ends at the pre-target, the
+        // short segment (phase final_approach) reaches the target, never rising to it from below
+        let final_approach = crate::macro_action::FinalApproach {
+            use_: "place_final",
+            request: req.approach,
+            rules: crate::backlash::DescentRules {
+                table: planned.table_clearance.clone(),
+                ..crate::backlash::DescentRules::tcp_at(planned.input.tcp_offset)
+            },
+        };
+        ctx.move_arm_with_in(GoalFrame::Tcp, "descend", outward(GoalSpec::AbsoluteEx { p: req.target, r: r_descend, auto_yaw: yaw_free }), speed, Some(final_approach)).await?;
+    }
 
-    if req.release { ctx.gripper_phase("open", 0.75, GripperCommand::Open).await?; }
+    if req.release {
+        if let Some(ref sc) = planned.suction {
+            ctx.phase("release", 0.75).await?;
+            let Some(rt) = ctx.sup.tool_io() else {
+                return Err(crate::macro_action::fail(
+                    "TOOL_IO_NOT_READY",
+                    "Suction tool I/O runtime is not attached",
+                ));
+            };
+            let obs = rt.observation();
+            if obs.link != "ready" {
+                return Err(crate::macro_action::fail(
+                    "TOOL_IO_NOT_READY",
+                    format!("Suction tool I/O is not ready for place release (link={})", obs.link),
+                ));
+            }
+            // Wait the full physical vent_ms BEFORE retreating; NEVER follow release with emergency_cut!
+            rt.release_all_and_wait_vent(sc.spec.vent_ms)
+            .await
+            .map_err(|e| {
+                crate::macro_action::fail(
+                    "TOOL_IO_ERROR",
+                    format!("Suction release/vent failed: {e}"),
+                )
+            })?;
+            ctx.check().await?;
+        } else {
+            ctx.gripper_phase("open", 0.75, GripperCommand::Open).await?;
+        }
+    }
 
     if req.retreat {
         ctx.phase("retreat", 0.85).await?;
