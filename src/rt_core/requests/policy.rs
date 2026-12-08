@@ -881,6 +881,8 @@ fn install_begin_policy_body(
     run.step_stats = crate::policy_runtime::PolicyStepStats::default();
     run.step_stats.set_period_us(spec.period_us);
     run.step_stats.set_residual_enabled(spec.residual_enabled);
+    let initial_stats = run.step_stats.report();
+    this.set_action_policy_stats(action_id, initial_stats);
     run.deadline = spec.deadline;
     run.authorization.bind_action(action_id);
     run.max_vision_age_ms = spec.max_vision_age_ms;

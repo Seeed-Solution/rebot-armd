@@ -1228,7 +1228,7 @@ impl SupervisorInner {
         self.set_action_policy_stats(action_id, stats);
     }
 
-    pub(in crate::supervisor) fn set_action_policy_stats(&mut self, action_id: u64, stats: crate::motion::PolicyStats) {
+    pub(crate) fn set_action_policy_stats(&mut self, action_id: u64, stats: crate::motion::PolicyStats) {
         if let Some(a) = self.last_action.as_mut().filter(|a| a.id == action_id) {
             a.policy_stats = Some(stats);
         }
@@ -1404,11 +1404,7 @@ impl SupervisorInner {
         let action_id = run.action_id;
         if self.rt_executor_owned {
             let (final_steps, fallback_stats) = (run.steps, run.step_stats.report());
-            // Only write `policy_stats` when explicitly supplied (e.g. `EndPolicy::{Finish, Fail}`);
-            // leave `None` on RT-initiated termination so `StateHub` attaches the frozen runner stats.
-            if let Some(stats) = final_stats {
-                self.set_action_policy_stats(action_id, stats);
-            }
+            self.set_action_policy_stats(action_id, final_stats.unwrap_or(fallback_stats));
             self.teardown_rt_policy_run(run, stop_reason, true, Instant::now());
             self.finish_action(
                 action_id,

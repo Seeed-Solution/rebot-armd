@@ -1861,24 +1861,16 @@ impl StateHub {
         if entries.is_empty() {
             return;
         }
-        if let Some(a) = obs
-            .action
-            .as_mut()
-            .filter(|a| a.kind.as_str() == "policy" && a.policy_stats.is_none())
-        {
-            if let Some(e) = entries.iter().find(|e| e.action_id == a.id) {
-                a.policy_stats = Some(e.stats);
+        let overlay = |slot: &mut Option<crate::motion::ActionStatus>| {
+            let Some(a) = slot.as_mut().filter(|a| a.kind.as_str() == "policy") else { return; };
+            let Some(e) = entries.iter().find(|e| e.action_id == a.id) else { return; };
+            if a.policy_stats.is_none_or(|ps| e.stats.steps > ps.steps || (e.stats.steps == ps.steps && (e.stats.skipped > ps.skipped || (ps.infer_us.max == 0 && e.stats.infer_us.max > 0)))) {
+                let res = e.stats.residual_enabled || a.policy_stats.is_some_and(|p| p.residual_enabled);
+                a.policy_stats = Some(crate::motion::PolicyStats { residual_enabled: res, ..e.stats });
             }
-        }
-        if let Some(a) = obs
-            .previous_action
-            .as_mut()
-            .filter(|a| a.kind.as_str() == "policy" && a.policy_stats.is_none())
-        {
-            if let Some(e) = entries.iter().find(|e| e.action_id == a.id) {
-                a.policy_stats = Some(e.stats);
-            }
-        }
+        };
+        overlay(&mut obs.action);
+        overlay(&mut obs.previous_action);
         if let Some(p) = obs.policy.as_mut() {
             if let Some(e) = entries.iter().find(|e| e.action_id == p.action_id) {
                 if e.is_shadow || p.mode == "shadow" {

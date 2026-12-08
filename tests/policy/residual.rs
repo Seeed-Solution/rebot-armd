@@ -897,6 +897,58 @@ async fn residual_telemetry_active_terminal_and_omitted_when_false() {
     assert!(obs_base_after["policy"].get("residual_enabled").is_none(), "{obs_base_after}");
 }
 
+#[tokio::test]
+async fn residual_vision_lease_loss_before_first_frame_carries_residual_enabled_in_policy_stats() {
+    let cfg = make_6dof_config();
+    // 6 proprio + 6 detector vision features = 12 input dims
+    let base_rmlp = encode_rmlp_bytes(&[const_layer(12, 6, vec![0.01; 6])]).unwrap();
+    let res_rmlp = encode_rmlp_bytes(&[const_layer(12, 6, vec![0.005; 6])]).unwrap();
+    let mut manifest = valid_residual_manifest("model.rmlp", "res.rmlp", json!(1.0), json!(0.05), false);
+    manifest["vision"] = json!({
+        "source": "detector",
+        "layout": "top1_box_norm_v1",
+        "max_staleness_ms": 500,
+        "on_stale": "hold",
+        "on_target_lost": "hold"
+    });
+
+    let sandbox_dir = tempdir().unwrap();
+    let pack_dir = sandbox_dir.path().join("policies").join("vis_res_early");
+    fs::create_dir_all(&pack_dir).unwrap();
+    write_residual_pack(&pack_dir, "model.rmlp", &base_rmlp, "res.rmlp", &res_rmlp, &manifest);
+
+    let sup = Arc::new(ArmSupervisor::new(cfg));
+    let _exec = sup.start_executor(ExecutorConfig::for_tests(Duration::from_millis(10))).await.expect("start executor");
+    let sandbox = Arc::new(SandboxState::new(sandbox_dir.path().to_path_buf()));
+    let addr = start_ws_server(sup, sandbox, OperatorAuth::disabled()).await;
+    let (mut ws1, _) = connect_async(format!("ws://{addr}/api/v1/ws")).await.unwrap();
+    let (mut ws2, _) = connect_async(format!("ws://{addr}/api/v1/ws")).await.unwrap();
+    let (gen1, ep1) = ws_acquire_lease(&mut ws1, "m1-owner").await;
+
+    let start = ws_send_cmd(&mut ws1, 2, "m1-owner", gen1, ep1, "/api/v1/action/policy/start",
+        json!({"policy_id": "vis_res_early", "mode": "shadow", "fps": 25.0, "max_seconds": 5.0})).await;
+    assert_eq!(start["type"], "command_ack", "{start}");
+    let aid = start["action_id"].as_u64().unwrap();
+
+    // Wait briefly so runner is spinning in vision Hold (0 frames -> 0 steps), then preempt lease.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let _ = ws_acquire_lease(&mut ws2, "m1-thief").await;
+
+    let term = ws_next_matching(&mut ws1, |v| v["action"]["id"] == aid && v["action"]["state"] != "running").await;
+    let ps = &term["action"]["policy_stats"];
+    assert_eq!(ps["residual_enabled"], true, "terminal policy_stats before step 1 must carry residual_enabled=true: {term}");
+    assert_eq!(ps["steps"], 0, "expected 0 steps before first vision frame: {ps}");
+    assert_eq!(ps["period_us"], 40_000, "{ps}");
+    assert_eq!(term["policy"]["residual_enabled"], true, "{term}");
+
+    let client = reqwest::Client::new();
+    let obs: Value = client.get(format!("http://{addr}/api/v1/observation")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(obs["policy"]["active"], false, "{obs}");
+    assert_eq!(obs["policy"]["residual_enabled"], true, "{obs}");
+    let stats_slot = if obs["action"]["id"] == aid { &obs["action"]["policy_stats"] } else { &obs["previous_action"]["policy_stats"] };
+    assert_eq!(stats_slot["residual_enabled"], true, "observation policy_stats must carry residual_enabled=true: {obs}");
+}
+
 /// Deterministic generator for `tests/fixtures/policy_residual_golden.json` (mirrored by RDP-2C).
 ///
 /// Regenerate with:
