@@ -550,3 +550,157 @@ async fn holding_drop_preserves_force_token_across_connect_failure() {
     adapter.shutdown().await;
     server.abort();
 }
+
+#[tokio::test]
+async fn link_loss_while_holding_preserves_actuation_never_sends_http_stop_and_resumes_keepalive() {
+    use crate::tool_io::{ArmSafetyView, ToolIoRuntime, ToolIoSafetyConfig};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let http_stop_count = Arc::new(AtomicUsize::new(0));
+    let reconnect_pings = Arc::new(AtomicUsize::new(0));
+    let drop_session1 = Arc::new(tokio::sync::Notify::new());
+    let allow_reconnect = Arc::new(tokio::sync::Notify::new());
+
+    let http_stop_srv = http_stop_count.clone();
+    let reconnect_pings_srv = reconnect_pings.clone();
+    let drop_session1_srv = drop_session1.clone();
+    let allow_reconnect_srv = allow_reconnect.clone();
+
+    let server = tokio::spawn(async move {
+        // Session 1: accept WS, handle pick -> pump [1, 1], then abruptly drop socket on cue.
+        let (s1, _) = listener.accept().await.unwrap();
+        let mut ws1 = tokio_tungstenite::accept_async(s1).await.unwrap();
+        ws1.send(TungMessage::Text(r#"{"ev":"welcome","role":"control"}"#.into()))
+            .await
+            .unwrap();
+        ws1.send(TungMessage::Text(state_json([0, 0], [0, 0], false, None).into()))
+            .await
+            .unwrap();
+        while let Some(Ok(TungMessage::Text(txt))) = ws1.next().await {
+            let v: serde_json::Value = serde_json::from_str(txt.as_str()).unwrap();
+            let id = v["id"].as_u64().unwrap();
+            if v["cmd"] == "pick" {
+                ws1.send(TungMessage::Text(format!(r#"{{"id":{id},"ok":"pick"}}"#).into()))
+                    .await
+                    .unwrap();
+                ws1.send(TungMessage::Text(state_json([1, 1], [0, 0], false, None).into()))
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+        drop_session1_srv.notified().await;
+        drop(ws1);
+
+        // Hold off reconnect while test checks disconnected E-Stop behavior, observing any HTTP stop.
+        let gate = allow_reconnect_srv.notified();
+        tokio::pin!(gate);
+        loop {
+            tokio::select! {
+                _ = &mut gate => break,
+                accepted = listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    let mut buf = [0u8; 512];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.starts_with("POST /api/v1/stop HTTP/1.1") {
+                        http_stop_srv.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\n\r\n{\"ok\":\"stop\"}")
+                            .await;
+                    } else {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    }
+                }
+            }
+        }
+
+        // Session 2: accept reconnect, report pump still ON, count resumed keepalive pings.
+        let (s2, _) = listener.accept().await.unwrap();
+        let mut ws2 = tokio_tungstenite::accept_async(s2).await.unwrap();
+        ws2.send(TungMessage::Text(r#"{"ev":"welcome","role":"control"}"#.into()))
+            .await
+            .unwrap();
+        ws2.send(TungMessage::Text(state_json([1, 1], [0, 0], false, None).into()))
+            .await
+            .unwrap();
+        while let Some(Ok(TungMessage::Text(txt))) = ws2.next().await {
+            let v: serde_json::Value = serde_json::from_str(txt.as_str()).unwrap();
+            let id = v["id"].as_u64().unwrap();
+            if v["cmd"] == "ping" {
+                reconnect_pings_srv.fetch_add(1, Ordering::SeqCst);
+                let _ = ws2
+                    .send(TungMessage::Text(format!(r#"{{"id":{id},"ok":"ping","up":3000}}"#).into()))
+                    .await;
+            }
+        }
+    });
+
+    let mut cfg = ElectronicSuckerConfig::from_url(&format!("ws://{addr}/ws")).unwrap();
+    cfg.keepalive_interval = Duration::from_millis(50);
+    cfg.reconnect_initial = Duration::from_millis(40);
+    cfg.reconnect_max = Duration::from_millis(60);
+    let adapter = Arc::new(ElectronicSuckerWsAdapter::spawn(cfg));
+    let rt = ToolIoRuntime::new(adapter.clone(), ToolIoSafetyConfig::default());
+    let mut rx = adapter.state_watch();
+
+    tokio::time::timeout(Duration::from_secs(2), rx.wait_for(|s| s.link == EndEffectorLinkState::Ready))
+        .await
+        .unwrap()
+        .unwrap();
+    rt.engage(EndEffectorZone::All, Some(0)).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), rx.wait_for(|s| s.actuating_mask == 0b11))
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Trigger abrupt link drop now that holding state is observed.
+    drop_session1.notify_one();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        rx.wait_for(|s| s.link == EndEffectorLinkState::Disconnected),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // Link loss MUST preserve commanded actuation as unknown/holding (NOT idle).
+    let dropped_st = adapter.state();
+    assert_eq!(dropped_st.actuating_mask, 0b11, "disconnect must preserve actuating_mask");
+    assert!(dropped_st.is_holding_output(), "disconnect must remain holding, not idle");
+
+    // E-Stop while disconnected MUST enter BoundedRetention, NOT latch Released or fire HTTP stop!
+    let estop_view = ArmSafetyView {
+        e_stop_latched: true,
+        is_torqued: true,
+        ..Default::default()
+    };
+    rt.step_interlock(estop_view, std::time::Instant::now()).await;
+    assert_eq!(
+        http_stop_count.load(Ordering::SeqCst),
+        0,
+        "link loss + E-Stop while holding must NEVER trigger OOB HTTP stop"
+    );
+    assert!(
+        rt.observation().retention_active,
+        "must enter BoundedRetention rather than latching Released on link drop"
+    );
+
+    // Allow reconnect -> keepalive MUST resume automatically for zones commanded ON.
+    allow_reconnect.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), rx.wait_for(|s| s.link == EndEffectorLinkState::Ready))
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert!(
+        reconnect_pings.load(Ordering::SeqCst) >= 1,
+        "keepalive must resume on reconnect while holding"
+    );
+
+    rt.shutdown().await;
+    server.abort();
+}

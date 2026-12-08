@@ -576,8 +576,13 @@ Ordered from no motion to full use. Keep a hand on the arm and the power cut-off
   frozen at its current position during Home and Park (avoiding twisting air tubing or brackets).
 - **Bounded retention on E-Stop / Fault / SAFE-HOLD**: With suction actively holding a payload,
   E-Stop, Fault, and SAFE-HOLD retain vacuum for at most 30 seconds (`DEFAULT_ESTOP_RETENTION`)
-  rather than immediately dropping a suspended payload mid-air; when idle, safety stops cut
-  output immediately. Expiry vents all zones.
+  rather than immediately dropping a suspended payload mid-air; when idle and connected, safety
+  stops cut output immediately. Expiry vents remaining holding zones.
+- **Link-loss holding semantics**: A WebSocket disconnect to the external controller preserves the
+  last commanded actuation mask as unknown/holding rather than clearing it to idle. The safety
+  interlock never latches `Released` or sends an out-of-band HTTP `/api/v1/stop` solely because
+  the link dropped; on reconnect, watchdog keepalive resumes automatically for zones that were
+  commanded ON unless a release was explicitly commanded.
 - **Lease-loss park & rest-verified release**: Lease loss retains vacuum while watchdog park is
   moving (at most 60 seconds, `DEFAULT_PARK_RETENTION_MAX`). Protective disarm away from rest
   enters bounded retention. Automatic release after disarm requires fresh live joint positions

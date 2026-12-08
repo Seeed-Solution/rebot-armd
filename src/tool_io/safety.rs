@@ -151,9 +151,22 @@ enum SafetyMode {
     Released,
 }
 
+const ALL_ZONES_MASK: u32 = 0b11;
+
+fn zone_mask(zone: EndEffectorZone) -> u32 {
+    match zone {
+        EndEffectorZone::All => ALL_ZONES_MASK,
+        EndEffectorZone::Zone(z) if (1..=32).contains(&z) => 1u32 << (z - 1),
+        EndEffectorZone::Zone(_) => 0,
+    }
+}
+
 #[derive(Debug)]
 struct SafetyInner {
     mode: SafetyMode,
+    /// Zones commanded ON and not explicitly released; preserved across link drops as
+    /// unknown/holding so disconnects never collapse into idle or latch Released.
+    commanded_mask: u32,
     idle_estop_cut_sent: bool,
     /// Tracks previous `view.is_torqued` to detect the `true -> false` falling edge when an
     /// operator clicks Unload / Park while keeping the browser tab (and lease) open.
@@ -164,6 +177,7 @@ impl Default for SafetyInner {
     fn default() -> Self {
         Self {
             mode: SafetyMode::Normal,
+            commanded_mask: 0,
             idle_estop_cut_sent: false,
             was_torqued: false,
         }
@@ -362,13 +376,19 @@ impl ToolIoRuntime {
         zone: EndEffectorZone,
         hold_ms: Option<u32>,
     ) -> Result<(), EndEffectorError> {
+        let mask = zone_mask(zone);
         {
             let mut guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
             guard.mode = SafetyMode::Normal;
             guard.idle_estop_cut_sent = false;
         }
         self.ee.set_keepalive_enabled(true);
-        self.ee.engage(zone, hold_ms).await
+        let res = self.ee.engage(zone, hold_ms).await;
+        if res.is_ok() {
+            let mut guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
+            guard.commanded_mask |= mask;
+        }
+        res
     }
 
     /// Standard release (vent pulse). Does NOT follow with `emergency_cut`.
@@ -378,8 +398,7 @@ impl ToolIoRuntime {
         vent_ms: Option<u32>,
     ) -> Result<(), EndEffectorError> {
         let _command = self.commands.lock().await;
-        let ms = vent_ms.unwrap_or(self.cfg.vent_ms).max(1);
-        self.ee.release(zone, Some(ms)).await
+        self.release_locked(zone, vent_ms).await
     }
 
     /// Admission-guarded standard release: rechecks epoch and lease generation after locking.
@@ -393,11 +412,23 @@ impl ToolIoRuntime {
         let _command = self.commands.lock().await;
         let live = ArmSafetyView::sample_from(supervisor);
         Self::verify_leased_admission(live, admission, false)?;
-        let ms = vent_ms.unwrap_or(self.cfg.vent_ms).max(1);
-        self.ee
-            .release(zone, Some(ms))
+        self.release_locked(zone, vent_ms)
             .await
             .map_err(ToolIoCommandError::EndEffector)
+    }
+
+    async fn release_locked(
+        &self,
+        zone: EndEffectorZone,
+        vent_ms: Option<u32>,
+    ) -> Result<(), EndEffectorError> {
+        let ms = vent_ms.unwrap_or(self.cfg.vent_ms).max(1);
+        let res = self.ee.release(zone, Some(ms)).await;
+        if res.is_ok() {
+            let mut guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
+            guard.commanded_mask &= !zone_mask(zone);
+        }
+        res
     }
 
     /// Explicit operator vacuum-break override (allowed during `EStop`, `Fault`, `BoundedRetention`,
@@ -462,6 +493,7 @@ impl ToolIoRuntime {
         {
             let mut guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
             guard.mode = SafetyMode::Released;
+            guard.commanded_mask &= !zone_mask(zone);
         }
         self.ee.set_keepalive_enabled(false);
         let ms = vent_ms.unwrap_or(self.cfg.vent_ms).max(1);
@@ -511,7 +543,11 @@ impl ToolIoRuntime {
     }
 
     async fn release_all_and_wait_vent_locked(&self, vent_ms: u32) -> Result<(), EndEffectorError> {
-        self.safety.lock().unwrap_or_else(|e| e.into_inner()).mode = SafetyMode::Released;
+        {
+            let mut guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
+            guard.mode = SafetyMode::Released;
+            guard.commanded_mask = 0;
+        }
         self.ee.set_keepalive_enabled(false);
         release_and_wait_vent(self.ee.as_ref(), EndEffectorZone::All, vent_ms.max(1)).await
     }
@@ -540,6 +576,7 @@ impl ToolIoRuntime {
         {
             let mut guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
             guard.mode = SafetyMode::Released;
+            guard.commanded_mask = 0;
         }
         self.ee.set_keepalive_enabled(false);
         self.ee.emergency_cut().await
@@ -587,11 +624,16 @@ impl ToolIoRuntime {
 
     async fn apply_interlock(&self, view: ArmSafetyView, now: Instant) {
         let state = self.ee.state();
-        let holding = state.is_holding_output();
+        let link_ready = state.link == EndEffectorLinkState::Ready;
+        let commanded_holding = {
+            let guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
+            guard.commanded_mask != 0
+        };
+        let holding = state.is_holding_output() || (!link_ready && commanded_holding);
         // An acknowledged drop may still be venting. Leave its physical pulse intact,
         // including a normal release immediately followed by a safety stop.
         if !holding && state.venting_mask != 0 { return; }
-        let (action, keepalive_target) = self.evaluate_transition(view, holding, now);
+        let (action, keepalive_target) = self.evaluate_transition(view, holding, link_ready, now);
         self.ee.set_keepalive_enabled(keepalive_target);
 
         match action {
@@ -603,6 +645,10 @@ impl ToolIoRuntime {
             }
             InterlockAction::ReleaseAndWaitVent { vent_ms, reason } => {
                 info!("Tool I/O safety interlock releasing vacuum ({reason}, vent={vent_ms} ms)");
+                {
+                    let mut guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.commanded_mask = 0;
+                }
                 if let Err(e) = release_and_wait_vent(self.ee.as_ref(), EndEffectorZone::All, vent_ms).await {
                     warn!("Tool I/O safety release failed ({reason}: {e}); falling back to emergency_cut");
                     let _ = self.ee.emergency_cut().await;
@@ -615,6 +661,7 @@ impl ToolIoRuntime {
         &self,
         view: ArmSafetyView,
         holding: bool,
+        link_ready: bool,
         now: Instant,
     ) -> (InterlockAction, bool) {
         let mut guard = self.safety.lock().unwrap_or_else(|e| e.into_inner());
@@ -628,6 +675,10 @@ impl ToolIoRuntime {
                 return (InterlockAction::None, false);
             }
             if !holding {
+                // Never latch Released or fire an OOB HTTP stop solely because the link dropped.
+                if !link_ready {
+                    return (InterlockAction::None, true);
+                }
                 guard.mode = SafetyMode::Released;
                 let action = if !guard.idle_estop_cut_sent {
                     guard.idle_estop_cut_sent = true;

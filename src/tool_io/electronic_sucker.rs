@@ -415,8 +415,23 @@ enum AdapterCmd {
     },
 }
 
+fn zone_to_mask(zone: EndEffectorZone) -> u32 {
+    match zone {
+        EndEffectorZone::All => 0b11,
+        EndEffectorZone::Zone(z) if (1..=MAX_SUCKER_ZONE).contains(&z) => 1u32 << (z - 1),
+        EndEffectorZone::Zone(_) => 0,
+    }
+}
+
+enum PendingOp {
+    Engage(u32),
+    Release(u32),
+    EmergencyCut,
+}
+
 struct PendingReply {
     id: u64,
+    op: PendingOp,
     reply: oneshot::Sender<Result<(), EndEffectorError>>,
 }
 
@@ -424,6 +439,7 @@ struct PendingReply {
 pub struct ElectronicSuckerWsAdapter {
     cfg: ElectronicSuckerConfig,
     cmd_tx: mpsc::Sender<AdapterCmd>,
+    state_tx: Arc<watch::Sender<EndEffectorIoState>>,
     state_rx: watch::Receiver<EndEffectorIoState>,
     keepalive_enabled: Arc<AtomicBool>,
 }
@@ -433,17 +449,20 @@ impl ElectronicSuckerWsAdapter {
     pub fn spawn(cfg: ElectronicSuckerConfig) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel(32);
         let (state_tx, state_rx) = watch::channel(EndEffectorIoState::disconnected("suction"));
+        let state_tx = Arc::new(state_tx);
         let keepalive_enabled = Arc::new(AtomicBool::new(true));
 
         let task_cfg = cfg.clone();
+        let task_state_tx = state_tx.clone();
         let task_keepalive = keepalive_enabled.clone();
         tokio::spawn(async move {
-            run_adapter_loop(task_cfg, cmd_rx, state_tx, task_keepalive).await;
+            run_adapter_loop(task_cfg, cmd_rx, task_state_tx, task_keepalive).await;
         });
 
         Self {
             cfg,
             cmd_tx,
+            state_tx,
             state_rx,
             keepalive_enabled,
         }
@@ -530,7 +549,17 @@ impl EndEffectorIo for ElectronicSuckerWsAdapter {
                     warn!(
                         "Electronic-Sucker WS emergency_cut failed ({ws_err}); falling back to out-of-band HTTP POST /api/v1/stop"
                     );
-                    send_oob_http_stop(&self.cfg).await
+                    let res = send_oob_http_stop(&self.cfg).await;
+                    if res.is_ok() {
+                        self.state_tx.send_modify(|s| {
+                            s.vacuum = false;
+                            s.actuating_mask = 0;
+                            s.venting_mask = 0;
+                            s.engaged_mask = 0;
+                            s.vacuum_engaged = None;
+                        });
+                    }
+                    res
                 }
             }
         })
@@ -576,7 +605,7 @@ enum SessionExit {
 async fn run_adapter_loop(
     cfg: ElectronicSuckerConfig,
     mut cmd_rx: mpsc::Receiver<AdapterCmd>,
-    state_tx: watch::Sender<EndEffectorIoState>,
+    state_tx: Arc<watch::Sender<EndEffectorIoState>>,
     keepalive_enabled: Arc<AtomicBool>,
 ) {
     let mut next_id: u64 = 1;
@@ -876,7 +905,11 @@ where
                                         was_holding: state_tx.borrow().is_holding_output(),
                                     };
                                 }
-                                pending.push_back(PendingReply { id, reply });
+                                pending.push_back(PendingReply {
+                                    id,
+                                    op: PendingOp::Engage(zone_to_mask(zone)),
+                                    reply,
+                                });
                             }
                             Err(e) => {
                                 let _ = reply.send(Err(e));
@@ -895,7 +928,11 @@ where
                                         was_holding: state_tx.borrow().is_holding_output(),
                                     };
                                 }
-                                pending.push_back(PendingReply { id, reply });
+                                pending.push_back(PendingReply {
+                                    id,
+                                    op: PendingOp::Release(zone_to_mask(zone)),
+                                    reply,
+                                });
                             }
                             Err(e) => {
                                 let _ = reply.send(Err(e));
@@ -914,7 +951,11 @@ where
                                         was_holding: false,
                                     };
                                 }
-                                pending.push_back(PendingReply { id, reply });
+                                pending.push_back(PendingReply {
+                                    id,
+                                    op: PendingOp::EmergencyCut,
+                                    reply,
+                                });
                             }
                             Err(e) => {
                                 let _ = reply.send(Err(e));
@@ -992,7 +1033,23 @@ where
                             continue;
                         }
                         if val.get("ok").is_some() {
-                            resolve_pending(&mut pending, resp_id, Ok(()));
+                            if let Some(op) = resolve_pending(&mut pending, resp_id, Ok(())) {
+                                state_tx.send_modify(|s| match op {
+                                    PendingOp::Engage(mask) => {
+                                        s.actuating_mask |= mask;
+                                        s.vacuum = s.actuating_mask != 0;
+                                    }
+                                    PendingOp::Release(mask) => {
+                                        s.actuating_mask &= !mask;
+                                        s.vacuum = s.actuating_mask != 0;
+                                    }
+                                    PendingOp::EmergencyCut => {
+                                        s.actuating_mask = 0;
+                                        s.vacuum = false;
+                                        s.venting_mask = 0;
+                                    }
+                                });
+                            }
                         }
                     }
                     Ok(TungMessage::Ping(p)) => {
@@ -1103,21 +1160,25 @@ fn resolve_pending(
     pending: &mut VecDeque<PendingReply>,
     resp_id: Option<u64>,
     result: Result<(), EndEffectorError>,
-) {
+) -> Option<PendingOp> {
     match resp_id {
         Some(id) => {
             if let Some(pos) = pending.iter().position(|p| p.id == id) {
                 if let Some(entry) = pending.remove(pos) {
                     let _ = entry.reply.send(result);
+                    return Some(entry.op);
                 }
             }
+            None
         }
         None => {
             // Firmware omits `"id"` on `invalid_json` errors and `status` replies.
             // Fail/resolve the oldest in-flight request instead of hanging until timeout.
             if let Some(entry) = pending.pop_front() {
                 let _ = entry.reply.send(result);
+                return Some(entry.op);
             }
+            None
         }
     }
 }
@@ -1136,8 +1197,10 @@ fn update_link_state(
     state_tx.send_modify(|s| {
         s.link = link;
         if link != EndEffectorLinkState::Ready {
-            s.vacuum = false;
-            s.actuating_mask = 0;
+            // Preserve last commanded/observed actuation (`actuating_mask` / `vacuum`) as
+            // unknown/holding across link drops so safety interlocks never misclassify a
+            // disconnect as idle, latch Released, or fire an out-of-band HTTP stop.
+            s.vacuum = s.actuating_mask != 0;
             s.venting_mask = 0;
             s.engaged_mask = 0;
             s.vacuum_engaged = None;

@@ -121,10 +121,11 @@ impl EndEffectorIoState {
         }
     }
 
-    /// True when the effector is currently driving an active holding output (e.g. vacuum pump on).
+    /// True when the effector is driving (or was last commanded to drive before a link drop)
+    /// an active holding output (e.g. vacuum pump on).
     #[inline]
     pub fn is_holding_output(&self) -> bool {
-        self.actuating_mask != 0
+        self.actuating_mask != 0 || self.vacuum
     }
 }
 
