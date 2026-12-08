@@ -157,7 +157,17 @@ impl<T: Transport> Line<T> {
     /// against `budget.max_probes` and outer release RX limits without renewal.
     #[allow(dead_code)] // Dormant A1 Line API pending A2a/A2b activation.
     pub fn pump_bounded(&mut self, budget: PumpBudget, out: &mut RxSinkBuf, allow: &mut dyn FnMut() -> bool) -> Result<PumpOutcome, BoundedIoError> {
-        self.pump_bounded_inner(budget, out, allow, None)
+        self.pump_bounded_inner(budget, out, allow, None, None)
+    }
+
+    pub(super) fn pump_bounded_sliced(
+        &mut self,
+        budget: PumpBudget,
+        max_wait_slice: Duration,
+        out: &mut RxSinkBuf,
+        allow: &mut dyn FnMut() -> bool,
+    ) -> Result<PumpOutcome, BoundedIoError> {
+        self.pump_bounded_inner(budget, out, allow, None, Some(max_wait_slice))
     }
 
     pub(super) fn pump_qualification(
@@ -166,7 +176,7 @@ impl<T: Transport> Line<T> {
         out: &mut RxSinkBuf,
         allow: &mut dyn FnMut() -> bool,
     ) -> Result<PumpOutcome, BoundedIoError> {
-        self.pump_bounded_inner(budget, out, allow, self.reply_expires_at())
+        self.pump_bounded_inner(budget, out, allow, self.reply_expires_at(), None)
     }
 
     fn pump_bounded_inner(
@@ -175,6 +185,7 @@ impl<T: Transport> Line<T> {
         out: &mut RxSinkBuf,
         allow: &mut dyn FnMut() -> bool,
         observation_end: Option<Instant>,
+        wait_slice: Option<Duration>,
     ) -> Result<PumpOutcome, BoundedIoError> {
         let mut result = PumpOutcome::default();
         let Some(io) = self.release else { return Ok(result); };
@@ -231,6 +242,8 @@ impl<T: Transport> Line<T> {
                     _ if self.echo_len != 0 => wait_cutoff,
                     _ => self.wire_end_hi.min(wait_cutoff),
                 };
+                let slice_clamped = wait_slice.is_some_and(|slice| now_after + slice < wait_until);
+                let wait_until = wait_slice.map_or(wait_until, |slice| wait_until.min(now_after + slice));
                 if !allow() { result.fenced = true; break; }
                 if self.clock_now() > cutoff {
                     self.quarantine(self.clock_now(), QuarantineReason::ClosureDeadlineExceeded);
@@ -244,7 +257,19 @@ impl<T: Transport> Line<T> {
                     result.probes_used += 1;
                     self.used.rx += 1;
                     match self.transport.read_bounded_fenced(&mut self.input[start..end], wait_until, allow) {
-                        Ok(0) | Err(BoundedIoError::Unsupported) => {
+                        Ok(0) => {
+                            let now = self.clock_now();
+                            if now > cutoff {
+                                self.quarantine(now, QuarantineReason::ClosureDeadlineExceeded);
+                                break;
+                            }
+                            if slice_clamped {
+                                break;
+                            }
+                            timed_read_expired = true;
+                            continue;
+                        }
+                        Err(BoundedIoError::Unsupported) => {
                             let now = self.clock_now();
                             if now > cutoff {
                                 self.quarantine(now, QuarantineReason::ClosureDeadlineExceeded);

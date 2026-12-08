@@ -527,6 +527,26 @@ pub trait ArmDriver: Send {
         self.is_hardware_disarmed_confirmed()
     }
 
+    /// Variant of [`Self::probe_hardware_disarmed_until`] that re-queries `live_deadline`
+    /// dynamically so concurrent lifecycle escalations (e.g. `ProcessExit` or a tighter teardown
+    /// deadline) cut an in-progress probe short immediately.
+    fn probe_hardware_disarmed_with_live_deadline(
+        &mut self,
+        deadline: Instant,
+        live_deadline: &dyn Fn() -> Instant,
+    ) -> bool {
+        self.probe_hardware_disarmed_until(deadline.min(live_deadline()))
+    }
+
+    /// True when this driver's `probe_hardware_disarmed_with_live_deadline` actively polls the bus
+    /// and can cancel mid-wait on a live deadline (e.g. Feetech RT). Default `false` keeps
+    /// writer-stall teardown on the cached-proof path.
+    fn supports_live_cancel_disarm_probe(&self) -> bool { false }
+
+    /// Take the last recorded `(reason_code, axis_mask)` from a failed disarm probe for off-thread
+    /// logging without emitting synchronous logs on the RT thread.
+    fn take_disarm_probe_failure(&mut self) -> Option<(u8, u64)> { None }
+
     /// Monotonic counter incremented strictly when a fresh causal hardware sample carrying
     /// non-enabled torque state (`enable_state != Enabled`) is decoded from the bus (R12 M2).
     /// Returns `None` for drivers without an explicit per-sample counter.

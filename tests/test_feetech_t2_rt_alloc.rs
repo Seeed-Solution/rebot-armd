@@ -1414,3 +1414,38 @@ fn supervisor_latches_full_bounded_driver_fault_without_allocating() {
     assert!(long.is_truncated());
     assert_eq!(long.to_string(), format!("{}…", long.as_str()));
 }
+
+#[test]
+fn feetech_disarm_probe_zero_alloc() {
+    use armd::driver::rt_contract::RtDriverExt;
+    let bus = Bus::new(false);
+    let mut driver = driver_with_ids(&bus, false, (ID..ID + AXES as u8).collect());
+    let now = bus.clock.inner.now();
+    driver.begin_release(ReleaseIo {
+        release_seq: 1,
+        tx_cutoff: now + Duration::from_millis(18),
+        rx_remaining: 64,
+        tx_remaining: 3,
+    });
+    driver.service_post_output().unwrap();
+    driver.end_release();
+    bus.clock.inner.advance(Duration::from_millis(360));
+    assert!(!driver.is_hardware_disarmed_confirmed());
+
+    let ok = no_alloc(|| {
+        driver.probe_hardware_disarmed_until(
+            Instant::now() + armd::driver::SHUTDOWN_DISARM_PROOF_WINDOW,
+        )
+    });
+    assert!(ok, "idle Feetech disarm probe must succeed with zero heap allocations");
+    assert!(driver.is_hardware_disarmed_confirmed());
+
+    bus.clock.inner.advance(Duration::from_millis(360));
+    bus.wire.lock().unwrap().silent_mask = 1 << 5;
+    let fail = no_alloc(|| {
+        driver.probe_hardware_disarmed_until(
+            Instant::now() + armd::driver::SHUTDOWN_DISARM_PROOF_WINDOW,
+        )
+    });
+    assert!(!fail, "silent-axis Feetech disarm probe must fail closed with zero heap allocations");
+}

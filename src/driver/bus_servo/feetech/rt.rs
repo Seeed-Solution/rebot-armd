@@ -21,6 +21,7 @@ use super::rt_dispatch::query_tx_class;
 use super::torque_sequence::TorqueSequence;
 
 mod disable_write;
+mod disarm_probe;
 mod goal_protection;
 use goal_protection::{goal_mismatch, goal_mismatch_with_expiry};
 mod release_adapter;
@@ -117,6 +118,7 @@ pub(in crate::driver::bus_servo) struct FeetechRt {
     goal_drift: Option<ArmDriverError>,
     pub(super) goal_protection_disarm_confirmed: bool,
     pub(super) release_stamp: (u64, u64),
+    pub(in crate::driver::bus_servo) last_disarm_probe_failure: Option<(u8, u64)>,
     enable_authority: (Option<Instant>, Option<u64>),
     // Staged by the owner and consumed when copied into a new requested transition.
     pub(super) disable_authority: Option<(Option<Instant>, Option<u64>)>,
@@ -164,10 +166,7 @@ impl FeetechRt {
             recovery_test_inhibit_mask: 0,
             finished: None,
             last_rest_refusal_violation: None,
-            goal_protection_disarm_confirmed: false,
-            goal_monitor_until: None,
-            goal_drift: None,
-            release_stamp: (0, 0),
+            goal_protection_disarm_confirmed: false, goal_monitor_until: None, goal_drift: None, release_stamp: (0, 0), last_disarm_probe_failure: None,
             enable_authority: (None, None),
             disable_authority: None,
             disable_keys: RequestedDisableKeyState::new(),
@@ -816,7 +815,18 @@ impl<T: Transport> FeetechArmDriver<T> {
             }
         }
         if mask != 0 {
-            self.rt_write_torque(job, mask, Some(deadline), None)?;
+            let scoped = !self.line.is_in_release();
+            if scoped {
+                self.line.begin_release(ReleaseIo {
+                    release_seq: 0, tx_cutoff: deadline, rx_remaining: 0, tx_remaining: 0,
+                });
+            }
+            struct EndScoped<'a, U: Transport>(&'a mut FeetechArmDriver<U>, bool);
+            impl<U: Transport> Drop for EndScoped<'_, U> {
+                fn drop(&mut self) { if self.1 { let _ = self.0.line.end_release(); } }
+            }
+            let guard = EndScoped(self, scoped);
+            guard.0.rt_write_torque(job, mask, Some(deadline), None)?;
         }
         Ok(())
     }
@@ -1475,6 +1485,9 @@ fn ignore_deferral(reason: TxRefusal) -> Result<(), ArmDriverError> {
 fn serial_io(err: BoundedIoError) -> ArmDriverError {
     ArmDriverError::ProtocolStatic(err.static_code())
 }
+
+#[cfg(test)]
+mod qualification_test_bus;
 
 #[cfg(test)]
 mod recovery_tests;

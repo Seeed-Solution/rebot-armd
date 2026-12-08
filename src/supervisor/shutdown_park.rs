@@ -323,9 +323,44 @@ impl SupervisorInner {
         })
     }
 
+    /// True when the attached driver's `probe_hardware_disarmed_with_live_deadline` actively polls
+    /// the bus and can cancel mid-wait on a live deadline.
+    pub(crate) fn supports_live_cancel_disarm_probe(&self) -> bool {
+        self.driver.as_ref().is_some_and(|slot| {
+            matches!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    slot.try_with_ref(|drv| drv.supports_live_cancel_disarm_probe())
+                })),
+                Ok(Ok(true))
+            )
+        })
+    }
+
+    /// Take the last recorded `(reason_code, axis_mask)` from a failed disarm probe for off-thread logging.
+    pub(crate) fn take_disarm_probe_failure(&mut self) -> Option<(u8, u64)> {
+        self.driver.as_mut().and_then(|slot| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                slot.try_with_mut(|drv| drv.take_disarm_probe_failure())
+            }))
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+        })
+    }
+
     /// Actively probe causal hardware disarm proof within `deadline` using ONLY read-only
     /// driver status polls (`0xCC` on Damiao; never enables or disables motors).
     pub(crate) fn probe_driver_disarmed_until(&mut self, deadline: Instant) -> bool {
+        self.probe_driver_disarmed_with_live_deadline(deadline, &|| deadline)
+    }
+
+    /// Actively probe causal hardware disarm proof while re-checking `live_deadline` dynamically
+    /// so concurrent `ProcessExit` or tighter teardown deadlines cut the probe short immediately.
+    pub(crate) fn probe_driver_disarmed_with_live_deadline(
+        &mut self,
+        deadline: Instant,
+        live_deadline: &dyn Fn() -> Instant,
+    ) -> bool {
         if self.driver.is_none() {
             return true;
         }
@@ -337,7 +372,9 @@ impl SupervisorInner {
         };
         matches!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                slot.try_with_mut(|drv| drv.probe_hardware_disarmed_until(deadline))
+                slot.try_with_mut(|drv| {
+                    drv.probe_hardware_disarmed_with_live_deadline(deadline, live_deadline)
+                })
             })),
             Ok(Ok(true))
         )
@@ -360,6 +397,26 @@ impl SupervisorInner {
     /// shutdown signal issues `DisableProtective { ProcessExit }`.
     pub fn request_shutdown(&mut self) -> bool {
         self.request_shutdown_until(Instant::now() + crate::driver::SHUTDOWN_DISARM_PROOF_WINDOW)
+    }
+
+    /// Admit a scheduled shutdown during an active RT release from already-fresh causal proof
+    /// without opening another bus exchange (returns `false` to fall through to refusal/probe).
+    pub(crate) fn request_shutdown_from_cached_proof(&mut self) -> bool {
+        if self.driver.is_none() || self.shutdown_ready() {
+            self.shutdown_refused_unknown = false;
+            self.estop_state.latch();
+            return true;
+        }
+        if self.eligible_for_readonly_disarm_proof()
+            && !self.shutdown_refused_unknown
+            && self.cached_disarm_proof_holds()
+        {
+            self.record_cold_boot_disarm_proof();
+            self.shutdown_refused_unknown = false;
+            self.estop_state.latch();
+            return true;
+        }
+        false
     }
 
     /// Bounded variant of [`Self::request_shutdown`] carrying the caller's absolute `deadline`.

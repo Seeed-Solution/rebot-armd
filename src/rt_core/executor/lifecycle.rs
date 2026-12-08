@@ -586,7 +586,11 @@ impl RtExecutorShared {
         if is_process_exit {
             let rem = deadline.saturating_duration_since(Instant::now());
             if !rem.is_zero() {
-                let _ = self.teardown_disable.wait_outcome(rem);
+                let _ = self.teardown_disable.wait_outcome_or_disarmed_exit(
+                    rem,
+                    &self.lifecycle,
+                    &self.exited,
+                );
             }
         }
         let mut entered_safe_hold = false;
@@ -654,6 +658,7 @@ impl RtExecutorShared {
             }
         }
         let rt_joined = self.control_rt_state.load(Ordering::Acquire) == RT_STATE_JOINED;
+        self.lifecycle.safe_hold.log_disarm_probe_failure_once();
 
         // 3. Monitor thread: wake first, join ONLY if `is_finished()` within the SAME `deadline`.
         if let Some(jh) = self.monitor_thread.lock().unwrap_or_else(|e| e.into_inner()).take() {

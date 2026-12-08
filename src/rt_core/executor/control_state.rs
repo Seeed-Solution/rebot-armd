@@ -620,7 +620,9 @@ impl ControlState {
                 MaintenanceResult::ShutdownRequested(self.shutdown_committed)
             }
             ShutdownPhase::Admission => {
-                let confirmed = core.request_shutdown_until(probe_deadline);
+                let confirmed = (core.supports_scheduled_feetech()
+                    && core.request_shutdown_from_cached_proof())
+                    || core.request_shutdown_until(probe_deadline);
                 self.shutdown_committed = confirmed;
                 MaintenanceResult::ShutdownRequested(confirmed)
             }

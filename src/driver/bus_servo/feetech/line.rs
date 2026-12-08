@@ -195,6 +195,10 @@ impl<T: Transport> Line<T> {
         self.exchange.is_some()
     }
 
+    pub(super) fn has_pending_write_close(&self) -> bool {
+        self.pending_write_close
+    }
+
     pub(super) fn quiet_for(&self, duration: Duration) -> bool {
         self.clock_now().saturating_duration_since(self.wire_end_hi.max(self.last_rx_at))
             >= duration

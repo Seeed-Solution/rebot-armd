@@ -1140,65 +1140,55 @@ pub(super) fn run(
         && req_kind != LC_REQ_PROCESS_EXIT
         && !teardown_disable.requested.load(Ordering::Acquire);
     if session_uncertain_safe_hold || post_output_failure.is_some() || writer_stalled {
-        if !core_is_confirmed_disarmed(core_slot.as_deref().expect("core owned")) {
+        let can_probe_stalled = !panicked
+            && !session_uncertain_safe_hold
+            && post_output_failure.is_none()
+            && writer_stalled
+            && core_slot
+                .as_deref()
+                .is_some_and(|c| c.eligible_for_readonly_disarm_proof() && c.supports_live_cancel_disarm_probe());
+        let disarmed = if can_probe_stalled {
+            teardown::probe_stalled_writer_disarmed(
+                core_slot.as_deref_mut().expect("core owned"),
+                &lifecycle,
+                &teardown_disable,
+                progress,
+            )
+        } else {
+            core_is_confirmed_disarmed(core_slot.as_deref().expect("core owned"))
+        };
+        if !disarmed {
             let reason = if session_uncertain_safe_hold {
                 super::safe_hold::SafeHoldReason::SessionUncertainState
             } else {
-                post_output_failure.unwrap_or(super::safe_hold::SafeHoldReason::TeardownWhileEnergized)
+                post_output_failure
+                    .unwrap_or(super::safe_hold::SafeHoldReason::TeardownWhileEnergized)
             };
             run_executor_safe_hold(
-                core_slot,
-                safe_hold_bufs,
-                &lifecycle,
-                &teardown_disable,
-                &state.hooks,
-                &estop_state,
-                &internal_fault_lane,
-                &exited,
-                &control_exited_cv,
-                &hub,
-                &clock_hook,
-                &control_stop,
-                reason,
+                core_slot, safe_hold_bufs, &lifecycle, &teardown_disable,
+                &state.hooks, &estop_state, &internal_fault_lane, &exited,
+                &control_exited_cv, &hub, &clock_hook, &control_stop, reason,
             );
             return;
         }
-        lifecycle.set_owner_state(LC_OWNER_DISARMED_EXITED);
-        if let Some(mut c) = core_slot.take() {
-            c.shutdown_committed = true;
-            drop(c);
-        }
-        if writer_stalled {
-            lifecycle.safe_hold.mark_exited();
-        }
-        mark_control_exited(&exited, &control_exited_cv, &hub);
+        teardown::finish_disarmed_exit(
+            core_slot, &lifecycle, writer_stalled, &exited, &control_exited_cv, &hub,
+        );
         return;
     }
     if panicked {
         if !core_is_confirmed_disarmed(core_slot.as_deref().expect("core owned")) {
             run_executor_safe_hold(
-                core_slot,
-                safe_hold_bufs,
-                &lifecycle,
-                &teardown_disable,
-                &state.hooks,
-                &estop_state,
-                &internal_fault_lane,
-                &exited,
-                &control_exited_cv,
-                &hub,
-                &clock_hook,
-                &control_stop,
+                core_slot, safe_hold_bufs, &lifecycle, &teardown_disable,
+                &state.hooks, &estop_state, &internal_fault_lane, &exited,
+                &control_exited_cv, &hub, &clock_hook, &control_stop,
                 super::safe_hold::SafeHoldReason::ControlPanic,
             );
             return;
         }
-        lifecycle.set_owner_state(LC_OWNER_DISARMED_EXITED);
-        if let Some(mut c) = core_slot.take() {
-            c.shutdown_committed = true;
-            drop(c);
-        }
-        mark_control_exited(&exited, &control_exited_cv, &hub);
+        teardown::finish_disarmed_exit(
+            core_slot, &lifecycle, false, &exited, &control_exited_cv, &hub,
+        );
         if !progress.tripped() && matches!(cfg.panic_policy, PanicPolicy::AbortProcess) {
             crate::diagnostics::logwriter::flush_all(Duration::from_millis(500));
             std::process::exit(1);
@@ -1426,12 +1416,9 @@ pub(super) fn run(
                 &control_stop,
             );
         } else if core_is_confirmed_disarmed(core_slot.as_deref().expect("core owned")) {
-            lifecycle.set_owner_state(LC_OWNER_DISARMED_EXITED);
-            if let Some(mut c) = core_slot.take() {
-                c.shutdown_committed = true;
-                drop(c);
-            }
-            mark_control_exited(&exited, &control_exited_cv, &hub);
+            teardown::finish_disarmed_exit(
+                core_slot, &lifecycle, false, &exited, &control_exited_cv, &hub,
+            );
         } else {
             run_executor_safe_hold(
                 core_slot,
@@ -1455,16 +1442,14 @@ pub(super) fn run(
     let teardown_deadline = lifecycle.teardown_deadline().unwrap_or_else(|| {
         Instant::now() + crate::driver::SHUTDOWN_DISARM_PROOF_WINDOW
     });
+    progress.enter(Phase::DisarmProof);
     if core_is_confirmed_disarmed_or_probe_until(
         core_slot.as_deref_mut().expect("core owned"),
         teardown_deadline,
     ) {
-        lifecycle.set_owner_state(LC_OWNER_DISARMED_EXITED);
-        if let Some(mut c) = core_slot.take() {
-            c.shutdown_committed = true;
-            drop(c);
-        }
-        mark_control_exited(&exited, &control_exited_cv, &hub);
+        teardown::finish_disarmed_exit(
+            core_slot, &lifecycle, false, &exited, &control_exited_cv, &hub,
+        );
     } else {
         run_executor_safe_hold(
             core_slot,
