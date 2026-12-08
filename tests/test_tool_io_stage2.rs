@@ -898,3 +898,101 @@ async fn legacy_rest_check_rejects_stale_feedback_and_retains_vacuum() {
         );
     }
 }
+
+#[tokio::test]
+async fn suction_home_park_j7_freeze_zeroes_start_velocity_and_allows_small_j7_drift() {
+    use armd::rt_core::requests::motion::{
+        prepare_motion, verify_motion_freshness, MotionInstallError, MotionPlanSnapshot,
+        MotionRequest,
+    };
+
+    let mut cfg = suction_config();
+    cfg.active_tool.commissioning_required = false;
+    let sup = Arc::new(ArmSupervisor::new(cfg));
+    let non_zero_j7 = -1.25_f32;
+
+    {
+        let mut inner = sup.inner().write().await;
+        inner.measured_positions = vec![0.3, -0.2, 0.1, 0.0, 0.0, 0.0, non_zero_j7];
+        inner.commanded_positions = inner.measured_positions.clone();
+        inner.commanded_velocities = vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.4];
+        inner.is_torqued = true;
+        let _ = inner.safety.set_torque(true);
+    }
+
+    for req in [
+        MotionRequest::home(Some(2.0)),
+        MotionRequest::park(),
+    ] {
+        let prepared = {
+            let inner = sup.inner().read().await;
+            let snap = MotionPlanSnapshot::from_supervisor(&inner);
+            prepare_motion(&snap, &req).unwrap()
+        };
+        assert_eq!(
+            prepared.slot.v0[6], 0.0,
+            "frozen suction J7 must have zero start velocity for {:?}",
+            req.kind
+        );
+        let dur = prepared.slot.duration;
+        for frac in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let t = dur * frac;
+            let pos = prepared.slot.polynomials[6].position(t);
+            let vel = prepared.slot.polynomials[6].velocity(t);
+            assert!(
+                (pos - f64::from(non_zero_j7)).abs() < 1e-6,
+                "frozen J7 must stay stationary for {:?} at frac={frac}: got pos={pos} (want {non_zero_j7})",
+                req.kind
+            );
+            assert!(
+                vel.abs() < 1e-6,
+                "frozen J7 velocity must remain 0 for {:?} at frac={frac}: got vel={vel}",
+                req.kind
+            );
+        }
+
+        // Small J7 drift (5e-5 rad, between EXACT_START_TOL 1e-6 and START_TOLERANCE) must NOT fail PLAN_STALE.
+        {
+            let mut inner = sup.inner().write().await;
+            inner.commanded_positions[6] = non_zero_j7 + 5e-5;
+            let res = verify_motion_freshness(&inner, &prepared.slot);
+            assert!(
+                res.is_ok(),
+                "small 5e-5 rad J7 drift must not trigger PLAN_STALE for {:?}: got {res:?}",
+                req.kind
+            );
+            // Larger J7 drift (>= START_TOLERANCE) must fail StartDrifted (consistent with normal axes).
+            inner.commanded_positions[6] = non_zero_j7 + 0.05;
+            let drift_res = verify_motion_freshness(&inner, &prepared.slot);
+            assert_eq!(
+                drift_res,
+                Err(MotionInstallError::StartDrifted),
+                "large J7 drift must return StartDrifted for {:?}",
+                req.kind
+            );
+            inner.commanded_positions[6] = non_zero_j7;
+        }
+    }
+
+    // Legacy park fallback (`execute_stop(NormalUnload)`) must also freeze J7 with zero start velocity.
+    {
+        let mut inner = sup.inner().write().await;
+        inner.commanded_positions[6] = non_zero_j7;
+        inner.commanded_velocities[6] = 0.4;
+        inner.execute_stop(armd::safety::StopPolicy::NormalUnload);
+        assert!(inner.active_trajectory.is_some(), "NormalUnload should install park trajectory");
+        for step in 1..=15 {
+            inner.tick_publish(0.02, step, false);
+            assert!(
+                (inner.commanded_positions[6] - non_zero_j7).abs() < 1e-5,
+                "legacy park step {step} must keep frozen J7 stationary: pos={} (want {non_zero_j7})",
+                inner.commanded_positions[6]
+            );
+            assert!(
+                inner.commanded_velocities[6].abs() < 1e-5,
+                "legacy park step {step} must keep frozen J7 velocity 0: vel={}",
+                inner.commanded_velocities[6]
+            );
+        }
+    }
+}

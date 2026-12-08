@@ -538,24 +538,15 @@ impl SupervisorInner {
                         })
                         .collect();
                     let mut home = self.config.resting_positions().to_vec();
-                    // Keep J7 frozen on legacy park fallback when a suction tool is mounted so
-                    // air tubing / brackets are never twisted.
+                    let mut start_vel = self.commanded_velocities.clone();
                     if self.config.active_tool.kind == "suction" {
                         if let Some(g) = self.config.gripper_index().filter(|&g| g < home.len() && g < clamped_start.len()) {
                             home[g] = clamped_start[g];
+                            if g < start_vel.len() { start_vel[g] = 0.0; }
                         }
                     }
-                    if let Ok(traj) = TrajectoryPlanner::plan(
-                        &clamped_start,
-                        &self.commanded_velocities,
-                        &home,
-                        &vec![0.0; self.config.dof],
-                        Some(1.5),
-                        &self.planning_limits(),
-                    ) {
-                        // dynamic power budget: slowed to fit, never refused; static overload
-                        // restriction MUST still refuse load-increasing park paths and keep hold.
-                        let traj = match self.power_fit_quintic(traj.clone(), &clamped_start, &self.commanded_velocities, &home, &self.planning_limits(), false) {
+                    if let Ok(traj) = TrajectoryPlanner::plan(&clamped_start, &start_vel, &home, &vec![0.0; self.config.dof], Some(1.5), &self.planning_limits()) {
+                        let traj = match self.power_fit_quintic(traj.clone(), &clamped_start, &start_vel, &home, &self.planning_limits(), false) {
                             Ok((t, _)) => t,
                             Err(ArmError::Motion(crate::motion::MotionError::StaticLoadLimit)) => {
                                 tracing::warn!("Park path refused by static load restriction; maintaining safe hold");
