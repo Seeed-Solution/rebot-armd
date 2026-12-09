@@ -130,8 +130,20 @@ fn valid_mit_qualification_j4(cfg: &ArmConfig) -> MitQualificationFile {
 }
 
 fn configure_damiao_bus(pose: [f32; 7], tx_step: Duration, arm_timeout_counts: u32) -> FakeBus {
+    configure_damiao_bus_with_clock(pose, tx_step, arm_timeout_counts, None)
+}
+
+fn configure_damiao_bus_with_clock(
+    pose: [f32; 7],
+    tx_step: Duration,
+    arm_timeout_counts: u32,
+    clock: Option<MockClock>,
+) -> FakeBus {
     let limits = b601_limits();
-    let bus = FakeBus::new(&limits);
+    let bus = match clock {
+        Some(c) => FakeBus::with_clock(&limits, c),
+        None => FakeBus::new(&limits),
+    };
     bus.with(|s| {
         s.tx_step = tx_step;
         s.poll_feeds_watchdog = false;
@@ -401,6 +413,7 @@ struct LiveRig {
     kind: OwnerKind,
     sup: Arc<ArmSupervisor>,
     bus: FakeBus,
+    stats: Arc<ExecutorStats>,
     tx_wall_times: Arc<std::sync::Mutex<Vec<(Instant, u64)>>>,
     exec: Option<RtExecutorHandle>,
     legacy_stop: Option<Arc<AtomicBool>>,
@@ -420,10 +433,44 @@ impl LiveRig {
         mit_qual: Option<MitQualificationFile>,
         pre_arm: bool,
     ) -> Self {
-        Self::start_with_hook(kind, cfg, pose, auth, mit_qual, pre_arm, None).await
+        Self::start_inner(kind, cfg, pose, auth, mit_qual, pre_arm, None, None).await
+    }
+
+    async fn start_with_clock(
+        kind: OwnerKind,
+        cfg: ArmConfig,
+        pose: [f32; 7],
+        auth: OperatorAuth,
+        mit_qual: Option<MitQualificationFile>,
+        pre_arm: bool,
+        clock: MockClock,
+    ) -> Self {
+        Self::start_inner(kind, cfg, pose, auth, mit_qual, pre_arm, None, Some(clock)).await
     }
 
     async fn start_with_hook(
+        kind: OwnerKind,
+        cfg: ArmConfig,
+        pose: [f32; 7],
+        auth: OperatorAuth,
+        mit_qual: Option<MitQualificationFile>,
+        pre_arm: bool,
+        before_final_tx_gate_hook: Option<Arc<dyn Fn(&CanFrame) + Send + Sync>>,
+    ) -> Self {
+        Self::start_inner(
+            kind,
+            cfg,
+            pose,
+            auth,
+            mit_qual,
+            pre_arm,
+            before_final_tx_gate_hook,
+            None,
+        )
+        .await
+    }
+
+    async fn start_inner(
         kind: OwnerKind,
         mut cfg: ArmConfig,
         pose: [f32; 7],
@@ -431,6 +478,7 @@ impl LiveRig {
         mit_qual: Option<MitQualificationFile>,
         pre_arm: bool,
         before_final_tx_gate_hook: Option<Arc<dyn Fn(&CanFrame) + Send + Sync>>,
+        clock: Option<MockClock>,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         cfg.control_frequency_hz = 50;
@@ -443,7 +491,12 @@ impl LiveRig {
             gc.ramp_in_s = 0.06;
             gc.exit_hold_ms = 60;
         }
-        let bus = configure_damiao_bus(pose, Duration::from_micros(300), TIMEOUT_2000_COUNTS);
+        let bus = configure_damiao_bus_with_clock(
+            pose,
+            Duration::from_micros(300),
+            TIMEOUT_2000_COUNTS,
+            clock,
+        );
         let tx_wall_times = Arc::new(std::sync::Mutex::new(Vec::with_capacity(65_536)));
         let stats_slot: Arc<std::sync::OnceLock<Arc<ExecutorStats>>> =
             Arc::new(std::sync::OnceLock::new());
@@ -557,10 +610,12 @@ impl LiveRig {
         let base_url = format!("http://{addr}");
         let ws_url = format!("ws://{addr}/api/v1/ws");
 
+        let stats = Arc::clone(stats_slot.get().expect("stats initialized"));
         Self {
             kind,
             sup,
             bus,
+            stats,
             tx_wall_times,
             exec,
             legacy_stop,

@@ -638,6 +638,39 @@ async fn dual_owner_mit_handover_qualification_runtime_and_handback_parity() {
 // 7. Dual-owner MIT expiry recovery (`MitOwner::Lost`) + Rule A′ rest-pose parity
 // ============================================================================
 
+async fn feed_bus_ticks_with_clock(
+    rig: &LiveRig,
+    clock: &MockClock,
+    ticks: usize,
+    step: Duration,
+    mut before_push: impl FnMut(&mut mit_support::FakeBusState),
+) {
+    for _ in 0..ticks {
+        let total_before = rig.stats.releases_total.load(Ordering::Acquire);
+        clock.advance(step);
+        rig.bus.with(|s| {
+            before_push(s);
+            s.push_all_feedback();
+        });
+        // Wait for two completed releases so at least one full release started strictly after
+        // `push_all_feedback()` and drained all 7 frames (even when stopped holds immediately
+        // refill `s.rx` via `immediate_replies`).
+        let target = total_before + 2;
+        let dl = Instant::now() + Duration::from_secs(3);
+        while rig.stats.releases_total.load(Ordering::Acquire) < target {
+            assert!(
+                Instant::now() < dl,
+                "{:?}: timed out waiting for control loop release (total={} target={} state={:?})",
+                rig.kind,
+                rig.stats.releases_total.load(Ordering::Acquire),
+                target,
+                rig.sup.get_observation().await.safety_state,
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dual_owner_mit_expiry_recovery_and_rule_a_prime_parity() {
     let mut outcomes = Vec::new();
@@ -645,13 +678,15 @@ async fn dual_owner_mit_expiry_recovery_and_rule_a_prime_parity() {
         let cfg = mit_config_j4();
         let rest = rest_pose_of(&cfg);
         let qual = valid_mit_qualification_j4(&cfg);
-        let rig = LiveRig::start(
+        let clock = MockClock::new();
+        let rig = LiveRig::start_with_clock(
             owner,
             cfg.clone(),
             RAISED_POSE, // start AWAY from rest pose!
             OperatorAuth::disabled(),
             Some(qual),
             false,
+            clock.clone(),
         )
         .await;
         let mut ws = ws_connect(&rig.ws_url).await;
@@ -664,26 +699,82 @@ async fn dual_owner_mit_expiry_recovery_and_rule_a_prime_parity() {
         let gen = granted["generation"].as_u64().unwrap();
         let epoch = rig.sup.get_observation().await.epoch_id;
 
-        // Arm & activate MIT on J4
-        let arm_ack = ws_rpc(&mut ws, 1, gen, epoch, "/api/v1/torque", json!({"enable": true})).await;
+        // Arm & activate MIT on J4 while advancing the driver MockClock by 5 ms per completed
+        // control release so Damiao's register-readback quiet period completes deterministically
+        // without advancing virtual time during OS preemption.
+        let arm_ack = {
+            let fut = ws_rpc(&mut ws, 1, gen, epoch, "/api/v1/torque", json!({"enable": true}));
+            tokio::pin!(fut);
+            let mut last_rel = rig.stats.releases_total.load(Ordering::Acquire);
+            loop {
+                tokio::select! {
+                    reply = &mut fut => break reply,
+                    _ = tokio::time::sleep(Duration::from_millis(2)) => {
+                        let now_rel = rig.stats.releases_total.load(Ordering::Acquire);
+                        if now_rel > last_rel {
+                            last_rel = now_rel;
+                            clock.advance(Duration::from_millis(5));
+                        }
+                    }
+                }
+            }
+        };
         assert_eq!(arm_ack["type"], "command_ack", "{owner:?}: {arm_ack}");
         let dl = Instant::now() + Duration::from_secs(3);
-        while rig.bus.with(|s| s.motors[3].ctrl_mode() != damiao::CTRL_MODE_MIT) {
-            assert!(Instant::now() < dl);
-            tokio::time::sleep(Duration::from_millis(15)).await;
+        let mut last_rel = rig.stats.releases_total.load(Ordering::Acquire);
+        while rig.bus.with(|s| {
+            s.motors[3].ctrl_mode() != damiao::CTRL_MODE_MIT
+                || !matches!(s.motors[3].last_cmd, Some(mit_support::MotorCmd::Mit { .. }))
+        }) {
+            assert!(Instant::now() < dl, "{owner:?}: timed out waiting for active MIT tracking on J4");
+            let now_rel = rig.stats.releases_total.load(Ordering::Acquire);
+            if now_rel > last_rel {
+                last_rel = now_rel;
+                clock.advance(Duration::from_millis(5));
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
-        // Let the causal post-write ModeSwitch confirmation settle into active MIT tracking
-        // before injecting a runtime J4 bus stall.
-        tokio::time::sleep(Duration::from_millis(80)).await;
 
-        induce_j4_mit_expiry_fault(&rig, owner).await;
-        // Wait past MIT_TRIP_HOLDOFF_MIN (250 ms) so clear_fault is past the MIT quiet period,
-        // then feed fresh raised-pose feedback so BOTH owners test the real non-rest pose Rule A′ gate.
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        for _ in 0..3 {
-            rig.bus.with(|s| s.push_all_feedback());
-            tokio::time::sleep(Duration::from_millis(25)).await;
+        // Induce J4 0xD expiry fault on the deterministic driver clock: keep J1..J3/J5..J7 fresh
+        // across 5 control releases (20 ms virtual spacing) while only J4 is silent, then inject
+        // J4's 0xD timeout-expiry reply and wait until Fault latches.
+        rig.bus.with(|s| {
+            s.motors[3].silent = true;
+        });
+        let mut silence_rel = rig.stats.releases_total.load(Ordering::Acquire);
+        for _ in 0..5 {
+            let dl = Instant::now() + Duration::from_secs(3);
+            while rig.stats.releases_total.load(Ordering::Acquire) <= silence_rel {
+                assert!(Instant::now() < dl, "{owner:?}: timed out waiting for J4 silence tick");
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            silence_rel = rig.stats.releases_total.load(Ordering::Acquire);
+            clock.advance(PERIOD_50HZ);
         }
+        rig.bus.with(|s| {
+            s.motors[3].silent = false;
+            s.motors[3].enabled = false;
+            s.motors[3].state_override = Some(0xD);
+            s.push_feedback(3);
+        });
+        let dl = Instant::now() + Duration::from_secs(3);
+        loop {
+            let obs = rig.sup.get_observation().await;
+            if matches!(obs.safety_state, SafetyState::Fault(_)) {
+                break;
+            }
+            assert!(
+                Instant::now() < dl,
+                "{owner:?}: J4 0xD expiry did not latch Fault: {:?}",
+                obs.safety_state
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Advance past MIT_TRIP_HOLDOFF_MIN (250 ms) on the driver clock, then feed fresh
+        // raised-pose feedback across distinct releases so BOTH owners test the real non-rest pose Rule A′ gate.
+        clock.advance(Duration::from_millis(300));
+        feed_bus_ticks_with_clock(&rig, &clock, 4, PERIOD_50HZ, |_| {}).await;
         let fault_epoch = rig.sup.get_observation().await.epoch_id;
 
         // 1. Confirmed clear_fault AWAY from rest pose -> Rule A′ MUST refuse with TORQUE_OFF_WOULD_DROP
@@ -705,24 +796,26 @@ async fn dual_owner_mit_expiry_recovery_and_rule_a_prime_parity() {
             drop_code == "TORQUE_OFF_WOULD_DROP" || drop_msg.contains("resting pose"),
             "{owner:?}: Rule A′ must refuse MIT recovery away from rest pose, got {rej_drop}"
         );
+        assert_ne!(
+            rej_drop["reason"].as_str(),
+            Some("stale_feedback"),
+            "{owner:?}: Rule A′ refusal away from rest pose must be pose-based, not stale_feedback: {rej_drop}"
+        );
         let disables_away = rig.bus.with(|s| {
             s.tx_log.iter().filter(|f| f.data == damiao::CMD_DISABLE).count()
         });
         assert_eq!(disables_away, 0, "{owner:?}: 0 CMD_DISABLE frames may be sent away from rest pose");
 
-        // 2. Move arm to rest pose & feed fresh samples across >= 4 ticks so K=3 rest-pose evidence
-        //    settles without aging past 100 ms; verify UNCONFIRMED clear_fault -> MIT_RECOVERY_CONFIRM_REQUIRED.
-        for _ in 0..5 {
-            rig.bus.with(|s| {
-                for (i, m) in s.motors.iter_mut().enumerate() {
-                    m.q = rest[i];
-                    m.v = 0.0;
-                }
-                s.push_all_feedback();
-            });
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        rig.bus.with(|s| s.push_all_feedback());
+        // 2. Move arm to rest pose & feed fresh samples across 4 distinct completed releases
+        //    (20 ms virtual spacing) so K=3 rest-pose evidence settles deterministically without
+        //    aging past 100 ms; verify UNCONFIRMED clear_fault -> MIT_RECOVERY_CONFIRM_REQUIRED.
+        feed_bus_ticks_with_clock(&rig, &clock, 4, PERIOD_50HZ, |s| {
+            for (i, m) in s.motors.iter_mut().enumerate() {
+                m.q = rest[i];
+                m.v = 0.0;
+            }
+        })
+        .await;
 
         let rej_unconfirmed = ws_rpc(
             &mut ws,
@@ -744,10 +837,7 @@ async fn dual_owner_mit_expiry_recovery_and_rule_a_prime_parity() {
 
         // 3. Confirmed clear_fault AT rest pose -> clears errors, disables all motors, confirms state 0,
         //    transitions to Idle + MitOwner::Off!
-        for _ in 0..3 {
-            rig.bus.with(|s| s.push_all_feedback());
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        feed_bus_ticks_with_clock(&rig, &clock, 1, PERIOD_50HZ, |_| {}).await;
         let ok_recover = ws_rpc(
             &mut ws,
             4,
