@@ -949,7 +949,7 @@ async fn sg2002_legacy_tick_output_precedes_commissioning_and_release_cutoff_is_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sg2002_legacy_post_tick_commissioning_never_blocks_on_contended_lock() {
-    let bus = Sg2002WallBus::new(0x5602_0005, 0, 0);
+    let bus = Sg2002WallBus::with_clock(0x5602_0005, 0, 0, MockClock::new());
     let dm = build_sg2002_driver(bus.clone());
     let cfg = ArmConfig {
         lease_timeout_ms: 15_000,
@@ -998,45 +998,95 @@ async fn sg2002_legacy_post_tick_commissioning_never_blocks_on_contended_lock() 
         _ => panic!("unexpected StartCommissioning reply"),
     };
 
-    // Contention trigger: as soon as the first post-tick commissioning micro-step transmits a
-    // frame, signal a background task to acquire `SupervisorLock::read` as soon as micro-step 1
-    // drops its write guard and hold it for 45 ms (well past the 20 ms release deadline).
+    // Deterministic contention barrier: as soon as post-tick commissioning micro-step 1 transmits
+    // its first frame (while still holding `SupervisorLock::write`), enqueue a background reader
+    // on `SupervisorLock::read` and hold the read guard until AFTER `control_tick_with_deadline`
+    // returns. Because the lock is held across the return boundary (and `release_deadline` is well
+    // past the deadlock guard), the tick can only return by bailing out on non-blocking
+    // `try_write()` rather than awaiting the contended lock.
     let (tx_sig, rx_sig) = tokio::sync::oneshot::channel::<()>();
-    let tx_sig_slot = Arc::new(Mutex::new(Some(tx_sig)));
+    let (tx_queued, rx_queued) = std::sync::mpsc::sync_channel::<()>(1);
+    let (tx_release, rx_release) = tokio::sync::oneshot::channel::<()>();
+    let tx_sig_slot = Arc::new(Mutex::new(Some((tx_sig, rx_queued))));
     bus.with(|s| {
         let slot = Arc::clone(&tx_sig_slot);
         s.on_first_comm_tx = Some(Box::new(move || {
-            if let Some(ch) = slot.lock().unwrap().take() {
+            if let Some((ch, queued_rx)) = slot.lock().unwrap().take() {
                 let _ = ch.send(());
+                let _ = queued_rx.recv_timeout(Duration::from_secs(5));
             }
         }));
     });
     let sup_holder = Arc::clone(&sup);
     let holder_acquired = Arc::new(AtomicBool::new(false));
+    let holder_released = Arc::new(AtomicBool::new(false));
     let holder_acq_bg = Arc::clone(&holder_acquired);
+    let holder_rel_bg = Arc::clone(&holder_released);
     let holder_jh = tokio::spawn(async move {
         let _ = rx_sig.await;
-        let _guard = sup_holder.inner().read().await;
+        let mut read_fut = std::pin::pin!(sup_holder.inner().read());
+        let mut queued_tx = Some(tx_queued);
+        let guard = std::future::poll_fn(|cx| {
+            let poll = std::future::Future::poll(read_fut.as_mut(), cx);
+            if let Some(tx) = queued_tx.take() {
+                let _ = tx.send(());
+            }
+            poll
+        })
+        .await;
         holder_acq_bg.store(true, Ordering::Release);
-        tokio::time::sleep(Duration::from_millis(45)).await;
+        let _ = rx_release.await;
+        drop(guard);
+        holder_rel_bg.store(true, Ordering::Release);
     });
 
+    bus.clear_metrics();
     bus.begin_release();
     let tick_start = Instant::now();
-    let release_deadline = tick_start + Duration::from_millis(20);
-    sup.control_tick_with_deadline(0.02, release_deadline).await;
+    let release_deadline = tick_start + Duration::from_secs(10);
+    let tick_res = tokio::time::timeout(
+        Duration::from_secs(5),
+        sup.control_tick_with_deadline(0.02, release_deadline),
+    )
+    .await;
+    if tick_res.is_err() {
+        let _ = tx_release.send(());
+        let _ = holder_jh.await;
+        panic!("optional post-tick commissioning blocked on contended SupervisorLock");
+    }
     let tick_elapsed = tick_start.elapsed();
+    let still_contended = sup.inner().try_write().is_err();
+    let released_before_return = holder_released.load(Ordering::Acquire);
+    let reg_tx_sent = bus.with(|s| {
+        s.tx_log
+            .iter()
+            .filter(|f| f.id == 0x7FF && f.data[2] == damiao::REG_READ)
+            .count()
+    });
+
+    let _ = tx_release.send(());
+    holder_jh.await.unwrap();
+    let acquired = holder_acquired.load(Ordering::Acquire);
 
     println!(
-        "[SG2002-COMM lock-contention] tick_elapsed_ms={:.2} holder_acquired={}",
+        "[SG2002-COMM lock-contention] tick_elapsed_ms={:.2} reg_tx_sent={} still_contended={} holder_acquired={}",
         tick_elapsed.as_secs_f64() * 1e3,
-        holder_acquired.load(Ordering::Acquire),
+        reg_tx_sent,
+        still_contended,
+        acquired,
     );
     assert!(
-        tick_elapsed < Duration::from_millis(15),
-        "optional post-tick commissioning MUST NOT block on contended SupervisorLock past release deadline (elapsed={tick_elapsed:?})"
+        still_contended && !released_before_return,
+        "control_tick_with_deadline must return while contending reader still holds SupervisorLock (still_contended={still_contended}, released_before_return={released_before_return})"
     );
-    let _ = holder_jh.await;
+    assert!(
+        acquired,
+        "contending reader must have acquired SupervisorLock::read"
+    );
+    assert_eq!(
+        reg_tx_sent, 1,
+        "optional post-tick commissioning must stop after micro-step 1 on contended SupervisorLock instead of waiting for frames 2..=4 (got {reg_tx_sent})"
+    );
 }
 
 struct Sg2002PacedClock {
