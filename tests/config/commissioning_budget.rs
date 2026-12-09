@@ -683,7 +683,8 @@ async fn sg2002_legacy_mit_timeout_dry_run_and_write_meet_latency_and_guard_boun
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sg2002_positive_control_old_1ms_tick_start_cap_starves() {
-    let bus = Sg2002WallBus::new(0x5602_0002, 0, 0);
+    let clock = MockClock::new();
+    let bus = Sg2002WallBus::with_clock(0x5602_0002, 0, 0, clock.clone());
     let dm = build_sg2002_driver(bus.clone());
 
     let cfg = ArmConfig {
@@ -697,9 +698,12 @@ async fn sg2002_positive_control_old_1ms_tick_start_cap_starves() {
     let (lease_gen, epoch, stop_gen) = {
         let mut inner = sup.inner().write().await;
         let gen = inner.acquire_lease("connection:1").unwrap();
+        if let Some(lease) = inner.active_lease.as_mut() {
+            lease.acquired_at = clock.now();
+        }
         bus.begin_release();
-        let mut sys_now = Instant::now;
-        inner.tick_control_with_clock(0.02, &mut sys_now, Instant::now() + Duration::from_millis(20));
+        let mut now_fn = || clock.now();
+        inner.tick_control_with_clock(0.02, &mut now_fn, clock.now() + Duration::from_millis(20));
         (gen, inner.safety.epoch_id(), inner.current_stop_gen())
     };
 
@@ -722,7 +726,7 @@ async fn sg2002_positive_control_old_1ms_tick_start_cap_starves() {
             grant_id: None,
             txn_id: 0,
         },
-        txn_deadline: Instant::now() + Duration::from_secs(15),
+        txn_deadline: clock.now() + Duration::from_secs(15),
         prior_disk_mutated: false,
     };
     let op_id = match sup
@@ -743,11 +747,11 @@ async fn sg2002_positive_control_old_1ms_tick_start_cap_starves() {
         let mut inner = sup.inner().write().await;
         for _ in 0..20 {
             bus.begin_release();
-            let tick_start = Instant::now();
+            let tick_start = clock.now();
             let old_cap_release_deadline =
                 tick_start + Duration::from_millis(1) + DAMIAO_TX_RELEASE_PUBLISH_MARGIN;
-            let mut sys_now = Instant::now;
-            inner.tick_control_with_clock(0.02, &mut sys_now, old_cap_release_deadline);
+            let mut now_fn = || clock.now();
+            inner.tick_control_with_clock(0.02, &mut now_fn, old_cap_release_deadline);
         }
     }
     let (old_tx_count, old_rx_p50) = bus.with(|s| {
@@ -791,11 +795,11 @@ async fn sg2002_positive_control_old_1ms_tick_start_cap_starves() {
         {
             let mut inner = sup.inner().write().await;
             bus.begin_release();
-            let tick_start = Instant::now();
-            let mut sys_now = Instant::now;
+            let tick_start = clock.now();
+            let mut now_fn = || clock.now();
             inner.tick_control_with_clock(
                 0.02,
-                &mut sys_now,
+                &mut now_fn,
                 tick_start + Duration::from_millis(20),
             );
         }
