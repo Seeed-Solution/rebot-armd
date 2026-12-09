@@ -36,10 +36,10 @@ use armd::mit::{
 };
 use armd::model::ArmConfig;
 use armd::protocol::damiao::{self, DamiaoLimits};
-use armd::rt_core::executor::ExecutorConfig;
+use armd::rt_core::executor::{ExecutorClock, ExecutorConfig, PersistTestHooks};
 use armd::rt_core::requests::config::{ConfigReply, ConfigRequest};
 use armd::supervisor_lock::HoldKind;
-use armd::transport::{CanFrame, CanRxTime, CanTransport, TransportError};
+use armd::transport::{CanFrame, CanRxTime, CanTransport, DriverClock, MockClock, TransportError};
 use armd::{ArmSupervisor, OperatorAuth};
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -154,9 +154,16 @@ struct Sg2002WallBusState {
     reg_tx_by_release: Vec<usize>,
     /// Optional hook invoked on the first commissioning TX frame (used to verify ordering after publish).
     on_first_comm_tx: Option<Box<dyn FnMut() + Send>>,
+    /// Optional deterministic virtual clock; when present, SG2002 RX/TX durations advance `clock`
+    /// instead of burning wall time via `spin_for`.
+    clock: Option<MockClock>,
 }
 
 impl Sg2002WallBusState {
+    fn now(&self) -> Instant {
+        self.clock.as_ref().map_or_else(Instant::now, MockClock::now)
+    }
+
     fn drain_matured(&mut self, now: Instant) {
         let mut i = 0;
         while i < self.delayed.len() {
@@ -170,7 +177,7 @@ impl Sg2002WallBusState {
     }
 
     fn push_all_feedback(&mut self) {
-        let now = Instant::now();
+        let now = self.now();
         for m in &self.motors {
             self.rx
                 .push_back((m.feedback_frame(), Some(CanRxTime::Monotonic(now))));
@@ -192,6 +199,19 @@ struct Sg2002WallBus(Arc<Mutex<Sg2002WallBusState>>);
 
 impl Sg2002WallBus {
     fn new(seed: u64, reply_min_us: u64, reply_max_us: u64) -> Self {
+        Self::new_inner(seed, reply_min_us, reply_max_us, None)
+    }
+
+    fn with_clock(seed: u64, reply_min_us: u64, reply_max_us: u64, clock: MockClock) -> Self {
+        Self::new_inner(seed, reply_min_us, reply_max_us, Some(clock))
+    }
+
+    fn new_inner(
+        seed: u64,
+        reply_min_us: u64,
+        reply_max_us: u64,
+        clock: Option<MockClock>,
+    ) -> Self {
         let cfg = ArmConfig::rebot_dm();
         let rest_pos = cfg.resting_positions();
         let limits = b601_limits();
@@ -224,6 +244,7 @@ impl Sg2002WallBus {
             comm_tx_by_release: Vec::new(),
             reg_tx_by_release: Vec::new(),
             on_first_comm_tx: None,
+            clock,
         })))
     }
 
@@ -247,6 +268,15 @@ impl Sg2002WallBus {
 }
 
 impl CanTransport for Sg2002WallBus {
+    fn clock(&self) -> Option<Arc<dyn DriverClock>> {
+        self.0
+            .lock()
+            .unwrap()
+            .clock
+            .as_ref()
+            .map(|c| Arc::new(c.clone()) as Arc<dyn DriverClock>)
+    }
+
     fn supports_bounded_flush(&self) -> bool {
         true
     }
@@ -258,21 +288,29 @@ impl CanTransport for Sg2002WallBus {
     }
 
     fn transmit(&mut self, frame: &CanFrame) -> Result<(), TransportError> {
-        let tx_dur = {
+        let (tx_dur, mock_clock) = {
             let mut s = self.0.lock().unwrap();
-            if s.timing_active {
+            let dur = if s.timing_active {
                 let (lo, hi) = (s.tx_min_us, s.tx_max_us);
                 Duration::from_micros(s.rng.range(lo, hi))
             } else {
                 Duration::ZERO
-            }
+            };
+            (dur, s.clock.clone())
         };
-        let tx_start = Instant::now();
-        spin_for(tx_dur);
-        let tx_elapsed_us = tx_start.elapsed().as_micros() as u64;
+        let tx_elapsed_us = if let Some(clock) = &mock_clock {
+            if !tx_dur.is_zero() {
+                clock.advance(tx_dur);
+            }
+            tx_dur.as_micros() as u64
+        } else {
+            let tx_start = Instant::now();
+            spin_for(tx_dur);
+            tx_start.elapsed().as_micros() as u64
+        };
 
-        let now = Instant::now();
         let mut s = self.0.lock().unwrap();
+        let now = s.now();
         if s.timing_active {
             s.tx_frame_samples_us.push(tx_elapsed_us);
         }
@@ -391,34 +429,41 @@ impl CanTransport for Sg2002WallBus {
     fn receive_with_rx_time(&mut self) -> Result<(CanFrame, Option<CanRxTime>), TransportError> {
         // Charge the SG2002 per-release RX drain latency (1.0–1.5 ms) once per control release
         // on the first RX drain call of that release.
-        let drain_dur = {
+        let (drain_dur, mock_clock) = {
             let mut s = self.0.lock().unwrap();
-            if s.timing_active && s.rx_drain_armed {
+            let dur = if s.timing_active && s.rx_drain_armed {
                 s.rx_drain_armed = false;
                 let (lo, hi) = (s.rx_drain_min_us, s.rx_drain_max_us);
                 Some(Duration::from_micros(s.rng.range(lo, hi)))
             } else {
                 None
-            }
+            };
+            (dur, s.clock.clone())
         };
         if let Some(dur) = drain_dur {
-            let drain_start = Instant::now();
-            spin_for(dur);
-            let actual_us = drain_start.elapsed().as_micros() as u64;
+            let actual_us = if let Some(clock) = &mock_clock {
+                clock.advance(dur);
+                dur.as_micros() as u64
+            } else {
+                let drain_start = Instant::now();
+                spin_for(dur);
+                drain_start.elapsed().as_micros() as u64
+            };
             self.0.lock().unwrap().rx_drain_samples_us.push(actual_us);
         }
 
-        let now = Instant::now();
         let mut s = self.0.lock().unwrap();
+        let now = s.now();
         s.drain_matured(now);
         s.rx.pop_front().ok_or(TransportError::WouldBlock)
     }
 
     fn receive_timestamped(&mut self) -> Result<(CanFrame, Option<Instant>), TransportError> {
         let (f, t) = self.receive_with_rx_time()?;
+        let fallback_now = self.0.lock().unwrap().now();
         let inst = t.map(|rt| match rt {
             CanRxTime::Monotonic(i) => i,
-            CanRxTime::KernelRealtimeNs(_) => Instant::now(),
+            CanRxTime::KernelRealtimeNs(_) => fallback_now,
         });
         Ok((f, inst))
     }
@@ -994,6 +1039,65 @@ async fn sg2002_legacy_post_tick_commissioning_never_blocks_on_contended_lock() 
     let _ = holder_jh.await;
 }
 
+struct Sg2002PacedClock {
+    mock: MockClock,
+    period_ns: u64,
+    last_release_slot: AtomicU64,
+    bus: Sg2002WallBus,
+}
+
+impl Sg2002PacedClock {
+    fn new(mock: MockClock, period: Duration, bus: Sg2002WallBus) -> Self {
+        Self {
+            mock,
+            period_ns: u64::try_from(period.as_nanos()).expect("period overflow").max(1),
+            last_release_slot: AtomicU64::new(0),
+            bus,
+        }
+    }
+
+    fn now(&self) -> Instant {
+        self.mock.now()
+    }
+}
+
+impl ExecutorClock for Sg2002PacedClock {
+    fn now(&self) -> Instant {
+        self.mock.now()
+    }
+
+    fn now_ns(&self) -> u64 {
+        u64::try_from(self.mock.elapsed().as_nanos()).expect("clock overflow")
+    }
+
+    fn sleep_until_ns(&self, target: u64, stop: &AtomicBool) -> bool {
+        let now = self.now_ns();
+        if target <= now || stop.load(Ordering::Acquire) {
+            return false;
+        }
+        self.sleep(Duration::from_nanos(target - now), stop);
+        let slot = self.now_ns() / self.period_ns;
+        let prev = self.last_release_slot.swap(slot, Ordering::AcqRel);
+        if slot > prev {
+            self.bus.begin_release();
+        }
+        true
+    }
+
+    fn sleep(&self, duration: Duration, stop: &AtomicBool) {
+        if !stop.load(Ordering::Acquire) {
+            // Keep virtual time from outrunning wall-clock `txn_deadline` (`Instant::now() + 15s`)
+            // and yield CPU slices to Tokio/axum, while never letting host OS preemption advance
+            // virtual time or trigger spurious skipped releases.
+            let after = self.mock.now() + duration;
+            let ahead = after.checked_duration_since(Instant::now()).unwrap_or(Duration::ZERO);
+            let wall_sleep = ahead.max(Duration::from_millis(1)).min(duration);
+            std::thread::sleep(wall_sleep);
+            self.mock.advance(duration);
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sg2002_executor_mit_timeout_dry_run_and_write_no_starvation() {
     let dir = tempfile::tempdir().unwrap();
@@ -1001,9 +1105,12 @@ async fn sg2002_executor_mit_timeout_dry_run_and_write_no_starvation() {
     let setup_path = dir.path().join("grasp_setup.json");
 
     // Executor path runs Step 2b synchronously on `armd-control` with zero sleep; model SG2002
-    // RX drain (1.05–1.40 ms) and TX (0.4–0.6 ms/frame) with immediate CAN replies so each 20 ms
-    // release processes bounded frames (up to 4) without starvation or skipped releases.
-    let bus = Sg2002WallBus::new(0x5602_0004, 0, 0);
+    // RX drain (1.05–1.40 ms) and TX (0.4–0.6 ms/frame) on a shared `MockClock` with immediate
+    // CAN replies so each 20 ms release processes bounded frames (up to 4) without starvation or
+    // skipped releases caused by the commissioning path (immune to host CPU preemption).
+    let period = Duration::from_millis(20);
+    let mock_clock = MockClock::new();
+    let bus = Sg2002WallBus::with_clock(0x5602_0004, 0, 0, mock_clock.clone());
     let dm = build_sg2002_driver(bus.clone());
 
     let cfg = ArmConfig {
@@ -1013,26 +1120,28 @@ async fn sg2002_executor_mit_timeout_dry_run_and_write_no_starvation() {
     };
     let sup = Arc::new(ArmSupervisor::new(cfg).with_driver(Box::new(dm)));
 
-    // Keep feeding fresh feedback and arming the per-release SG2002 RX drain at 50 Hz.
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let feeder_stop = stop_flag.clone();
-    let feeder_bus = bus.clone();
-    let feeder_jh = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(20));
-        while !feeder_stop.load(Ordering::Relaxed) {
-            interval.tick().await;
-            feeder_bus.begin_release();
-        }
-    });
-
-    let ecfg = ExecutorConfig::for_tests(Duration::from_millis(20));
-    let handle = sup.start_executor(ecfg).await.unwrap();
+    let clock = Arc::new(Sg2002PacedClock::new(mock_clock, period, bus.clone()));
+    let ecfg = ExecutorConfig::for_tests(period);
+    let handle = sup
+        .start_executor_with_hooks(
+            ecfg,
+            PersistTestHooks {
+                clock: Some(clock.clone()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     let dl = Instant::now() + Duration::from_secs(3);
     while sup.hub().latest().is_none() {
         assert!(Instant::now() < dl, "executor never published initial snapshot");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let init_seq = sup.hub().latest().unwrap().meta.seq;
+    while sup.hub().latest().unwrap().meta.seq < init_seq + 6 {
+        assert!(Instant::now() < dl, "executor never published 6 warmup releases");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 
     let det_up = armd::api::proxy::DetectorUpstream::parse("http://127.0.0.1:9").unwrap();
     let grasp_deps = GraspDeps::http(det_up.clone(), Some(setup_path));
@@ -1056,7 +1165,7 @@ async fn sg2002_executor_mit_timeout_dry_run_and_write_no_starvation() {
     let skipped_before = handle.stats().skipped_releases.load(Ordering::Acquire);
     bus.clear_metrics();
 
-    let dry_start = Instant::now();
+    let dry_start = clock.now();
     let dry_ack = common::rpc(
         &mut ws,
         gen,
@@ -1065,7 +1174,7 @@ async fn sg2002_executor_mit_timeout_dry_run_and_write_no_starvation() {
         json!({ "joints": [1, 2, 3, 4, 5, 6], "dry_run": true }),
     )
     .await;
-    let dry_elapsed = dry_start.elapsed();
+    let dry_elapsed = clock.now().saturating_duration_since(dry_start);
     assert_eq!(dry_ack["type"], "command_ack", "{dry_ack}");
     assert_eq!(dry_ack["readback"].as_array().map(Vec::len), Some(6), "{dry_ack}");
     assert!(
@@ -1073,7 +1182,7 @@ async fn sg2002_executor_mit_timeout_dry_run_and_write_no_starvation() {
         "executor SG2002 dry-run J1–J6 must complete in < 1 s (got {dry_elapsed:?})"
     );
 
-    let wr_start = Instant::now();
+    let wr_start = clock.now();
     let wr_ack = common::rpc(
         &mut ws,
         gen,
@@ -1082,7 +1191,7 @@ async fn sg2002_executor_mit_timeout_dry_run_and_write_no_starvation() {
         json!({ "joints": [1, 2, 3, 4, 5, 6], "timeout_counts": 2000, "dry_run": false }),
     )
     .await;
-    let wr_elapsed = wr_start.elapsed();
+    let wr_elapsed = clock.now().saturating_duration_since(wr_start);
     let skipped_delta = handle.stats().skipped_releases.load(Ordering::Acquire) - skipped_before;
     let (rx_p50, tx_p50) = bus.with(|s| {
         (
@@ -1113,8 +1222,6 @@ async fn sg2002_executor_mit_timeout_dry_run_and_write_no_starvation() {
     );
     assert_eq!(skipped_delta, 0, "executor must have 0 skipped releases");
 
-    stop_flag.store(true, Ordering::Relaxed);
-    let _ = feeder_jh.await;
     tokio::task::spawn_blocking(move || handle.stop_and_join())
         .await
         .unwrap();
