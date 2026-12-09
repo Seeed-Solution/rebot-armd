@@ -863,69 +863,19 @@ async fn prepare_config_write_off_thread(
             }
             let mut patch = obj.clone();
             patch.remove("expected_revision");
-            match patch.remove("table_z_from_tcp") {
-                None | Some(Value::Null) | Some(Value::Bool(false)) => {}
-                Some(Value::Bool(true)) => {
-                    if pub_cfg.config.kinematics.is_none() {
-                        return Err(MotionError::Unsupported("table_z_from_tcp requires kinematics".into()).into());
-                    }
-                    let (pos_arr, pos_len) = match sup
-                        .dispatch_config_request(ConfigRequest::SampleTableCapture)
-                        .await
-                    {
-                        Ok(ConfigReply::TableCaptureSampled(Ok(v))) => v,
-                        Ok(ConfigReply::TableCaptureSampled(Err(e))) => return Err(e.to_arm_error()),
-                        Err(e) => return Err(e.to_arm_error()),
-                        _ => return Err(ArmError::Internal("unexpected table capture reply".into())),
-                    };
-                    let measured = &pos_arr[..pos_len];
-                    let Some(end_pose) = pub_cfg.config.arm_model.fk_f32(measured) else {
-                        return Err(MotionError::InvalidCommand(
-                            "measured positions are not a valid joint vector".into(),
-                        )
-                        .into());
-                    };
-                    let contact_end = pub_cfg.config.effective_physical_contact_end_m().ok_or_else(|| {
-                        MotionError::InvalidCommand(
-                            "table_z_from_tcp requires a known physical_contact_end_m for the active tool".into(),
-                        )
-                    })?;
-                    let tool_x = crate::kinematics::column(&end_pose.r, 0);
-                    let tilt_deg = (-tool_x[2]).clamp(-1.0, 1.0).acos().to_degrees();
-                    if tilt_deg > 5.0 {
-                        return Err(MotionError::InvalidCommand(format!(
-                            "table_z_from_tcp requires the tool within 5 deg of vertical (current tilt {tilt_deg:.1} deg)"
-                        ))
-                        .into());
-                    }
-                    if let (Some(idx), Some(policy)) = (
-                        pub_cfg.config.gripper_index(),
-                        pub_cfg.config.gripper_policy.as_ref(),
-                    ) {
-                        let j7 = measured.get(idx).copied().ok_or_else(|| {
-                            MotionError::InvalidCommand("measured gripper position unavailable".into())
-                        })?;
-                        let span = (policy.open_rad - policy.closed_rad).abs();
-                        let frac = if span > 1e-6 {
-                            ((j7 - policy.closed_rad) / (policy.open_rad - policy.closed_rad)).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        if frac > 0.05 && (j7 - policy.closed_rad).abs() > 0.20 {
-                            return Err(MotionError::InvalidCommand(format!(
-                                "table_z_from_tcp requires the gripper closed (measured {j7:.3} rad, closed {:.3} rad)",
-                                policy.closed_rad
-                            ))
-                            .into());
-                        }
-                    }
-                    let contact_world = end_pose.transform_point(&contact_end);
-                    let z = contact_world[2];
-                    patch.insert("table_z_m".into(), json!((z * 1e4).round() / 1e4));
-                }
-                Some(_) => {
-                    return Err(MotionError::InvalidCommand("table_z_from_tcp must be boolean".into()).into());
-                }
+            if let Some(capture) = crate::grasp::TableCapture::take(&mut patch)? {
+                capture.require_kinematics(&pub_cfg.config)?;
+                let (pos_arr, pos_len) = match sup
+                    .dispatch_config_request(ConfigRequest::SampleTableCapture)
+                    .await
+                {
+                    Ok(ConfigReply::TableCaptureSampled(Ok(v))) => v,
+                    Ok(ConfigReply::TableCaptureSampled(Err(e))) => return Err(e.to_arm_error()),
+                    Err(e) => return Err(e.to_arm_error()),
+                    _ => return Err(ArmError::Internal("unexpected table capture reply".into())),
+                };
+                let z = capture.height(&pub_cfg.config, &pos_arr[..pos_len])?;
+                patch.insert("table_z_m".into(), json!(z));
             }
             if pub_cfg.camera_calibrated() {
                 crate::grasp::refuse_calibrated_fields(&base, &patch, "")?;

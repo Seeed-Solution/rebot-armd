@@ -39,6 +39,7 @@ const POLL: Duration = crate::macro_action::POLL;
 /// Grasp phases on top of the shared macro-action primitives ([`MacroCtx`], via `Deref`).
 pub struct Orchestrator {
     pub ctx: MacroCtx,
+    pub close_torque_nm: Option<f32>,
     pub source: Arc<dyn DetectionSource>,
     pub setup: GraspSetup,
     pub cam: CamModel,
@@ -120,7 +121,7 @@ impl Orchestrator {
         }
     }
 
-    async fn gripper_policy(&self) -> Option<crate::model::GripperPolicy> {
+    pub(super) async fn gripper_policy(&self) -> Option<crate::model::GripperPolicy> {
         if self.is_executor() {
             self.sup
                 .hub()
@@ -131,7 +132,7 @@ impl Orchestrator {
         }
     }
 
-    async fn held_width_m(&self) -> Option<f32> {
+    pub(super) async fn held_width_m(&self) -> Option<f32> {
         if self.is_executor() {
             let env = self.sup.hub().prep_env()?;
             let snap = self.sup.hub().latest()?;
@@ -163,7 +164,7 @@ impl Orchestrator {
         self.move_arm_in(GoalFrame::EndLink, phase, spec, linear).await
     }
 
-    async fn move_arm_in(&self, frame: GoalFrame, phase: &str, spec: GoalSpec, linear: f64) -> Result<SubDone, Stop> {
+    pub(super) async fn move_arm_in(&self, frame: GoalFrame, phase: &str, spec: GoalSpec, linear: f64) -> Result<SubDone, Stop> {
         self.move_arm_final_in(frame, phase, spec, linear, None).await
     }
 
@@ -176,7 +177,7 @@ impl Orchestrator {
 
     /// [`move_arm_final_in`](Self::move_arm_final_in) folding an optional [`ContactGuard`]
     /// atomically into `ChildSpec.contact` at `InstallChild` time (0 lock pre-check on Executor).
-    async fn move_arm_final_in_guarded(
+    pub(super) async fn move_arm_final_in_guarded(
         &self,
         frame: GoalFrame,
         phase: &str,
@@ -228,7 +229,50 @@ impl Orchestrator {
         !matches!((self.generation, frame.model_generation), (Some(a), Some(b)) if a != b)
     }
 
-    async fn set_mask_focus(&self, label: Option<String>, box_norm: [f64; 4], ttl_ms: u64) {
+    /// Read one fresh exposure from either a streaming or triggered provider.
+    pub(super) async fn next_frame(
+        &self,
+        after: &mut Option<u64>,
+        focus: &super::MaskFocus,
+        not_before: Instant,
+    ) -> Result<DetectionFrame, Stop> {
+        let until = self.deadline.min(not_before.max(Instant::now())
+            + Duration::from_secs_f64(self.setup.lost_timeout_s.max(3.0)));
+        let read = async {
+            tokio::time::sleep_until(not_before.into()).await;
+            loop {
+                self.check().await?;
+                let frame = if self.triggered {
+                    self.trigger_tracking_frame(*after, focus, not_before, until, false).await
+                } else {
+                    self.source.next_frame_strict(*after, 200).await
+                }.map_err(|e| fail("DETECTION_UNAVAILABLE", e))?;
+                if let Some(frame) = frame {
+                    if !self.same_models(&frame) || matches!((&self.instance_id, &frame.instance_id), (Some(a), Some(b)) if a != b) {
+                        return Err(fail("DETECTION_UNAVAILABLE", "vision provider or model changed during grasp"));
+                    }
+                    if after.is_none_or(|id| frame.frame_id > id) {
+                        *after = Some(frame.frame_id);
+                        let fresh = frame.policy_captured_at.is_none_or(|at| at >= not_before);
+                        if fresh && frame.captured_at >= not_before {
+                            return Ok(frame);
+                        }
+                    }
+                }
+                tokio::time::sleep(POLL).await;
+            }
+        };
+        tokio::select! {
+            result = read => result,
+            _ = tokio::time::sleep_until(until.into()) => {
+                self.check().await?;
+                Err(fail("TARGET_LOST", self.no_frame_message("No fresh detection frame")))
+            }
+            stop = async { loop { tokio::time::sleep(POLL).await; self.check().await?; } } => stop,
+        }
+    }
+
+    pub(super) async fn set_mask_focus(&self, label: Option<String>, box_norm: [f64; 4], ttl_ms: u64) {
         if let Err(e) = self.source.set_mask_focus(label, box_norm, ttl_ms).await {
             tracing::debug!("Mask focus request failed (ignored): {e}");
         }
@@ -386,7 +430,7 @@ impl Orchestrator {
         self.update_action_if_legacy(|a| a.width_source = Some(source.into())).await;
     }
 
-    /// Dispatches either Phase B adaptive execution or legacy visual-servo execution.
+    /// Run the selected backend after the shared evidence check.
     async fn run_selected(&self, planned: &PlannedGrasp) -> Result<(bool, Option<f32>), Stop> {
         self.report_multiview_evidence(planned).await;
         if let Some(gate) = planned
@@ -398,6 +442,11 @@ impl Orchestrator {
             crate::grasp::multiview::verify_fresh_target(self.source.as_ref(), gate, &mut mode)
                 .await
                 .map_err(crate::macro_action::arm_fail)?;
+        }
+        if let super::Planner::Plugin(name) = planned.request.planner {
+            let plugin = super::plugin::StrategyRegistry::global().get(name)
+                .ok_or_else(|| fail("UNSUPPORTED", format!("grasp plugin {name:?} is not registered")))?;
+            return plugin.execute(self, planned).await;
         }
         if let Some(pa) = planned.adaptive.as_ref() {
             self.report_tool_tilt(planned.tool_tilt_deg).await;
@@ -930,7 +979,15 @@ impl Orchestrator {
             self.phase("descend", 0.75).await?;
         }
         self.descend(&gate_pass, close_h, planned.request.approach, contact).await?;
-        let closed = self.gripper_phase("close", 0.8, GripperCommand::Close).await?;
+        self.close_and_lift().await
+    }
+
+    pub(super) async fn close_and_lift(&self) -> Result<(bool, Option<f32>), Stop> {
+        let s = &self.setup;
+        if let Some(close_torque_nm) = self.close_torque_nm {
+            tracing::info!(grasp_id = self.id, close_torque_nm, "Grasp requested a closing torque limit");
+        }
+        let closed = self.gripper_phase_with_torque("close", 0.8, GripperCommand::Close, self.close_torque_nm).await?;
         if let Some(w) = self.held_width_m().await {
             self.emit_diag(crate::rt_core::action_diag::ActionDiagKind::HeldWidth { held_width_m: w });
             self.update_action_if_legacy(|a| a.held_width_m = Some(w)).await;
@@ -965,7 +1022,7 @@ impl Orchestrator {
             return Ok((true, closed.gripper_gap_rad));
         }
         tracing::info!("Grasp {}: grip torque gone after the lift (gap {gap:.2} rad), re-gripping", self.id);
-        let regrip = self.gripper_phase("regrip", 0.95, GripperCommand::Close).await?;
+        let regrip = self.gripper_phase_with_torque("regrip", 0.95, GripperCommand::Close, self.close_torque_nm).await?;
         let gap = regrip.gripper_gap_rad.unwrap_or(gap);
         if regrip.holding == Some(true) {
             if let Some(w) = self.held_width_m().await {
@@ -1207,10 +1264,14 @@ pub(in crate::grasp) async fn run(
     } else {
         sup.inner().read().await.config.effective_physical_contact_end_m()
     };
-    let envelope = envelope_with_contact(planned.input.ws.as_ref(), &planned.input.cam, &cam.rec, contact_end_m);
+    let mut envelope = envelope_with_contact(planned.input.ws.as_ref(), &planned.input.cam, &cam.rec, contact_end_m);
+    if matches!(planned.request.planner, super::Planner::Plugin(_)) && !envelope.contains(&planned.input.tcp_offset) {
+        envelope.push(planned.input.tcp_offset);
+    }
     let lens_known = planned.input.cam.offset_m.is_some();
     let orch = Orchestrator {
         ctx, source: source.clone(), setup, cam, envelope, tcp_offset: planned.input.tcp_offset,
+        close_torque_nm: planned.request.close_torque_nm,
         triggered, lens_known, depth_available, generation, instance_id, last_inference_time_ms: Mutex::new(None), label_flips: Default::default(),
     };
     if orch.is_executor() {
@@ -1304,6 +1365,7 @@ pub(in crate::grasp) async fn run(
                 let msg = format!(
                     "[lift_confirm] finish refused on live parent before completion ({refusal_code})"
                 );
+                tracing::info!("Grasp {id} failed: {msg}");
                 for _ in 0..5 {
                     orch.ctx
                         .finish(
@@ -1320,9 +1382,12 @@ pub(in crate::grasp) async fn run(
                     }
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
+            } else {
+                tracing::info!(holding, gripper_gap_rad = gap, "Grasp {id} done");
             }
         }
         Err(Stop::Fail(code, message)) => {
+            tracing::info!("Grasp {id} failed ({code}): {message}");
             let holding = if code == "NOT_HOLDING" || code == "DROPPED" {
                 Some(false)
             } else {
@@ -1345,6 +1410,7 @@ pub(in crate::grasp) async fn run(
                 .await;
         }
         Err(Stop::Cancelled) => {
+            tracing::info!("Grasp {id} cancelled");
             orch.ctx
                 .finish(
                     FinishState::Cancelled,
@@ -1419,6 +1485,7 @@ mod tests {
         };
         let orch = Orchestrator {
             ctx,
+            close_torque_nm: None,
             source,
             setup: setup.clone(),
             cam,

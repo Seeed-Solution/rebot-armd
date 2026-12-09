@@ -1,11 +1,10 @@
 /* =================================================================
-   Telemetry WebSocket (50 Hz) + heartbeat
+   Telemetry WebSocket (20 Hz by default) + heartbeat
    ================================================================= */
 // Reconnect after a dropped socket: one timer, 1, 2, 4, 8 s, then every 15 s. The first valid observation
-// on the new socket resets the backoff and clears S.connLost (the "connection lost" warning). A socket that
-// delivers no valid observation for WS_TELEMETRY_DEADLINE_MS (opened but silent, or half-open) is retired
-// through the same path, so its retry keeps the backoff.
+// on the new socket resets the backoff and clears S.connLost (the "connection lost" warning).
 const WS_RETRY_MS = [1000, 2000, 4000, 8000, 15000], WS_TELEMETRY_DEADLINE_MS = 4000;
+const WS_LIVE_TELEMETRY_DEADLINE_MS = 8000;
 let wsOpenedOnce = false, wsReconnectTimer = null, wsReconnectDueAt = 0, wsRetryN = 0;
 const VALID_SAFETY_STR = new Set(['Booting', 'Idle', 'Armed', 'Moving', 'EStop']), VALID_FAULT_STR = new Set(['BusLoss', 'WatchdogTimeout', 'CanTxStalled']);
 const isPlainObj = (v) => !!(v && typeof v === 'object' && !Array.isArray(v));
@@ -39,7 +38,8 @@ function armTelemetryDeadline(ws) {
   ws.lastValidAt = Date.now();
   ws.deadlineTimer = setInterval(() => {
     if (S.ws !== ws) { clearInterval(ws.deadlineTimer); return; }
-    if (Date.now() - ws.lastValidAt > WS_TELEMETRY_DEADLINE_MS) retireSocket(ws, { reconnect: true, markReleased: true, toastExpired: true });
+    const deadline = S.wsObsSeen && S.obsWs === ws ? WS_LIVE_TELEMETRY_DEADLINE_MS : WS_TELEMETRY_DEADLINE_MS;
+    if (Date.now() - ws.lastValidAt > deadline) retireSocket(ws, { reconnect: true, markReleased: true, toastExpired: true });
   }, 500);
 }
 // Returning to the tab: an already-queued retry or a socket still connecting keeps its schedule; a dead or
@@ -115,7 +115,9 @@ function applyObservation(o, fromWs) {
     const armdBusy = presetArmdBusy(st.name, o);
     if (st.name === 'EStop' || st.name === 'Fault' || (!armdBusy && ((st.name === 'Armed' && presetAge > 500) || (presetAge > 1000 && speedsNearZero)))) { S.presetRunning = false; S.preset = null; }
   }
-  if (fromWs && o.detections && !(performance.now() < (S.detHoldUntil || 0))) { S.detections = parseDetections(o.detections, [o.width, o.height]); S.detSource = 'telemetry_ws'; S.detLastReceivedAt = performance.now(); }
+  if (fromWs && o.detections && !(performance.now() < (S.detHoldUntil || 0))) {
+    publishLiveDetections(parseDetections(o.detections, [o.width, o.height]), 'telemetry_ws');
+  }
   if (o.positions.length > GRIP && S.grip == null) S.grip = gripFrac(o.positions[GRIP]);
 }
 // armd restart detection on the first valid observation of each socket: the first boot_id the page sees is the
@@ -160,7 +162,10 @@ function connectWS() {
   S.wsObsSeen = false; S.obsWs = null; S.obsTs = -Infinity; S.minObsTs = -Infinity; S.epoch = null;
   invalidateControlIntents({ dropOp: true });
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const ws = new WebSocket(`${proto}//${location.host}/api/v1/ws`);
+  // armd accepts a u64 and clamps the requested rate to the control frequency.
+  const requestedHz = new URLSearchParams(location.search).get('obs_hz');
+  const hz = /^0*[1-9]\d*$/.test(requestedHz) && BigInt(requestedHz) <= 0xffffffffffffffffn ? requestedHz : 20;
+  const ws = new WebSocket(`${proto}//${location.host}/api/v1/ws?obs_hz=${hz}`);
   S.ws = ws;
   armTelemetryDeadline(ws);
   resetLease();
@@ -175,6 +180,7 @@ function connectWS() {
     let o; try { o = JSON.parse(ev.data); } catch (_) { return; }
     if (S.ws !== ws) return;
     if (o && o.jog && typeof wjOnReply === 'function' && wjOnReply(o, ws)) return; // replies tagged jog {armed, seq} (?cart=wasm)
+    if (o.type === 'preset_ack' || o.type === 'preset_reject' || o.type === 'servo_reject') tidyMotionReply(o);
     if (o.type === 'command_ack' || o.type === 'command_reject') {
       const pending = pendingCommands.get(o.request_id);
       if (!pending || pending.ws !== ws) return;
@@ -305,7 +311,7 @@ function resetLease() {
 }
 
 /* ---------- single exclusive leaseOp lifecycle, physical-key gate & stop dispatch ---------- */
-const STOP_BTN_SEL = '#btn-stop, #btn-estop, .head-stop, .head-estop, .op-stop, .op-estop, #grasp-stop, #ms-stop, #ep-stop, #tch-stop, #tch-pick-stop, #cwiz-stop, #cwiz-find-stop';
+const STOP_BTN_SEL = '#btn-stop, #btn-estop, .head-stop, .head-estop, .op-stop, .op-estop, #tidy-stop, #tidy-bar-stop, #grasp-stop, #ms-stop, #ep-stop, #tch-stop, #tch-pick-stop, #cwiz-stop, #cwiz-find-stop';
 const isDeliberateStopTarget = (el) => !!(el && el.closest && el.closest(STOP_BTN_SEL));
 const bindStopButton = (el, opts, before = null) => { if (!el) return; const run = () => { if (before) before(); stopMotion(opts); }; el.addEventListener('pointerdown', (e) => { if (e.button === 0 || e.pointerType !== 'mouse') { e.preventDefault(); run(); } }); el.addEventListener('click', (e) => { if (e.detail === 0) run(); }); };
 const bindEstopButton = (el) => { if (!el) return; el.addEventListener('pointerdown', (e) => { if (e.button === 0 || e.pointerType !== 'mouse') { e.preventDefault(); eStop(); } }); el.addEventListener('click', (e) => { if (e.detail === 0) eStop(); }); };

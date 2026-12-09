@@ -814,7 +814,12 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
     }
 
     pub(in crate::driver::can_servo) fn discard_pending_tx_stopped(&mut self) {
-        let _ = self.discard_pending_tx();
+        // Healthy stopped holds must preserve a clear-fault probe while waiting for feedback.
+        if self.pending_tx.len() > 0 || self.pf_deferred_motion {
+            let _ = self.discard_pending_tx();
+        } else {
+            crate::diagnostics::tick::record_tx_deferred(0, self.total_pending_tx_len());
+        }
     }
 
     /// Centralized preflight rejection cleanup: invalidates any carried-over pending frames and

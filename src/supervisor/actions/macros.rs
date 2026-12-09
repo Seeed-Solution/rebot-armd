@@ -568,7 +568,7 @@ impl SupervisorInner {
                 let command = if grasp && fraction <= 0.0 { GripperCommand::Close } else if !grasp && fraction >= 1.0 { GripperCommand::Open } else { GripperCommand::Move };
                 let request = GripperRequest { command, fraction: (command == GripperCommand::Move).then_some(f64::from(fraction)), grasp,
                     speed: f64::from(speed), timeout_s: Some(spec.timeout_s), tag: None };
-                this.start_macro_gripper_learning_within_inner(&proof, id, request, crate::motion::LearnMode::Opening, None, false).map(drop)
+                this.start_macro_gripper_learning_within_inner(&proof, id, request, crate::motion::LearnMode::Opening, None, false, None).map(drop)
             }
             Primitive::CartesianPath { waypoints, speed_mps, .. } => {
                 let w = waypoints[0];
@@ -900,21 +900,49 @@ impl SupervisorInner {
     /// [`Self::start_macro_gripper_within`] with an explicit baseline [`crate::motion::LearnMode`].
     #[doc(hidden)]
     pub fn start_macro_gripper_learning_within(admitted: Admitted<'_>, id: u64, request: GripperRequest, learn: crate::motion::LearnMode, max_budget_s: Option<f64>, extend_pos_force_close_timeout: bool) -> Result<(f64, f64, bool), ArmError> {
-        let (this, proof) = admitted.consume()?;
-        this.start_macro_gripper_learning_within_inner(&proof, id, request, learn, max_budget_s, extend_pos_force_close_timeout)
+        Self::start_macro_gripper_child(admitted, id, request, learn, max_budget_s, extend_pos_force_close_timeout, None)
     }
 
-    pub(crate) fn start_macro_gripper_learning_within_inner(&mut self, _proof: &crate::supervisor::AdmittedProof, id: u64, request: GripperRequest, learn: crate::motion::LearnMode, max_budget_s: Option<f64>, extend_pos_force_close_timeout: bool) -> Result<(f64, f64, bool), ArmError> {
+    pub(crate) fn start_macro_gripper_child(
+        admitted: Admitted<'_>, id: u64, request: GripperRequest, learn: crate::motion::LearnMode,
+        max_budget_s: Option<f64>, extend_pos_force_close_timeout: bool, close_torque_nm: Option<f32>,
+    ) -> Result<(f64, f64, bool), ArmError> {
+        let (this, proof) = admitted.consume()?;
+        this.start_macro_gripper_learning_within_inner(&proof, id, request, learn, max_budget_s, extend_pos_force_close_timeout, close_torque_nm)
+    }
+
+    pub(crate) fn apply_child_close_torque(
+        &self, request: &GripperRequest, policy: &mut crate::model::GripperPolicy,
+        gripper_idx: usize, close_torque_nm: Option<f32>,
+    ) {
+        if close_torque_nm.is_none() { return; }
+        let closing = match request.command {
+            GripperCommand::Close | GripperCommand::Seek => true,
+            GripperCommand::Open => false,
+            GripperCommand::Move => {
+                let target = policy.closed_rad + request.fraction.unwrap_or(0.0) as f32 * (policy.open_rad - policy.closed_rad);
+                (target - self.commanded_positions[gripper_idx]) * (policy.closed_rad - policy.open_rad).signum() > 0.0
+            }
+        };
+        if closing { policy.apply_close_torque_override(close_torque_nm); }
+    }
+
+    pub(crate) fn start_macro_gripper_learning_within_inner(
+        &mut self, _proof: &crate::supervisor::AdmittedProof, id: u64, request: GripperRequest,
+        learn: crate::motion::LearnMode, max_budget_s: Option<f64>,
+        extend_pos_force_close_timeout: bool, close_torque_nm: Option<f32>,
+    ) -> Result<(f64, f64, bool), ArmError> {
         let epoch = self.macro_sub_ready(id)?;
         let gripper_idx = self.config.gripper_index().ok_or_else(|| {
             MotionError::Unsupported("Gripper actions need a profile with a gripper joint".into())
         })?;
-        let Some(policy) = self.config.gripper_policy.clone() else {
+        let Some(mut policy) = self.config.gripper_policy.clone() else {
             return Err(MotionError::Unsupported("Gripper actions need a profile with a gripper policy".into()).into());
         };
         if epoch != self.safety.epoch_id() { return Err(SafetyError::EpochMismatch { expected: self.safety.epoch_id(), received: epoch }.into()); }
         self.action_preconditions()?;
         self.check_pos_force_gripper_fresh()?;
+        self.apply_child_close_torque(&request, &mut policy, gripper_idx, close_torque_nm);
         self.check_gripper_close_torque_feedback(&request, &policy, gripper_idx)?;
         let close_cap = self.gripper_close_speed_limit();
         let ceiling_est = self.gripper_ceiling_torque_estimate();

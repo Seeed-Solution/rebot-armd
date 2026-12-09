@@ -1812,8 +1812,8 @@ impl GripperContactDetector {
         }
     }
 }
-/// Squeeze after a torque cap trip: press in from the measured position, reaching squeeze_rad
-/// in half the squeeze window (settle_ms), until |τ| reaches this fraction of the cap (or squeeze_rad past the measured position).
+/// Nominal squeeze hold torque after a trip, as a fraction of the cap. Low caps
+/// also account for the policy's holding torque threshold.
 pub const SQUEEZE_RAMP_FRACTION: f32 = 0.6;
 pub const SETTLE_MAX_S: f64 = 2.0;
 
@@ -2093,13 +2093,18 @@ impl CapRamp {
     /// Step (rad, >= 0, in the closing direction) for the current |τ| toward `hold_nm`, at most
     /// `max_step`; 0 at or above `hold_nm - CAP_RAMP_MARGIN_NM` or once exhausted.
     pub fn step(&mut self, tau_abs: f32, hold_nm: f32, max_step: f32) -> f32 {
+        self.step_with_margin(tau_abs, hold_nm, max_step, CAP_RAMP_MARGIN_NM)
+    }
+
+    /// As [`Self::step`], with a stopping margin in N·m specific to the hold target.
+    pub fn step_with_margin(&mut self, tau_abs: f32, hold_nm: f32, max_step: f32, margin_nm: f32) -> f32 {
         if self.last_step > 1e-6 && tau_abs.is_finite() {
             let k_obs = (tau_abs - self.last_tau) / self.last_step;
             if k_obs.is_finite() { self.k_est = self.k_est.max(k_obs.min(CAP_RAMP_K_MAX)); }
         }
         self.last_tau = tau_abs;
         let room = hold_nm - tau_abs;
-        let dq = if self.exhausted() || !tau_abs.is_finite() || room <= CAP_RAMP_MARGIN_NM { 0.0 } else { (room / self.k_est).min(max_step).max(0.0) };
+        let dq = if self.exhausted() || !tau_abs.is_finite() || room <= margin_nm { 0.0 } else { (room / self.k_est).min(max_step).max(0.0) };
         self.last_step = dq;
         dq
     }
@@ -2161,7 +2166,7 @@ enum GripPhase {
     /// settle timer once `hold` (or `advance_budget_s`) is reached, and bounded inline samples of
     /// |τ_gripper| and |load_gripper|.
     /// `ramp`: the squeeze started at the measured position after a torque cap trip and
-    /// presses in (squeeze_rad over half the window) until the torque reaches SQUEEZE_RAMP_FRACTION of the cap.
+    /// presses in (squeeze_rad over half the window) toward a hold torque below the cap.
     Squeeze {
         hold: f32,
         advance_elapsed: f64,
@@ -2170,6 +2175,7 @@ enum GripPhase {
         taus: SqueezeSamples,
         loads: SqueezeSamples,
         ramp: bool,
+        ramp_elapsed: f64,
         cap_ramp: CapRamp,
     },
 }
@@ -2750,7 +2756,7 @@ impl GripperMotion {
                 };
             }
         }
-        if let GripPhase::Squeeze { hold, advance_elapsed, advance_budget_s, elapsed, taus, loads, ramp, cap_ramp } = &mut self.phase {
+        if let GripPhase::Squeeze { hold, advance_elapsed, advance_budget_s, elapsed, taus, loads, ramp, ramp_elapsed, cap_ramp } = &mut self.phase {
             // torque cap: over it the squeeze holds the measured jaw and ramps in again on CapRamp
             if let Some(cap) = force_cap {
                 let hold_press = (*hold - m_g) * dir;
@@ -2764,14 +2770,17 @@ impl GripperMotion {
                 };
                 if tau_g.abs() > cap {
                     // over the cap: hold the measured jaw (no press), like the supervisor's latch,
-                    // then press in again on the stiffness-sized ramp (CapRamp) up to
-                    // SQUEEZE_RAMP_FRACTION of the cap; after CAP_RAMP_MAX_TRIPS trips it holds
+                    // then press in again on the stiffness-sized ramp up to the hold target
                     if *ramp { cap_ramp.trip(tau_g.abs(), active_press.max(0.0)); } else { *cap_ramp = CapRamp::from_trip(tau_g.abs(), active_press.max(0.0)); }
                     if hold_press > 0.0 { *hold = m_g; }
                     *ramp = true;
                 } else if *ramp && hold_press < squeeze_rad {
+                    let hold_target = (SQUEEZE_RAMP_FRACTION * cap)
+                        .max(self.policy.holding_torque_nm * 2.0)
+                        .min(cap * 0.85);
+                    let margin = CAP_RAMP_MARGIN_NM.min((hold_target - self.policy.holding_torque_nm).max(0.01) * 0.4);
                     let max_step = ((ramp_rate * ctx.dt) as f32).min(squeeze_rad - hold_press);
-                    *hold += dir * cap_ramp.step(tau_g.abs(), SQUEEZE_RAMP_FRACTION * cap, max_step);
+                    *hold += dir * cap_ramp.step_with_margin(tau_g.abs(), hold_target, max_step, margin);
                 }
             }
             let next_q = match self.planned_vel_raw {
@@ -2782,7 +2791,17 @@ impl GripperMotion {
                 positions[idx] = next_q;
             }
             let cmd_reached = (next_q - *hold).abs() <= 1e-4;
-            if cmd_reached || *advance_elapsed >= *advance_budget_s - 1e-9 {
+            // Snap-back unloads the jaw. Give it up to 0.8 s to rebuild holding torque
+            // before low samples can count toward the settle median.
+            if *ramp
+                && force_cap.is_some()
+                && tau_g.abs() < self.policy.holding_torque_nm
+                && (*hold - m_g) * dir < squeeze_rad - 1e-4
+                && !cap_ramp.exhausted()
+                && *ramp_elapsed < 0.8
+            {
+                *ramp_elapsed += ctx.dt;
+            } else if cmd_reached || *advance_elapsed >= *advance_budget_s - 1e-9 {
                 *elapsed += ctx.dt;
                 taus.push(tau_g.abs());
                 loads.push(ctx.loads.get(idx).copied().unwrap_or(0.0).abs());
@@ -2962,6 +2981,7 @@ impl GripperMotion {
                     taus: SqueezeSamples::new(),
                     loads: SqueezeSamples::new(),
                     ramp,
+                    ramp_elapsed: 0.0,
                     cap_ramp,
                 };
                 StepStatus::Running

@@ -51,6 +51,16 @@ struct Moments {
 Moments mask_moments(const MaskView& mask);
 Moments mask_moments(const double* xs, const double* ys, size_t n, double scale_x = 1.0, double scale_y = 1.0);
 
+struct MinAreaObb {
+    double angle_deg = 0.0;   ///< long-side angle in [-90, 90), +x right, +y down
+    double width_px = 0.0;    ///< minor extent including one projected cell
+    double length_px = 0.0;   ///< major extent including one projected cell
+    double area_px2 = 0.0;    ///< fitted rectangle area of the cell centres, before cell expansion
+    bool ok = false;
+};
+MinAreaObb mask_min_area_obb(const double* xs, const double* ys, size_t n, double scale_x = 1.0, double scale_y = 1.0);
+MinAreaObb mask_min_area_obb(const MaskView& mask);
+
 struct CrossSection {
     double angle_deg;
     double conf;

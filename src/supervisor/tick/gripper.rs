@@ -20,8 +20,9 @@ impl SupervisorInner {
         if let Some(g_idx) = self.config.gripper_index() {
             let (is_bus_fresh, has_torque_feedback, has_load_feedback, pos_force_info) = if self.driver.is_some() {
                 if let Some(driver) = self.read_driver_for_tick() {
+                    let can_fresh_budget = Duration::from_millis(self.config.resolved_tx_frame_max_age_ms().max(50));
                     let fresh = self.feedback_numeric_valid
-                        && self.last_can_feedback_instant.is_some_and(|t| t.elapsed() < Duration::from_millis(50))
+                        && self.last_can_feedback_instant.is_some_and(|t| t.elapsed() < can_fresh_budget)
                         && driver.is_feedback_valid()
                         && (!self.scheduled_feetech() || driver.fresh_joint_states_into(
                             &[g_idx], Duration::from_millis(100), &mut [crate::model::JointState::default(); 1],
@@ -94,11 +95,11 @@ impl SupervisorInner {
             // A learned baseline moves the contact detection to baseline + margin; the regulated
             // grip torque stays contact_torque_nm, raised by at most GRIPPER_STREAM_TARGET_RAISE_MAX_NM.
             let v_cmd = self.commanded_velocities.get(g_idx).copied().unwrap_or(0.0);
-            let force_cap_nm = self.config.gripper_policy.as_ref().and_then(|p| p.max_close_torque_nm);
+            let profile_cap = self.config.gripper_policy.as_ref().and_then(|p| p.max_close_torque_nm);
             let contact_torque_nm = self.config.gripper_policy.as_ref().and_then(|p| p.contact_torque_nm);
             let stream_detect_nm = crate::gripper_baseline::closing_contact_threshold(self.gripper_baseline.as_ref(), p_meas,
                 crate::gripper_baseline::SLOW_BAND_MAX_RAD_S * 0.5,
-                contact_torque_nm, force_cap_nm).map(|t| t.0);
+                contact_torque_nm, profile_cap).map(|t| t.0);
             let regulator = self.config.gripper_policy.as_ref()
                 .and_then(|p| Some((p.contact_torque_nm?, p.stream_contact_speed_rad_s?)))
                 .map(|(c, speed)| {
@@ -132,7 +133,7 @@ impl SupervisorInner {
                                 let eval = self.gripper_stream_contact_detector.step(&crate::motion::GripperContactInput {
                                     baseline: self.gripper_baseline.as_ref(),
                                     contact_torque_nm,
-                                    max_close_torque_nm: force_cap_nm,
+                                    max_close_torque_nm: profile_cap,
                                     ceiling_torque_estimate_nm: ceiling_est_nm,
                                     stopped_stall_nm: Some(stall_nm),
                                     measured_pos: p_meas,
@@ -198,7 +199,15 @@ impl SupervisorInner {
             let closing = (p_cmd - p_meas) * close_dir > 1e-3 || (desired_g - p_meas) * close_dir > 1e-3 || v_cmd * close_dir > 1e-3;
             let opening = !closing
                 && ((p_cmd - p_meas) * close_dir < -1e-3 || (desired_g - p_meas) * close_dir < -1e-3 || v_cmd * close_dir < -1e-3);
-            let force_cap = self.config.gripper_policy.as_ref().and_then(|p| p.max_close_torque_nm);
+            let active_gripper_motion = self.active_trajectory.as_ref().and_then(|a| match &a.reference {
+                crate::motion::Reference::Gripper(gm) if gm.gripper_index == g_idx => Some(gm),
+                _ => None,
+            });
+            let motion_cap = active_gripper_motion.and_then(|gm| gm.policy.max_close_torque_nm);
+            let force_cap = match (profile_cap, motion_cap) {
+                (Some(profile), Some(motion)) => Some(profile.min(motion)),
+                _ => profile_cap.or(motion_cap),
+            };
             // closing: |τ| over the cap; opening: the torque pushing open over the cap (signed, so
             // releasing a squeezed object, whose torque still pushes closed, does not trip it)
             let over_cap = is_bus_fresh && has_torque_feedback && force_cap.is_some_and(|cap|
@@ -336,10 +345,6 @@ impl SupervisorInner {
                     }
                 }
             } else if !self.gripper_stalled && !gripper_hw_overload {
-                let active_gripper_motion = self.active_trajectory.as_ref().and_then(|a| match &a.reference {
-                    crate::motion::Reference::Gripper(gm) if gm.gripper_index == g_idx => Some(gm),
-                    _ => None,
-                });
                 // When driven open, only torque pushing in the opening direction (`-close_dir`)
                 // counts as stall effort — residual closing preload from a closed stop or squeeze
                 // (`tau_g * close_dir > 0`) must not falsely latch an opening stall while the
@@ -468,5 +473,37 @@ impl SupervisorInner {
                 self.gripper_stall_window.reset();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tick_gripper_stall_latches_at_active_motion_cap_below_profile_cap() {
+        let mut inner = SupervisorInner::new(ArmConfig::rebot_dm());
+        let g = inner.config.gripper_index().unwrap();
+        let mut policy = inner.config.gripper_policy.clone().unwrap();
+        assert_eq!(policy.max_close_torque_nm, Some(1.0));
+        let request = GripperRequest {
+            command: GripperCommand::Close, fraction: None, grasp: true, speed: 0.3, timeout_s: None, tag: None,
+        };
+        inner.apply_child_close_torque(&request, &mut policy, g, Some(0.4));
+        let motion = GripperMotion::new(request, policy, inner.config.limits[g].clone(), -2.0, g);
+        inner.target_positions[g] = motion.target;
+        inner.active_trajectory = Some(ActiveTrajectory::new(Some(1), Reference::Gripper(Box::new(motion))));
+        inner.is_torqued = true;
+        inner.measured_positions[g] = -2.0;
+        inner.commanded_positions[g] = -1.95;
+        inner.torques[g] = 0.39;
+        inner.tick_gripper_stall(0.02);
+        assert!(!inner.gripper_stalled);
+
+        inner.torques[g] = 0.45;
+        inner.tick_gripper_stall(0.02);
+        assert!(inner.gripper_stalled && inner.gripper_force_capped);
+        assert_eq!(inner.commanded_positions[g], inner.measured_positions[g]);
+        assert_eq!(inner.gripper_cap_ramp.unwrap().trips, 1);
     }
 }

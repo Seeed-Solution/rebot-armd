@@ -116,18 +116,20 @@ function renderMotionLimit(o) {
   const el = $('ml-chip');
   if (!el) return;
   const ml = o.motion_limit, now = Date.now();
+  const graspRunning = o.action && o.action.kind === 'grasp' && o.action.state === 'running';
+  const gripForceKey = graspRunning ? 'ml.grip_force_grasp' : 'ml.grip_force';
   // gripper torque cap trips (observation.gripper.force_limit_trips): a toast per new trip, so a
   // trip shorter than the observation interval is still reported
   const trips = o.gripper && o.gripper.force_limit_trips;
   if (typeof trips === 'number') {
-    if (ML.gripTrips != null && trips > ML.gripTrips) toast(t('ml.grip_force'), 'err', 'GRIPPER_FORCE');
+    if (ML.gripTrips != null && trips > ML.gripTrips) toast(t(gripForceKey), graspRunning ? 'info' : 'err', 'GRIPPER_FORCE');
     ML.gripTrips = trips;
   }
   if (ml) {
     const age = o.timestamp * 1000 - ml.since_ms;
     const key = ml.reason === 'joint_limit' ? 'ml.limit' : ml.reason === 'blocked' ? 'ml.blocked'
       : ml.reason === 'torque' ? 'ml.torque' : ml.reason === 'workspace' ? 'ml.workspace'
-      : ml.reason === 'gripper_force' ? 'ml.grip_force'
+      : ml.reason === 'gripper_force' ? gripForceKey
       : ml.reason === 'power' ? (o.power && o.power.hold ? 'ml.power' : 'ml.power_slow')
       : age >= 1000 ? (ml.joint != null && ml.joint < 3 ? 'ml.slow_big' : 'ml.slow') : '';
     if (key) {

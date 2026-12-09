@@ -868,6 +868,66 @@ fn very_stiff_grasp_stays_under_the_cap_after_the_impact() {
     }
 }
 
+#[test]
+fn low_cap_grasp_samples_holding_after_snap_back_and_finishes_if_unloaded() {
+    use armd::motion::{GripperMotion, StepCtx, StepStatus};
+
+    let jaw = -2.0;
+    let limit = ArmConfig::rebot_dm().limits[6].clone();
+    for (cap, stiffness) in [(0.30, 6.0), (0.15, 6.0), (0.30, 0.0)] {
+        let mut policy = GripperPolicy::rebot_dm();
+        policy.apply_close_torque_override(Some(cap));
+        let threshold = policy.holding_torque_nm;
+        let settle_ticks = (policy.settle_ms as f64 / (1000.0 * DT)).round() as usize;
+        let mut motion = GripperMotion::try_with_close_speed_limit(
+            close(true), policy, limit.clone(), jaw, 0, Some(0.10),
+        ).unwrap();
+        let mut step = |command, torque| motion.step(&StepCtx {
+            dt: DT, time_scale: 1.0, measured: &[jaw], measured_velocities: &[0.0],
+            commanded: &[command], commanded_velocities: &[0.0], torques: &[torque],
+            loads: &[0.0], feedback_fresh: true, torque_feedback: true, load_feedback: false,
+            gripper_stalled: true, gripper_stall_sign: 1.0, gripper_force_capped: false,
+        });
+
+        // The stalled close starts squeezing. The impact on the first wire step
+        // trips the cap, and retreating to the measured jaw unloads it completely.
+        let squeeze = step(jaw, 0.0);
+        assert!(squeeze.positions[0] > jaw);
+        let snap = step(squeeze.positions[0], 0.32);
+        assert_eq!(snap.positions[0], jaw);
+        let mut command = snap.positions[0];
+        let mut first_holding_tick = None;
+        let wait_ticks = (0.8 / DT).round() as usize;
+        for tick in 0..=wait_ticks + settle_ticks {
+            let tau = stiffness * (command - jaw);
+            assert!((0.0..=cap).contains(&tau));
+            if tau >= threshold {
+                first_holding_tick.get_or_insert(tick);
+            }
+            let out = step(command, tau);
+            command = out.positions[0];
+            if let StepStatus::Done { holding, .. } = out.status {
+                assert_eq!(holding, Some(stiffness > 0.0));
+                if stiffness > 0.0 {
+                    let first = first_holding_tick.expect("ramp rebuilt holding torque");
+                    assert!(first > settle_ticks / 2, "pre-ramp samples would dominate the median");
+                    if cap == 0.15 {
+                        assert!(tau > 0.085, "low-cap ramp stopped too early at {tau} N·m");
+                    }
+                } else {
+                    assert!(first_holding_tick.is_none());
+                }
+                // Allow the single over-cap impact sample at the start of the window.
+                let samples = tick + 1 - first_holding_tick.unwrap_or(wait_ticks);
+                assert!((settle_ticks - 1..=settle_ticks).contains(&samples));
+                break;
+            }
+            assert_eq!(out.status, StepStatus::Running);
+            assert!(tick < wait_ticks + settle_ticks, "capped grasp did not finish");
+        }
+    }
+}
+
 /// CapRamp: steps keep the predicted torque at or below the hold torque for the estimated
 /// stiffness, the estimate only grows with observed steps, and the third trip on a contact
 /// ends the ramping.

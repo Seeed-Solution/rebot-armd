@@ -1256,6 +1256,45 @@ fn r2_b11_read_joint_states_error_clears_freshness_and_freezes_streaming_close()
 }
 
 #[test]
+fn streaming_close_uses_configured_can_feedback_freshness_budget() {
+    for (max_age_ms, feedback_age_ms, should_trip) in [
+        (Some(160), Some(75), false),
+        (Some(160), Some(200), true),
+        (Some(160), None, true), // read error
+        (None, Some(75), true),
+    ] {
+        let mut cfg = ArmConfig::rebot_dm();
+        cfg.tx_frame_max_age_ms = max_age_ms;
+        cfg.gripper_policy.as_mut().unwrap().max_close_torque_nm = Some(1.0);
+        let mut q = INSPECT;
+        q[6] = -3.0;
+        let drv = MockFbArm::new(q, true);
+        let mut inner = common::sim_at(cfg, &q);
+        inner.driver = Some(armd::supervisor_lock::DriverSlot::legacy(Box::new(drv.clone())));
+        inner.tick(0.02);
+        assert!(inner.last_can_feedback_instant.is_some());
+
+        q[6] = -0.2;
+        let epoch = inner.safety.epoch_id();
+        let admitted = inner.check_admission(inner.current_admission_stamp()).unwrap();
+        SupervisorInner::servo(admitted, q.to_vec(), epoch).unwrap();
+        if let Some(ms) = feedback_age_ms {
+            drv.state.lock().unwrap().feedback_age = Duration::from_millis(ms);
+        } else {
+            drv.state.lock().unwrap().fail_read = true;
+        }
+        assert!(drv.is_feedback_valid());
+        inner.tick(0.02);
+
+        assert_eq!(inner.last_can_feedback_instant.is_some(), feedback_age_ms.is_some());
+        assert_eq!(
+            (inner.gripper_force_capped, inner.gripper_stalled), (should_trip, should_trip),
+            "tx_frame_max_age_ms={max_age_ms:?}, feedback_age_ms={feedback_age_ms:?}"
+        );
+    }
+}
+
+#[test]
 fn r2_m05_m06_hover_resume_requires_fp_and_physical_jaw_curve_required() {
     // M05: resume without candidate_fingerprint -> rejected
     let mut cfg = finray_cfg();

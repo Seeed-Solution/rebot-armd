@@ -33,6 +33,7 @@ const LIMITS = [[-3.14159, 3.14159, 2], [-2.0944, 2.0944, 2], [-2.61799, 2.61799
   .map(([a, b, v]) => ({ min_position: a, max_position: b, max_velocity: v }));
 const TILT = -36.995338439941406;
 const SETUP = { table_z_m: 0.012, approach_height_m: 0.15, grasp_height_m: 0.015, lift_height_m: 0.12, grip_pixel_norm: [0.5, 0.5], camera_tilt_deg: TILT,
+  ibvs_forward_offset_m: 0.005, ibvs_lateral_offset_m: 0, ibvs_roll_offset_m: 0.010, ibvs_roll_offset_dir: 'ccw_inner',
   image_size_px: [640, 360], fx_px: 600, fy_px: 600, centre_tol_px: 10, acquire_camera_down: 'auto' };
 const V = { mode: 'yolo', subs: new Map(), trig: 0 };
 const json = (res, o, code = 200) => { res.writeHead(code, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };

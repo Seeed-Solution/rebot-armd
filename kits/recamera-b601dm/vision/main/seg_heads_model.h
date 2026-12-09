@@ -13,7 +13,7 @@ namespace yolo {
 using Engine = ma::engine::Engine;
 
 /**
- * YOLO11-seg cut before the head decode (10 outputs, seg_heads.h), e.g. the 384x640 model for
+ * FastSAM-s or YOLO11-seg cut before the head decode (10 outputs, seg_heads.h), e.g. the 384x640 model for
  * the 16:9 stream. The model input is filled from the visible content of the frame (letterbox,
  * no stretch); boxes are reported normalised to the frame like the other models, and the masks
  * give the same fields as SegModel (angle_deg, angle_conf, grasp_width_px, mask_focus).
@@ -46,6 +46,7 @@ private:
     ma_err_t decode();
 
     rv::SegHeadsInfo info_;
+    bool input_nchw_;
     rv::LetterboxGeom geom_;
     float frame_w_ = 0;
     float frame_h_ = 0;

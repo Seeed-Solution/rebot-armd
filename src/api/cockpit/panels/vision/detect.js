@@ -335,6 +335,13 @@ function videoSrcRes() {
   return (srcW && srcH) ? [srcW, srcH] : null;
 }
 
+function publishLiveDetections(detections, source) {
+  S.detections = detections;
+  S.detSource = source;
+  S.detLastReceivedAt = performance.now();
+  tidyLearnFrame(detections);
+}
+
 let detWsRetryCount = 0;
 let detWsRetryTimer = null;
 function scheduleDetWsRetry() {
@@ -363,10 +370,7 @@ function connectDetectionWS() {
     if (performance.now() < (S.detHoldUntil || 0)) return; // a snapshot result is on screen
     try {
       const data = JSON.parse(ev.data);
-      const parsed = parseDetections(data, videoSrcRes());
-      S.detections = parsed;
-      S.detSource = 'det_ws';
-      S.detLastReceivedAt = performance.now();
+      publishLiveDetections(parseDetections(data, videoSrcRes()), 'det_ws');
     } catch (_) {}
   };
   ws.onclose = () => {

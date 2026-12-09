@@ -1,7 +1,7 @@
-// Decoder for a YOLO11-seg model cut before its detection-head decode (10 outputs): per
+// Decoder for YOLO11-seg and FastSAM-s cut before the detection-head decode (10 outputs): per
 // stride 8 / 16 / 32 a box tensor [1, 64, H, W] (DFL 4 x 16 bins), a class tensor [1, nc, H, W]
 // (logits, no sigmoid) and a mask-coefficient tensor [1, 32, H, W]; plus the prototypes
-// [1, 32, in_h / 4, in_w / 4]. All FP32, NCHW. Portable: no SDK, host-tested
+// [1, 32, in_h / 4, in_w / 4]. Uniform FP32 or INT8, NCHW. Portable: no SDK, host-tested
 // (tests/seg_heads_test.cpp). The model wrapper is seg_heads_model.*.
 #ifndef REBOT_VISION_SEG_HEADS_H_
 #define REBOT_VISION_SEG_HEADS_H_
@@ -33,6 +33,7 @@ struct SegHeadsInfo {
     size_t proto = 0;
     int proto_h = 0;
     int proto_w = 0;
+    ObbDataType dtype = ObbDataType::Unknown;
 };
 
 /**
@@ -68,6 +69,20 @@ float seg_logit(float threshold);
 std::vector<SegCandidate> decode_seg_heads(const SegHeadsInfo& info, const float* const* outputs, float conf,
                                            bool prefilter = true, std::vector<float>* scratch = nullptr);
 
+struct SegTensorView {
+    const void* data = nullptr;
+    bool is_int8 = false;
+    float scale = 1.0f;
+    int32_t zero_point = 0;
+
+    float dequantize(size_t i) const {
+        return (static_cast<float>(static_cast<const int8_t*>(data)[i]) - static_cast<float>(zero_point)) * scale;
+    }
+};
+
+std::vector<SegCandidate> decode_seg_heads_views(const SegHeadsInfo& info, const SegTensorView* outputs, float conf,
+                                                 bool prefilter = true, std::vector<float>* scratch = nullptr);
+
 /**
  * Class-aware greedy NMS (suppress IoU > `iou`), best score first. At most `max_nms` candidates
  * (top by score) enter and at most `max_det` are returned.
@@ -97,6 +112,15 @@ LetterboxGeom letterbox_geom(float content_x, float content_y, float content_w, 
  */
 void letterbox_rgb(const uint8_t* frame, int frame_w, int frame_h, int stride, const LetterboxGeom& g,
                    uint8_t* input, int in_w, int in_h, uint8_t pad_value = 114);
+
+/** Planar RGB in [0, 1]. Integer destinations use the real-value step per quantized unit
+ *  and return false for a nonpositive or nonfinite step. */
+void letterbox_rgb_planar_f32(const uint8_t* frame, int frame_w, int frame_h, int stride, const LetterboxGeom& g,
+                              float* input, int in_w, int in_h, uint8_t pad_value = 114);
+bool letterbox_rgb_planar_i8(const uint8_t* frame, int frame_w, int frame_h, int stride, const LetterboxGeom& g,
+                             int8_t* input, int in_w, int in_h, float scale, int32_t zero_point, uint8_t pad_value = 114);
+bool letterbox_rgb_planar_u8(const uint8_t* frame, int frame_w, int frame_h, int stride, const LetterboxGeom& g,
+                             uint8_t* input, int in_w, int in_h, float scale, int32_t zero_point, uint8_t pad_value = 114);
 
 /**
  * A kept box for the result: clipped to the content in the input, mapped to the frame and

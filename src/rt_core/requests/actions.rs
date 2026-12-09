@@ -329,6 +329,7 @@ pub enum StagedAction {
         command: GripperCommandKind,
         fraction: Option<f64>,
         grasp: bool,
+        close_torque_nm: Option<f32>,
         speed: f64,
         timeout_s: Option<f64>,
         max_budget_s: Option<f64>,
@@ -2043,6 +2044,7 @@ impl PreparedGripperAction {
             command: self.request.command.into(),
             fraction: self.request.fraction,
             grasp: self.request.grasp,
+            close_torque_nm: None,
             speed: self.request.speed,
             timeout_s: self.request.timeout_s,
             max_budget_s: self.max_budget_s,
@@ -3108,6 +3110,19 @@ pub fn prepare_child_gripper_slot(
     child: ChildSpec,
     learn: StagedLearn,
 ) -> Result<PlanSlot, &'static str> {
+    let request = GripperRequest { command, fraction, grasp, speed, timeout_s, tag: None };
+    prepare_child_gripper_slot_with_torque(start, &request, None, max_budget_s, extend_pos_force_close_timeout, child, learn)
+}
+
+pub(crate) fn prepare_child_gripper_slot_with_torque(
+    start: &[f32],
+    request: &GripperRequest,
+    close_torque_nm: Option<f32>,
+    max_budget_s: Option<f64>,
+    extend_pos_force_close_timeout: bool,
+    child: ChildSpec,
+    learn: StagedLearn,
+) -> Result<PlanSlot, &'static str> {
     let dof = start.len();
     if dof == 0 || dof > MAX_DOF {
         return Err("INVALID_COMMAND");
@@ -3120,11 +3135,12 @@ pub fn prepare_child_gripper_slot(
         child: Some(child),
         dof: dof as u8,
         start: s,
-        command: command.into(),
-        fraction,
-        grasp,
-        speed,
-        timeout_s,
+        command: request.command.into(),
+        fraction: request.fraction,
+        grasp: request.grasp,
+        close_torque_nm,
+        speed: request.speed,
+        timeout_s: request.timeout_s,
         max_budget_s,
         extend_pos_force_close_timeout,
         speed_scale: None,
@@ -3903,7 +3919,7 @@ fn install_move_joint_rt(
     this.safety
         .mark_motion_started()
         .map_err(|e| CommitRefusal::code(static_code(ArmError::Safety(e))))?;
-    this.last_heartbeat = ctx.now;
+    this.touch_active_lease_at(ctx.now.max(Instant::now()));
     let id = this.begin_action_rt_tagged(kind.action_kind_str(), slot.action_tag);
     this.last_action.as_mut().expect("just began action").rt_pose_approach = slot.pose_approach;
     if let Some(s) = power_scale {
@@ -4107,7 +4123,7 @@ fn install_gripper_rt(
     if gripper_idx < this.target_positions.len() {
         this.target_positions[gripper_idx] = target_g;
     }
-    this.last_heartbeat = ctx.now;
+    this.touch_active_lease_at(ctx.now.max(Instant::now()));
     let id = this.begin_action_rt_tagged("gripper", tag);
     let boxed = this.box_gripper_motion_rt(motion);
     this.replace_active_trajectory(Some(ActiveTrajectory::new(
@@ -4667,6 +4683,7 @@ pub enum MacroChildPayload {
         spec: ChildSpec,
         start: Vec<f32>,
         request: GripperRequest,
+        close_torque_nm: Option<f32>,
         learn: LearnMode,
         max_budget_s: Option<f64>,
         extend_pos_force_close_timeout: bool,
@@ -5000,6 +5017,7 @@ pub fn install_macro_child(
             spec,
             start,
             request,
+            close_torque_nm,
             learn,
             max_budget_s,
             extend_pos_force_close_timeout,
@@ -5014,13 +5032,14 @@ pub fn install_macro_child(
                     return Err(r.into_arm_error(inner));
                 }
             };
-            let (dur, timeout_s, is_pf) = match SupervisorInner::start_macro_gripper_learning_within(
+            let (dur, timeout_s, is_pf) = match SupervisorInner::start_macro_gripper_child(
                 admitted,
                 parent_id,
                 request,
                 learn,
                 max_budget_s,
                 extend_pos_force_close_timeout,
+                close_torque_nm,
             ) {
                 Ok(v) => v,
                 Err(e) => {
@@ -5419,7 +5438,6 @@ fn install_macro_child_slot_rt(
                 this.guard_next_macro_child(parent_id, None);
                 return Err(CommitRefusal::code(static_code(ArmError::Safety(e))));
             }
-            this.last_heartbeat = ctx.now;
             if let Some(s) = power_scale {
                 this.note_action_power_scale(parent_id, s);
             }
@@ -5434,6 +5452,7 @@ fn install_macro_child_slot_rt(
             this.set_macro_sub_running(parent_id);
             let ticket = arm_child_deadline_clamped(this, parent_id, &spec, ctx.now, None)
                 .ok_or(CommitRefusal::code("PARENT_REPLACED"))?;
+            this.touch_active_lease_at(ctx.now.max(Instant::now()));
             Ok(InstalledMacroChild {
                 parent: ActionId(parent_id),
                 ticket,
@@ -5447,6 +5466,7 @@ fn install_macro_child_slot_rt(
             command,
             fraction,
             grasp,
+            close_torque_nm,
             speed,
             timeout_s,
             max_budget_s,
@@ -5457,7 +5477,7 @@ fn install_macro_child_slot_rt(
                 return Err(CommitRefusal::code("INVALID_COMMAND"));
             }
             let gripper_idx = inner.config.gripper_index().ok_or(CommitRefusal::code("UNSUPPORTED"))?;
-            let policy = inner
+            let mut policy = inner
                 .config
                 .gripper_policy
                 .as_ref()
@@ -5473,6 +5493,7 @@ fn install_macro_child_slot_rt(
                 timeout_s,
                 tag: None,
             };
+            inner.apply_child_close_torque(&request, &mut policy, gripper_idx, close_torque_nm);
             if policy.max_close_torque_nm.is_some() {
                 inner.check_gripper_close_torque_feedback_rt(
                     request.command,
@@ -5561,7 +5582,7 @@ fn install_macro_child_slot_rt(
             if gripper_idx < this.target_positions.len() {
                 this.target_positions[gripper_idx] = target_g;
             }
-            this.last_heartbeat = ctx.now;
+            this.touch_active_lease_at(ctx.now.max(Instant::now()));
             let boxed = this.box_gripper_motion_rt(motion);
             this.replace_active_trajectory(Some(ActiveTrajectory::new(
                 Some(parent_id),

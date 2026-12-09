@@ -109,6 +109,103 @@ Moments mask_moments(const MaskView& mask) {
 
 namespace {
 
+using HullPoint = std::array<double, 2>;
+
+double cross(const HullPoint& a, const HullPoint& b, const HullPoint& p) {
+    return (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+}
+
+std::vector<HullPoint> convex_hull(std::vector<HullPoint> points) {
+    std::sort(points.begin(), points.end());
+    points.erase(std::unique(points.begin(), points.end()), points.end());
+    if (points.size() < 3) return points;
+    std::vector<HullPoint> hull;
+    hull.reserve(points.size() + 1);
+    auto append = [&](const HullPoint& p, size_t start) {
+        while (hull.size() >= start + 2 && cross(hull[hull.size() - 2], hull.back(), p) <= 0.0) hull.pop_back();
+        hull.push_back(p);
+    };
+    for (const auto& p : points) append(p, 0);
+    const size_t upper = hull.size() - 1;
+    for (auto it = points.rbegin() + 1; it != points.rend(); ++it) append(*it, upper);
+    hull.pop_back();  // repeated starting vertex
+    return hull;
+}
+
+double axis_degrees(double deg) {
+    const double axis = std::remainder(deg, 180.0);
+    return axis >= 90.0 ? axis - 180.0 : axis;
+}
+
+MinAreaObb fit_mask_obb(const double* xs, const double* ys, size_t n, double sx, double sy,
+                        const std::vector<size_t>* row_ends, double* rectangularity = nullptr) {
+    if (!xs || !ys || n < 3) return {};
+    std::vector<HullPoint> points;
+    if (row_ends) {
+        // Only the two extreme foreground cells of each nonempty raster row can lie on the hull.
+        points.reserve(2 * row_ends->size());
+        for (size_t r = 1; r < row_ends->size(); ++r) {
+            const size_t first = (*row_ends)[r - 1], last = (*row_ends)[r] - 1;
+            points.push_back({xs[first] * sx, ys[first] * sy});
+            if (last != first) points.push_back({xs[last] * sx, ys[last] * sy});
+        }
+    } else {
+        points.reserve(n);
+        for (size_t i = 0; i < n; ++i) points.push_back({xs[i] * sx, ys[i] * sy});
+    }
+    for (const auto& p : points) {
+        if (!std::isfinite(p[0]) || !std::isfinite(p[1])) return {};
+    }
+    const auto hull = convex_hull(std::move(points));
+    if (hull.size() < 3) return {};
+
+    constexpr double tol = 1e-6;
+    std::vector<MinAreaObb> boxes;
+    boxes.reserve(hull.size());
+    double min_area = std::numeric_limits<double>::infinity(), twice_hull_area = 0;
+    for (size_t i = 0; i < hull.size(); ++i) {
+        const auto& p = hull[i];
+        const auto& next = hull[(i + 1) % hull.size()];
+        const double dx = next[0] - p[0], dy = next[1] - p[1];
+        const double edge = std::hypot(dx, dy);
+        const double c = dx / edge, s = dy / edge;
+        double lo_a = 0, hi_a = 0, lo_b = 0, hi_b = 0;
+        for (const auto& q : hull) {
+            const double x = q[0] - p[0], y = q[1] - p[1];
+            const double a = c * x + s * y, b = -s * x + c * y;
+            lo_a = std::min(lo_a, a);
+            hi_a = std::max(hi_a, a);
+            lo_b = std::min(lo_b, b);
+            hi_b = std::max(hi_b, b);
+        }
+        const double span_a = hi_a - lo_a, span_b = hi_b - lo_b;
+        const double area = span_a * span_b;
+        const double extent_a = span_a + std::abs(c * sx) + std::abs(s * sy);
+        const double extent_b = span_b + std::abs(s * sx) + std::abs(c * sy);
+        const double axis_a = axis_degrees(std::atan2(dy, dx) * kRadToDeg);
+        const double axis_b = axis_degrees(axis_a + 90.0);
+        double major = extent_a >= extent_b ? axis_a : axis_b;
+        if (std::abs(span_a - span_b) <= tol * std::max(span_a, span_b) &&
+            std::abs(extent_a - extent_b) <= tol * std::max(extent_a, extent_b)) {
+            major = std::abs(axis_a) <= std::abs(axis_b) ? axis_a : axis_b;
+        }
+        boxes.push_back({major, std::min(extent_a, extent_b), std::max(extent_a, extent_b), area, true});
+        min_area = std::min(min_area, area);
+        twice_hull_area += cross(hull.front(), p, next);
+    }
+    MinAreaObb best;
+    double best_grasp = std::numeric_limits<double>::infinity();
+    for (const auto& box : boxes) {
+        const double grasp = std::abs(axis_degrees(box.angle_deg + 90.0));
+        if (box.area_px2 <= min_area * (1.0 + tol) && grasp < best_grasp) {
+            best = box;
+            best_grasp = grasp;
+        }
+    }
+    if (rectangularity && best.area_px2 > 0) *rectangularity = 0.5 * twice_hull_area / best.area_px2;
+    return best;
+}
+
 // Raster points are sorted by x within each row. Both projections are monotone there,
 // so the first and last foreground points inside the band give its projected extrema.
 void project_mask_rows(const std::vector<size_t>& row_ends, const double* px, const double* py,
@@ -245,7 +342,13 @@ CrossSection cross_section(const double* xs, const double* ys, size_t n, int ste
 
     const double thresh = std::max(w_min + 1.0, w_min * 1.05);
     const Moments moments = mask_moments(xs, ys, n, scale_x, scale_y);
-    const double pca_short = moments.angle_deg + 90.0;
+    double target = moments.angle_deg + 90.0;
+    if (moments.conf < 0.08) {
+        double rectangularity = 0;
+        const auto obb = fit_mask_obb(xs, ys, n, scale_x, scale_y, row_ends, &rectangularity);
+        // A flat-sided hull nearly fills its fitted box. A circular hull fills only pi/4.
+        if (obb.ok && rectangularity >= 0.90) target = obb.angle_deg + 90.0;
+    }
 
     int best_cand = thetas[0];
     double best_ang_dist = std::numeric_limits<double>::infinity();
@@ -255,8 +358,7 @@ CrossSection cross_section(const double* xs, const double* ys, size_t n, int ste
     for (size_t k = 0; k < thetas.size(); ++k) {
         if (widths[k] <= thresh) {
             const int theta = thetas[k];
-            // ang_dist = abs((theta - pca_short + 90.0) % 180.0 - 90.0)
-            const double v = static_cast<double>(theta) - pca_short + 90.0;
+            const double v = static_cast<double>(theta) - target + 90.0;
             double rem = std::fmod(v, 180.0);
             if (rem < 0.0) rem += 180.0;
             const double raw_ang_dist = std::abs(rem - 90.0);
@@ -318,6 +420,18 @@ CrossSection cross_section(const double* xs, const double* ys, size_t n, int ste
 }
 
 }  // namespace
+
+MinAreaObb mask_min_area_obb(const double* xs, const double* ys, size_t n, double scale_x, double scale_y) {
+    return fit_mask_obb(xs, ys, n, scale_x, scale_y, nullptr);
+}
+
+MinAreaObb mask_min_area_obb(const MaskView& mask) {
+    if (mask.stride < mask.w) return {};
+    std::vector<double> xs, ys;
+    std::vector<size_t> row_ends{0};
+    extract_points_from_mask(mask, xs, ys, &row_ends);
+    return fit_mask_obb(xs.data(), ys.data(), xs.size(), mask.scale_x, mask.scale_y, &row_ends);
+}
 
 CrossSection mask_cross_section(const double* xs, const double* ys, size_t n, int step_deg, double band_px,
                                double scale_x, double scale_y) {

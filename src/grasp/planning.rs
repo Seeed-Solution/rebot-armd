@@ -21,7 +21,10 @@ use super::{
 pub struct GraspRequest {
     pub label: String,
     pub box_norm: [f64; 4],
+    /// Click used for initial mask acquisition when the request supplies no box.
+    pub point_norm: Option<[f64; 2]>,
     pub frame_id: Option<u64>,
+    pub close_torque_nm: Option<f32>,
     /// Effective setup: base, then the task's overrides, then the request's (no `tasks`).
     pub setup: GraspSetup,
     pub tag: Option<String>,
@@ -31,7 +34,7 @@ pub struct GraspRequest {
     pub requires: TaskRequires,
     /// The task's model switch (None without a task or when it names no models).
     pub models: Option<TaskModels>,
-    /// Resolved grasp planner backend (`top_down` or `adaptive`).
+    /// Resolved grasp planner, including a registered plugin's canonical name.
     pub planner: Planner,
     /// Where [`Self::planner`] came from (default, request `strategy` alias, or task `planner`).
     pub planner_source: PlannerSource,
@@ -41,18 +44,33 @@ pub struct GraspRequest {
     pub measurement_ref: Option<String>,
 }
 
-/// Body of `/api/v1/action/grasp`: `{label, box_norm, frame_id?, ts_ms?, task?, overrides?, tag?}`.
+/// Parse a grasp selection from a labelled box or a normalized click.
 /// The setup is `base`, then the overrides of `task`, then `overrides`.
 pub fn parse_grasp(body: &Value, base: &GraspSetup) -> Result<GraspRequest, MotionError> {
     let bad = |m: &str| MotionError::InvalidCommand(m.to_string());
-    let label = body.get("label").and_then(Value::as_str).filter(|l| !l.is_empty() && l.len() <= 64)
-        .ok_or_else(|| bad("label must be a non-empty string of at most 64 bytes"))?.to_string();
-    let b = body.get("box_norm").and_then(Value::as_array).filter(|b| b.len() == 4)
-        .ok_or_else(|| bad("box_norm must be [x0, y0, x1, y1] in [0, 1]"))?;
-    let mut box_norm = [0.0; 4];
-    for (o, v) in box_norm.iter_mut().zip(b) {
-        *o = v.as_f64().filter(|x| (0.0..=1.0).contains(x)).ok_or_else(|| bad("box_norm must be [x0, y0, x1, y1] in [0, 1]"))?;
+    fn normalized<const N: usize>(value: &Value) -> Option<[f64; N]> {
+        let arr = value.as_array().filter(|a| a.len() == N)?;
+        let mut out = [0.0; N];
+        for (coord, v) in out.iter_mut().zip(arr) {
+            *coord = v.as_f64().filter(|x| (0.0..=1.0).contains(x))?;
+        }
+        Some(out)
     }
+    let point = match body.get("point_norm") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(normalized::<2>(v).ok_or_else(|| bad("point_norm must be [u, v] in [0, 1]"))?),
+    };
+    let label = match body.get("label") {
+        None | Some(Value::Null) if point.is_some() => "object",
+        _ => body["label"].as_str().filter(|l| !l.is_empty() && l.len() <= 64)
+            .ok_or_else(|| bad("label must be a non-empty string of at most 64 bytes"))?,
+    }.to_string();
+    let point_norm = point.filter(|_| body["box_norm"].is_null());
+    let box_norm = if let Some([u, v]) = point_norm {
+        [(u - 0.03).max(0.0), (v - 0.03).max(0.0), (u + 0.03).min(1.0), (v + 0.03).min(1.0)]
+    } else {
+        normalized::<4>(&body["box_norm"]).ok_or_else(|| bad("box_norm must be [x0, y0, x1, y1] in [0, 1]"))?
+    };
     if box_norm[2] <= box_norm[0] || box_norm[3] <= box_norm[1] { return Err(bad("box_norm needs x0 < x1 and y0 < y1")); }
     let frame_id = match body.get("frame_id") {
         None | Some(Value::Null) => None,
@@ -87,11 +105,18 @@ pub fn parse_grasp(body: &Value, base: &GraspSetup) -> Result<GraspRequest, Moti
         _ => return Err(bad("tag must be a string of at most 64 bytes")),
     };
     let approach = crate::backlash::parse_request(body)?;
+    let close_torque_nm = match body.get("close_torque_nm") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_f64().map(|n| n as f32).filter(|n| n.is_finite() && *n > 0.0)
+            .ok_or_else(|| bad("close_torque_nm must be a positive finite number"))?),
+    };
     let measurement_ref = super::multiview::parse_measurement_ref(body)?;
     Ok(GraspRequest {
         label,
         box_norm,
+        point_norm,
         frame_id,
+        close_torque_nm,
         setup,
         tag,
         task,
@@ -413,6 +438,9 @@ fn prepare_from_env_parts(
         ));
     }
     let Some(base) = env.grasp_setup.clone() else {
+        if let Some(Planner::Plugin(name)) = parse_explicit_strategy(body)? {
+            return Err(MotionError::Unsupported(format!("strategy {name:?} needs a grasp setup")).into());
+        }
         return Err(wrap(
             "snapshot",
             MotionError::Unsupported(
@@ -424,10 +452,16 @@ fn prepare_from_env_parts(
     if env.camera_calibrated {
         refuse_calibrated_request(&base, body).map_err(|e| wrap("request", e.into()))?;
     }
-    let Some(policy) = env.config.gripper_policy.clone() else {
+    let parsed = parse_grasp(body, &base);
+    let Some(policy) = env.config.gripper_policy.as_ref() else {
+        if let Ok(request) = &parsed {
+            if matches!(request.planner, Planner::Plugin(_)) {
+                check_availability(request, &env.config)?;
+            }
+        }
         return Err(wrap("snapshot", MotionError::Unsupported("Grasp needs a gripper policy".into()).into()));
     };
-    let request = parse_grasp(body, &base).map_err(|e| wrap("request", e.into()))?;
+    let request = parsed.map_err(|e| wrap("request", e.into()))?;
     let adaptive = request.planner == Planner::Adaptive;
     let source = request.planner_source;
     check_availability(&request, &env.config).map_err(|e| if adaptive { adaptive_planner_err("snapshot", source, e) } else { e })?;
@@ -443,6 +477,9 @@ fn prepare_from_env_parts(
         fresh_target_gate: None,
         log_ctx: crate::grasp_select::SelectionLogContext::default(),
     };
+    if matches!(pending.request.planner, Planner::Plugin(_)) {
+        return Ok(pending);
+    }
     let state = shared_env(env, commanded_positions, &pending, body, adaptive);
     if adaptive {
         pending.adaptive = Some(state.map_err(|e| adaptive_planner_err("snapshot", source, e))?);
@@ -591,6 +628,11 @@ fn snapshot_multiview_outcome(
 /// Outside the lock: estimate the target from the box-centre ray and plan the approach
 /// (legacy) or select & preflight the whole adaptive route (`strategy: "adaptive"`).
 pub fn plan(pending: PendingGrasp) -> Result<PlannedGrasp, ArmError> {
+    if let Planner::Plugin(name) = pending.request.planner {
+        let plugin = super::plugin::StrategyRegistry::global().get(name)
+            .ok_or_else(|| MotionError::Unsupported(format!("grasp plugin {name:?} is not registered")))?;
+        return plugin.plan(pending);
+    }
     let PendingGrasp {
         input,
         request,
@@ -822,7 +864,7 @@ pub struct DryRun {
     pub reachable: bool,
     pub code: Option<String>,
     pub message: Option<String>,
-    /// Resolved planner backend (`"top_down"` or `"adaptive"`), when the request parsed.
+    /// Resolved planner backend when reported in this reply.
     pub planner: Option<Planner>,
     /// Requests with a task: whether the arm and provider serve it (true when it has no
     /// unmet requirements, false with `DETECTION_UNAVAILABLE` when requirements or models cannot
@@ -1000,7 +1042,7 @@ pub async fn dry_run_task_with_context(
                     obj.insert("outcome".into(), serde_json::json!("infeasible"));
                     obj.insert("failing_phase".into(), serde_json::json!(refusal.phase));
                     obj.insert("best_refusal".into(), br.to_json());
-                } else if matches!(
+                } else if matches!(spec.planner, Planner::Plugin(_)) || matches!(
                     refusal.code,
                     "DETECTION_UNAVAILABLE" | super::tasks::MEASUREMENT_REF_MODEL_SWITCH
                 ) {
@@ -1036,8 +1078,7 @@ struct DryRunPlanResult {
     reachable: bool,
     code: Option<String>,
     message: Option<String>,
-    /// Populated only when a task explicitly selected `planner` (omitted otherwise to keep
-    /// 1.6.3 default / `strategy` dry-run replies byte-identical).
+    /// Canonical plugin or explicit task planner. Historical task-free core replies omit it.
     planner: Option<Planner>,
     /// True when the adaptive selector chose a chord route (`SelectedRoute::Chord`), matching
     /// `planned.adaptive.is_some()` in live `preflight`.
@@ -1113,7 +1154,8 @@ async fn dry_run_plan(
         Ok(mut pending) => {
             let has_mv_ref = pending.request.measurement_ref.is_some();
             let fresh_target_gate = pending.fresh_target_gate.take();
-            let planner = (pending.request.planner_source == PlannerSource::Task).then_some(pending.request.planner);
+            let planner = (pending.request.planner_source == PlannerSource::Task || matches!(pending.request.planner, Planner::Plugin(_)))
+                .then_some(pending.request.planner);
             let preflight_spec = Some(PreflightSpec::from_request(&pending.request));
             let pa = pending.adaptive.take();
             let joined = tokio::task::spawn_blocking(move || {
@@ -1263,6 +1305,29 @@ async fn dry_run_plan(
                 multiview_fallback_reason: None,
                 fresh_target_gate: None,
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_optional_close_torque_nm() {
+        let setup = GraspSetup::default();
+        let mut body = json!({"point_norm": [0.5, 0.5]});
+        assert_eq!(parse_grasp(&body, &setup).unwrap().close_torque_nm, None);
+        body["close_torque_nm"] = Value::Null;
+        assert_eq!(parse_grasp(&body, &setup).unwrap().close_torque_nm, None);
+        body["close_torque_nm"] = json!(0.45);
+        assert_eq!(parse_grasp(&body, &setup).unwrap().close_torque_nm, Some(0.45));
+
+        for invalid in [json!(0), json!(-0.1), json!("0.5"), json!(false), json!(1e100), json!(1e-100)] {
+            body["close_torque_nm"] = invalid;
+            assert!(matches!(parse_grasp(&body, &setup), Err(MotionError::InvalidCommand(m))
+                if m == "close_torque_nm must be a positive finite number"));
         }
     }
 }

@@ -1094,12 +1094,12 @@ fn commit_quintic_slot(
         }
         if target.len() > g && (target[g] - this.commanded_positions[g]).abs() > 1e-4 { this.gripper_hold_vel_ceiling = None; }
     }
-    this.last_heartbeat = Instant::now();
     this.release_servo_target();
     this.servo_settled_ticks.fill(0);
     this.force_clear_servo_ws_min_depths_rt();
     copy_into(&mut this.target_positions, target);
     this.safety.mark_motion_started().map_err(map_admission_err)?;
+    this.touch_active_lease_at(now.max(Instant::now()));
     let id = this.begin_action_rt(action_kind);
     if let Some(s) = slot.power_scale { this.note_action_power_scale(id, s); }
     this.replace_active_trajectory(Some(slot.active_trajectory(Some(id), heap_traj)));

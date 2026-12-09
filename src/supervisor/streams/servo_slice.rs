@@ -184,11 +184,11 @@ impl SupervisorInner {
         if self.servo_blocked_hold { self.clear_blocked_hold(); }
 
         // Only renew lease and motion frame timestamp AFTER command validation succeeds
-        self.last_heartbeat = Instant::now();
-        self.last_motion_frame = Instant::now();
-        if let Some(ref mut l) = self.active_lease {
-            l.last_valid_motion_instant = Some(Instant::now());
+        let now = Instant::now();
+        if let Some(lease) = self.touch_active_lease_at(now) {
+            lease.last_valid_motion_instant = Some(now);
         }
+        self.last_motion_frame = now;
 
         // Gripper stall release check on reverse command (reusing the same single J7 freshness sample)
         self.release_gripper_stall_on_reverse_with_gate(targets, j7_gate);
@@ -263,11 +263,10 @@ impl SupervisorInner {
             this.clear_blocked_hold();
         }
         let now = Instant::now();
-        this.last_heartbeat = now;
-        this.last_motion_frame = now;
-        if let Some(ref mut l) = this.active_lease {
-            l.last_valid_motion_instant = Some(now);
+        if let Some(lease) = this.touch_active_lease_at(now) {
+            lease.last_valid_motion_instant = Some(now);
         }
+        this.last_motion_frame = now;
         this.release_gripper_stall_on_reverse_with_gate(targets, j7_gate);
         if !j7_gate.stale && this.frame_moves_j7(targets, prev_cmd_j7, prev_tgt_j7) {
             let stamp = proof.stamp();

@@ -795,6 +795,18 @@ impl SupervisorInner {
         self.sample_lease_at(now).active_gen
     }
 
+    /// Record accepted motion and return the renewed lease, if any, for servo bookkeeping.
+    /// Lease-exempt motion feeds the watchdog. An expired or fenced holder cannot feed it.
+    pub(crate) fn touch_active_lease_at(&mut self, now: Instant) -> Option<&mut ActiveLease> {
+        if self.active_lease.is_some() && self.active_lease_gen_at(now) == 0 {
+            return None;
+        }
+        self.last_heartbeat = now;
+        let lease = self.active_lease.as_mut()?;
+        lease.acquired_at = now;
+        Some(lease)
+    }
+
     /// Current valid (unexpired, unfenced, open-connection) active lease generation, or `0` when no valid lease is held.
     pub fn current_active_lease_gen(&self) -> u64 {
         self.active_lease_gen_at(Instant::now())

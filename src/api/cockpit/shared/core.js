@@ -27,13 +27,13 @@ const CFG = {
     ws: QS.get('ws') || `ws://${location.hostname}:${QS.get('wsport') || 8001}/`,
   },
   simpleSpeed: 0.3,           // simple mode: one fixed speed fraction (expert mode uses the 1-4 selector)
-  // Quick presets, URDF model radians J1..J4 (mapped through CFG.cart.sign/off), J5 = 0.
+  // Inspect uses URDF model radians J1..J6 (mapped through CFG.cart.sign/off).
   // inspect: TCP x 250 mm, z 300 mm, tool 60 deg below horizontal (IK solution).
   // park: the folded rest pose = the schema's home_positions (from the profile's zero_reference; joint
   //       angles, all 0 on the B601-DM), torque released once the arm arrives (same sequence armd runs
   //       on shutdown). Override with ?inspect=deg,deg,deg,deg / ?park=...
   presets: {
-    inspect: [0, -1.167, -1.565, 1.435],
+    inspect: [0, -1.167, -1.565, 1.435, 0, 0],
     park: null,
   },
 };
@@ -314,7 +314,7 @@ function toast(msg, kind = '', code = '', opts = null) {
 }
 // Toasts never cover Stop, E-stop, Enable or the lease/status line: when the default (top) placement would,
 // the container moves to the bottom centre (.at-bottom). Re-checked on each toast, resize and scroll.
-const TOAST_KEEP_CLEAR = ['btn-stop', 'btn-estop', 'btn-enable', 'lease-status', 'fault-msg'];
+const TOAST_KEEP_CLEAR = ['btn-stop', 'btn-estop', 'btn-enable', 'lease-status', 'fault-msg', 'tidy-bar-stop'];
 let toastPlaceRaf = 0;
 function placeToasts() {
   const box = $('toasts');
@@ -574,8 +574,8 @@ function lgRoute(req, d, err) {
   if (!src) return null;
   // REST (non-quiet): transport failure or abort after dispatch = unknown outcome; any other refusal = toast.
   if (src === 'rest') return { owner: 'toast', kind: lgUnknown(err) ? 'unknown' : 'refusal' };
-  // commandRPC retries a heartbeat refusal of clear-fault once: only that first attempt has no owner.
-  if (src === 'clear' && !req.retried && code === 'CLEAR_FAULT_REJECTED' && /heartbeat/i.test(err.message || '')) return null;
+  // The first clear-fault refusal while waiting for a heartbeat or probe reply is retried silently.
+  if (src === 'clear' && !req.retried && code === 'CLEAR_FAULT_REJECTED' && /heartbeat|CAN TX probe sent/i.test(err.message || '')) return null;
   if (lgUnknown(err)) return src === 'latch' || src === 'latch_off' ? { owner: 'latch', kind: src === 'latch' ? 'unknown_enable' : 'unknown_torque_off' } : { owner: 'toast', kind: 'unknown' };
   if (src === 'latch_off') return { owner: 'latch', kind: 'torque_off_refused' };
   if (PI_CODES.has(code) || (src === 'latch' && LG_BUSY.has(code))) return { owner: 'latch', kind: 'refusal' };
@@ -768,11 +768,12 @@ const isMotionStartingCommand = (path, body) => MOTION_START_PATHS.has(path) || 
 function commandRPC(path, body, acquire = true, timeoutMs = 2000, opts = null) {
   const snap = { ws: S.ws, epoch: S.epoch, controlEpoch: S.controlEpoch, leaseGen: S.leaseGeneration, faultKey: path === '/api/v1/safety/clear_fault' ? mitFaultKey() : null };
   return commandRPCOnce(path, body, acquire, timeoutMs, opts).catch(async (e) => {
-    if (path === '/api/v1/safety/clear_fault' && e?.code === 'CLEAR_FAULT_REJECTED' && /heartbeat/i.test(e.message || '')) {
+    const waitingForProbe = /CAN TX probe sent/i.test(e?.message || '');
+    if (path === '/api/v1/safety/clear_fault' && !opts?.retried && e?.code === 'CLEAR_FAULT_REJECTED' && (waitingForProbe || /heartbeat/i.test(e.message || ''))) {
       const retryGen = S.leaseGeneration;
       if (S.ws !== snap.ws || retryGen == null || (snap.leaseGen != null && retryGen !== snap.leaseGen)) throw cancelledError();
-      sendHeartbeat(S.ws);
-      await new Promise((r) => setTimeout(r, 60));
+      if (!waitingForProbe) sendHeartbeat(S.ws);
+      await new Promise((r) => setTimeout(r, waitingForProbe ? 260 : 60));
       if (S.ws !== snap.ws || S.epoch !== snap.epoch || S.controlEpoch !== snap.controlEpoch || S.leaseGeneration !== retryGen || (snap.faultKey != null && mitFaultKey() !== snap.faultKey)) throw cancelledError();
       return commandRPCOnce(path, body, false, timeoutMs, { ...opts, retried: true });
     }
@@ -906,7 +907,7 @@ function parseState(s) {
   }
   return { name: 'Unknown', detail: '' };
 }
-const isLive = () => S.obs && Date.now() - S.obsAt < CFG.staleMs;
+const isLive = (staleMs = CFG.staleMs) => S.obs && Date.now() - S.obsAt < staleMs;
 // Joint feedback fit for a pose sample (hand-eye capture, wizard settle): armd calls it valid (`feedback_valid`,
 // judged against the profile's feedback bound) and every joint's feedback age is within FEEDBACK_FRESH_MS (the bound
 // the status bar uses for "fresh"). An observation can carry a fresh receipt time with frozen joints and the last

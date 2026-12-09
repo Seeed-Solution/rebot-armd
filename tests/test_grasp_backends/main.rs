@@ -752,18 +752,21 @@ fn capability_list_per_profile() {
     assert_eq!(dm.version, CAPABILITIES_VERSION);
     assert_eq!(dm.version, 12);
     assert!(dm.grasp && dm.grasp_select && dm.grasp_select_exec);
-    assert_eq!(dm.grasp_backends.len(), 2);
+    assert_eq!(dm.grasp_backends.len(), 3);
     assert_eq!(dm.grasp_backends[0].name, "top_down");
     assert!(dm.grasp_backends[0].available && dm.grasp_backends[0].reason.is_none());
     assert_eq!(dm.grasp_backends[1].name, "adaptive");
     assert!(dm.grasp_backends[1].available && dm.grasp_backends[1].reason.is_none());
 
-    // 5-DOF so101: top_down available, adaptive unavailable with 6-DOF reason.
+    assert_eq!(dm.grasp_backends[2].name, "ibvs_mask");
+    assert!(dm.grasp_backends[2].available && dm.grasp_backends[2].reason.is_none());
+
+    // 5-DOF so101 supports top-down only.
     let so101 = armd::tool::baseline_arm_config_for_robot("so101").expect("so101");
     let so = Capabilities::from_config(&so101);
     assert_eq!(so.version, 12);
     assert!(so.grasp && !so.grasp_select && !so.grasp_select_exec);
-    assert_eq!(so.grasp_backends.len(), 2);
+    assert_eq!(so.grasp_backends.len(), 3);
     assert_eq!(so.grasp_backends[0].name, "top_down");
     assert!(so.grasp_backends[0].available && so.grasp_backends[0].reason.is_none());
     assert_eq!(so.grasp_backends[1].name, "adaptive");
@@ -774,11 +777,15 @@ fn capability_list_per_profile() {
         so.grasp_backends[1]
     );
 
-    // Generic profile without grasp setup: neither backend available, both report reason.
+    assert_eq!(so.grasp_backends[2].name, "ibvs_mask");
+    assert!(!so.grasp_backends[2].available);
+    assert!(so.grasp_backends[2].reason.as_deref().unwrap().contains("6-DOF"));
+
+    // Generic profile without grasp setup.
     let gen = Capabilities::from_config(&ArmConfig::default());
     assert_eq!(gen.version, 12);
     assert!(!gen.grasp && !gen.grasp_select_exec);
-    assert_eq!(gen.grasp_backends.len(), 2);
+    assert_eq!(gen.grasp_backends.len(), 3);
     assert!(gen.grasp_backends.iter().all(|b| !b.available && b.reason.is_some()));
 }
 
@@ -1403,4 +1410,91 @@ async fn task_free_dry_run_preserves_163_errors_and_validation_order_both_owners
         );
         sc5.stop();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ibvs_dry_run_and_live_planning_use_registered_backend_both_owners() {
+    for owner in Owner::BOTH {
+        let sc = Scene::start_dm(
+            owner,
+            json!({"pick": {"planner":"ibvs"}}),
+            vec![],
+            [0.30, 0.0, 0.26],
+        )
+        .await;
+        let src = RecordingSource::unreachable();
+        for strategy in ["ibvs_mask", "ibvs"] {
+            let body = json!({"point_norm":[0.5,0.5], "strategy":strategy});
+            let dry = grasp::dry_run_task(&sc.sup, &src, &body).await.fields();
+            assert_eq!(dry["reachable"], true, "{owner:?}: {dry:?}");
+            assert_eq!(dry["planner"], "ibvs_mask");
+            let mut task = body.clone();
+            task["task"] = json!("pick");
+            let planned = grasp::plan(sc.prepare_live(&task).await.unwrap()).unwrap();
+            assert_eq!(planned.request.planner, Planner::Plugin("ibvs_mask"));
+            assert_eq!(planned.request.planner_source, grasp::PlannerSource::Task);
+            assert!(planned.jaw.is_none() && planned.adaptive.is_none());
+        }
+        // An upward-facing optical axis cannot intersect the table. Admission can
+        // still validate the current pose and start closed-loop acquisition.
+        let mut pending = sc
+            .prepare_live(&json!({"point_norm":[0.5,0.5],"strategy":"ibvs"}))
+            .await
+            .unwrap();
+        let end = pending.input.arm.fk(&pending.input.q0);
+        let tcp = armd::motion::end_to_tcp(&end, &pending.input.tcp_offset);
+        pending.input.cam.q_end_cam = Some(kinematics::r_to_quat(&kinematics::transpose(&end.r)));
+        let planned = grasp::plan(pending).unwrap();
+        assert_eq!(
+            planned.target,
+            [
+                tcp.p[0],
+                tcp.p[1],
+                sc.setup.table_z_m + sc.setup.grasp_height_m
+            ]
+        );
+        assert_eq!(src.mode_calls.load(Ordering::SeqCst), 0);
+        sc.stop();
+
+        let so = Scene::start_so101(owner, json!({"pick":{"planner":"ibvs_mask"}})).await;
+        for (selector, code) in [
+            (json!({"strategy":"ibvs"}), "UNSUPPORTED"),
+            (json!({"task":"pick"}), TASK_UNSUPPORTED),
+        ] {
+            let mut body = selector;
+            body["point_norm"] = json!([0.5, 0.5]);
+            let fields = grasp::dry_run_task(&so.sup, &src, &body).await.fields();
+            assert_eq!(fields["reachable"], false);
+            assert_eq!(fields["code"], code);
+            assert!(fields["message"].as_str().unwrap().contains("ibvs_mask"));
+        }
+        so.stop();
+    }
+}
+
+#[test]
+fn point_selection_defaults_clip_at_edges_and_preserve_explicit_fields() {
+    let parse = |body: Value| grasp::parse_grasp(&body, &GraspSetup::default());
+    let mid = parse(json!({"point_norm":[0.5,0.5]})).unwrap();
+    assert_eq!(mid.label, "object");
+    assert_eq!(mid.box_norm, [0.47, 0.47, 0.53, 0.53]);
+    let edge = parse(json!({"label":null,"box_norm":null,"point_norm":[0,1]})).unwrap();
+    assert_eq!(edge.box_norm, [0.0, 0.97, 0.03, 1.0]);
+    let both =
+        parse(json!({"point_norm":[0,1],"label":"cup","box_norm":[0.1,0.2,0.3,0.4]})).unwrap();
+    assert_eq!(
+        (both.label.as_str(), both.box_norm, both.point_norm),
+        ("cup", [0.1, 0.2, 0.3, 0.4], None)
+    );
+    for bad in [
+        json!([0.5]),
+        json!([0, 1.01]),
+        json!(["1", 0]),
+        json!([true, 1]),
+        json!([0, 0, 0]),
+    ] {
+        assert!(parse(json!({"point_norm":bad,"label":"cup","box_norm":[0,0,1,1]})).is_err());
+    }
+    assert!(parse(json!({"box_norm":[0,0,1,1]})).is_err());
+    assert!(parse(json!({"label":"cup"})).is_err());
 }

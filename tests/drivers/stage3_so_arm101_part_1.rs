@@ -946,6 +946,7 @@ async fn test_5dof_orchestrator_probe_lateral_returns_fallback() {
     };
     let orch = grasp::Orchestrator {
         ctx,
+        close_torque_nm: None,
         source: Arc::new(DummyDetectionSource),
         setup: setup.clone(),
         cam,

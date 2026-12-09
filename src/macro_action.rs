@@ -1727,12 +1727,13 @@ impl MacroCtx {
     /// arm its RT child deadline under the same owner install call, and wait on its `ChildTicket`:
     /// pos-force closes arm up to `(timeout_s + 10 s).min(self.deadline)` (not clamped to
     /// `phase_timeout_s`), while pos-vel and opening moves use `phase_timeout_s`.
-    async fn run_gripper_planned(
+    async fn run_gripper_planned_with_torque(
         &self,
         phase: &str,
         command: GripperCommand,
         fraction: Option<f64>,
         grasp: bool,
+        close_torque_nm: Option<f32>,
     ) -> Result<SubDone, Stop> {
         use crate::rt_core::requests::actions as req;
         if !self.alive().await {
@@ -1792,13 +1793,10 @@ impl MacroCtx {
                 timeout_code: self.timeout_code,
                 contact: None,
             };
-            let slot = req::prepare_child_gripper_slot(
+            let slot = req::prepare_child_gripper_slot_with_torque(
                 &snap.commanded_positions,
-                command,
-                fraction,
-                grasp,
-                speed,
-                timeout_s,
+                &request,
+                close_torque_nm,
                 Some(remaining_s),
                 true,
                 child_spec,
@@ -1839,6 +1837,7 @@ impl MacroCtx {
                     spec: child_spec,
                     start: snap.commanded_positions,
                     request,
+                    close_torque_nm,
                     learn: crate::motion::LearnMode::Opening,
                     max_budget_s: Some(remaining_s),
                     extend_pos_force_close_timeout: true,
@@ -1962,19 +1961,27 @@ impl MacroCtx {
     /// close runs at `min(gripper_policy.close_speed_rad_s, damiao_gripper.close_speed_rad_s when
     /// pos_force)` (wire-quantized in `pos_force`) with the derived deadline.
     pub async fn gripper(&self, phase: &str, command: GripperCommand) -> Result<SubDone, Stop> {
-        self.run_gripper_planned(phase, command, None, command == GripperCommand::Close).await
+        self.gripper_with_torque(phase, command, None).await
+    }
+
+    pub async fn gripper_with_torque(&self, phase: &str, command: GripperCommand, close_torque_nm: Option<f32>) -> Result<SubDone, Stop> {
+        self.run_gripper_planned_with_torque(phase, command, None, command == GripperCommand::Close, close_torque_nm).await
     }
 
     /// Run a gripper move sub-motion with a fraction in [0, 1] and wait for it: at the unified
     /// closing speed with the derived deadline when closing, else 1 rad/s within 8 s.
     pub async fn gripper_move(&self, phase: &str, fraction: f64) -> Result<SubDone, Stop> {
-        self.run_gripper_planned(phase, GripperCommand::Move, Some(fraction), false).await
+        self.run_gripper_planned_with_torque(phase, GripperCommand::Move, Some(fraction), false, None).await
     }
 
     /// [`phase`](Self::phase) followed by [`gripper`](Self::gripper).
     pub async fn gripper_phase(&self, phase: &str, progress: f32, command: GripperCommand) -> Result<SubDone, Stop> {
+        self.gripper_phase_with_torque(phase, progress, command, None).await
+    }
+
+    pub async fn gripper_phase_with_torque(&self, phase: &str, progress: f32, command: GripperCommand, close_torque_nm: Option<f32>) -> Result<SubDone, Stop> {
         self.phase(phase, progress).await?;
-        self.gripper(phase, command).await
+        self.gripper_with_torque(phase, command, close_torque_nm).await
     }
 
     /// Revision-fenced gripper child for adaptive Phase B execution: checks ALL FIVE captured
@@ -1987,6 +1994,7 @@ impl MacroCtx {
         command: GripperCommand,
         fraction: Option<f64>,
         grasp: bool,
+        close_torque_nm: Option<f32>,
         revisions: crate::grasp_select::AdaptiveRevisions,
     ) -> Result<SubDone, Stop> {
         use crate::rt_core::requests::actions as req;
@@ -2059,13 +2067,10 @@ impl MacroCtx {
                 timeout_code: self.timeout_code,
                 contact: None,
             };
-            let slot = req::prepare_child_gripper_slot(
+            let slot = req::prepare_child_gripper_slot_with_torque(
                 &snap.commanded_positions,
-                command,
-                fraction,
-                grasp,
-                speed,
-                timeout_s,
+                &request,
+                close_torque_nm,
                 Some(remaining_s),
                 true,
                 child_spec,
@@ -2110,6 +2115,7 @@ impl MacroCtx {
                     spec: child_spec,
                     start: snap.commanded_positions,
                     request,
+                    close_torque_nm,
                     learn: crate::motion::LearnMode::Opening,
                     max_budget_s: Some(remaining_s),
                     extend_pos_force_close_timeout: true,

@@ -30,6 +30,18 @@ pub struct GraspSetup {
     pub grasp_height_m: f64,
     /// TCP height above the table after the lift (m).
     pub lift_height_m: f64,
+    /// Base offset along the arm heading at the IBVS pre-descent pivot (m).
+    #[serde(default = "default_ibvs_forward_offset_m")]
+    pub ibvs_forward_offset_m: f64,
+    /// Lateral offset at the pivot (m), positive to the left of the arm heading.
+    #[serde(default = "f64::default")]
+    pub ibvs_lateral_offset_m: f64,
+    /// Signed directional offset at 90 degrees of roll (m), scaled by |sin(roll)|.
+    #[serde(default = "default_ibvs_roll_offset_m")]
+    pub ibvs_roll_offset_m: f64,
+    /// Roll direction and axis for the IBVS directional offset.
+    #[serde(default = "default_ibvs_roll_offset_dir")]
+    pub ibvs_roll_offset_dir: String,
     /// Normalised image point [x, y] where the table point under the jaw tips appears at
     /// approach height, looking down.
     pub grip_pixel_norm: [f64; 2],
@@ -225,6 +237,10 @@ pub enum AcquireCameraDown {
 /// `acquire_camera_down: auto` turns camera-down acquisition on above this mount tilt (deg).
 pub const CAMERA_DOWN_AUTO_TILT_DEG: f64 = 5.0;
 
+fn default_ibvs_forward_offset_m() -> f64 { 0.005 }
+fn default_ibvs_roll_offset_m() -> f64 { 0.010 }
+fn default_ibvs_roll_offset_dir() -> String { "ccw_inner".into() }
+
 impl Default for GraspSetup {
     fn default() -> Self {
         Self {
@@ -232,6 +248,10 @@ impl Default for GraspSetup {
             approach_height_m: 0.15,
             grasp_height_m: 0.015,
             lift_height_m: 0.12,
+            ibvs_forward_offset_m: default_ibvs_forward_offset_m(),
+            ibvs_lateral_offset_m: 0.0,
+            ibvs_roll_offset_m: default_ibvs_roll_offset_m(),
+            ibvs_roll_offset_dir: default_ibvs_roll_offset_dir(),
             grip_pixel_norm: [0.5, 0.5],
             camera_tilt_deg: 0.0,
             image_size_px: [640.0, 360.0],
@@ -302,6 +322,18 @@ impl GraspSetup {
         let check = |ok: bool, msg: &str| if ok { Ok(()) } else { Err(msg.to_string()) };
         check((0.0..=20.0).contains(&self.max_tool_tilt_deg), "max_tool_tilt_deg must be in [0, 20]")?;
         check((-0.5..=0.5).contains(&self.table_z_m), "table_z_m must be in [-0.5, 0.5] m")?;
+        for (field, offset) in [
+            ("ibvs_forward_offset_m", self.ibvs_forward_offset_m),
+            ("ibvs_lateral_offset_m", self.ibvs_lateral_offset_m),
+            ("ibvs_roll_offset_m", self.ibvs_roll_offset_m),
+        ] {
+            if !(-0.05..=0.05).contains(&offset) {
+                return Err(format!("{field} must be finite and in [-0.05, 0.05] m"));
+            }
+        }
+        check(matches!(self.ibvs_roll_offset_dir.as_str(),
+            "off" | "ccw_inner" | "cw_inner" | "both_inner" | "ccw_left" | "ccw_right"),
+            "ibvs_roll_offset_dir must be off, ccw_inner, cw_inner, both_inner, ccw_left or ccw_right")?;
         // >= TABLE_CLEARANCE_M: the jaw tips (TCP) at the grasp height are within the clearance rule
         check(self.grasp_height_m >= TABLE_CLEARANCE_M && self.grasp_height_m <= 0.2, "grasp_height_m must be in [0.005, 0.2] m")?;
         check(self.approach_height_m >= self.grasp_height_m + 0.02 && self.approach_height_m <= 0.4,
@@ -625,6 +657,115 @@ pub struct PreparedGraspSetup {
     pub write: Option<crate::persist::PendingWrite>,
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum TableCapture {
+    Vertical,
+    AnyPitch,
+}
+
+impl TableCapture {
+    pub(crate) fn take(
+        patch: &mut serde_json::Map<String, Value>,
+    ) -> Result<Option<Self>, MotionError> {
+        let strict = match patch.remove("table_z_from_tcp") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => b,
+            _ => {
+                return Err(MotionError::InvalidCommand(
+                    "table_z_from_tcp must be boolean".into(),
+                ))
+            }
+        };
+        let any = match patch.remove("table_z_from_tcp_any_pitch") {
+            None => false,
+            Some(Value::Bool(b)) => b,
+            _ => {
+                return Err(MotionError::InvalidCommand(
+                    "table_z_from_tcp_any_pitch must be boolean".into(),
+                ))
+            }
+        };
+        match (strict, any) {
+            (true, true) => Err(MotionError::InvalidCommand(
+                "table_z_from_tcp and table_z_from_tcp_any_pitch cannot both be true".into(),
+            )),
+            (true, false) => Ok(Some(Self::Vertical)),
+            (false, true) => Ok(Some(Self::AnyPitch)),
+            (false, false) => Ok(None),
+        }
+    }
+
+    fn field(self) -> &'static str {
+        match self {
+            Self::Vertical => "table_z_from_tcp",
+            Self::AnyPitch => "table_z_from_tcp_any_pitch",
+        }
+    }
+
+    pub(crate) fn require_kinematics(
+        self,
+        config: &crate::model::ArmConfig,
+    ) -> Result<(), MotionError> {
+        config.kinematics.as_ref().map(|_| ()).ok_or_else(|| {
+            MotionError::Unsupported(format!("{} requires kinematics", self.field()))
+        })
+    }
+
+    pub(crate) fn height(
+        self,
+        config: &crate::model::ArmConfig,
+        measured: &[f32],
+    ) -> Result<f64, MotionError> {
+        let end_pose = config.arm_model.fk_f32(measured).ok_or_else(|| {
+            MotionError::InvalidCommand("measured positions are not a valid joint vector".into())
+        })?;
+        let contact_end = config.effective_physical_contact_end_m().ok_or_else(|| {
+            MotionError::InvalidCommand(format!(
+                "{} requires a known physical_contact_end_m for the active tool",
+                self.field()
+            ))
+        })?;
+        let contact_z = end_pose.transform_point(&contact_end)[2];
+        let z = match self {
+            Self::AnyPitch => config
+                .effective_tool_envelope_points_end_m()
+                .iter()
+                .map(|cp| end_pose.transform_point(&cp.map(f64::from))[2])
+                .fold(end_pose.p[2].min(contact_z), f64::min),
+            Self::Vertical => {
+                let tool_x = kinematics::column(&end_pose.r, 0);
+                let tilt_deg = (-tool_x[2]).clamp(-1.0, 1.0).acos().to_degrees();
+                if tilt_deg > 5.0 {
+                    return Err(MotionError::InvalidCommand(format!(
+                        "table_z_from_tcp requires the tool within 5 deg of vertical (current tilt {tilt_deg:.1} deg)"
+                    )));
+                }
+                if let (Some(idx), Some(policy)) =
+                    (config.gripper_index(), config.gripper_policy.as_ref())
+                {
+                    let j7 = measured.get(idx).copied().ok_or_else(|| {
+                        MotionError::InvalidCommand("measured gripper position unavailable".into())
+                    })?;
+                    let span = policy.open_rad - policy.closed_rad;
+                    let frac = if span.abs() > 1e-6 {
+                        ((j7 - policy.closed_rad) / span).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    if frac > 0.05 && (j7 - policy.closed_rad).abs() > 0.20 {
+                        return Err(MotionError::InvalidCommand(format!(
+                            "table_z_from_tcp requires the gripper closed (measured {j7:.3} rad, closed {:.3} rad)",
+                            policy.closed_rad
+                        )));
+                    }
+                }
+                contact_z
+            }
+        };
+        Ok((z * 1e4).round() / 1e4)
+    }
+}
+
 /// Step 1 of atomic persist-before-commit for `/api/v1/grasp/setup`.
 pub fn prepare_setup_update(
     inner: &SupervisorInner,
@@ -650,50 +791,11 @@ pub fn prepare_setup_update(
     }
     let mut patch = obj.clone();
     patch.remove("expected_revision");
-    match patch.remove("table_z_from_tcp") {
-        None | Some(Value::Null) | Some(Value::Bool(false)) => {}
-        Some(Value::Bool(true)) => {
-            if inner.config.kinematics.is_none() {
-                return Err(MotionError::Unsupported("table_z_from_tcp requires kinematics".into()).into());
-            }
-            inner.check_table_capture_stillness()?;
-            let Some(end_pose) = inner.config.arm_model.fk_f32(&inner.measured_positions) else {
-                return Err(MotionError::InvalidCommand("measured positions are not a valid joint vector".into()).into());
-            };
-            let contact_end = inner
-                .config
-                .effective_physical_contact_end_m()
-                .ok_or_else(|| {
-                    MotionError::InvalidCommand(
-                        "table_z_from_tcp requires a known physical_contact_end_m for the active tool".into(),
-                    )
-                })?;
-            // Tool +X axis must point vertically down (-Z_base) within 5 degrees.
-            let tool_x = kinematics::column(&end_pose.r, 0);
-            let tilt_deg = (-tool_x[2]).clamp(-1.0, 1.0).acos().to_degrees();
-            if tilt_deg > 5.0 {
-                return Err(MotionError::InvalidCommand(format!(
-                    "table_z_from_tcp requires the tool within 5 deg of vertical (current tilt {tilt_deg:.1} deg)"
-                )).into());
-            }
-            if let (Some(idx), Some(policy)) = (inner.config.gripper_index(), inner.config.gripper_policy.as_ref()) {
-                let j7 = inner.measured_positions.get(idx).copied().ok_or_else(|| {
-                    MotionError::InvalidCommand("measured gripper position unavailable".into())
-                })?;
-                let span = (policy.open_rad - policy.closed_rad).abs();
-                let frac = if span > 1e-6 { ((j7 - policy.closed_rad) / (policy.open_rad - policy.closed_rad)).clamp(0.0, 1.0) } else { 0.0 };
-                if frac > 0.05 && (j7 - policy.closed_rad).abs() > 0.20 {
-                    return Err(MotionError::InvalidCommand(format!(
-                        "table_z_from_tcp requires the gripper closed (measured {j7:.3} rad, closed {:.3} rad)",
-                        policy.closed_rad
-                    )).into());
-                }
-            }
-            let contact_world = end_pose.transform_point(&contact_end);
-            let z = contact_world[2];
-            patch.insert("table_z_m".into(), serde_json::json!((z * 1e4).round() / 1e4));
-        }
-        Some(_) => return Err(MotionError::InvalidCommand("table_z_from_tcp must be boolean".into()).into()),
+    if let Some(capture) = TableCapture::take(&mut patch)? {
+        capture.require_kinematics(&inner.config)?;
+        inner.check_table_capture_stillness()?;
+        let z = capture.height(&inner.config, &inner.measured_positions)?;
+        patch.insert("table_z_m".into(), serde_json::json!(z));
     }
     if inner.camera_calibrated() {
         refuse_calibrated_fields(&base, &patch, "")?;
@@ -819,4 +921,125 @@ pub(super) fn refuse_calibrated_request(base: &GraspSetup, body: &Value) -> Resu
     }
     if let Some(o) = body.get("overrides").and_then(Value::as_object) { refuse_calibrated_fields(base, o, "overrides.")?; }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ibvs_offsets_default_on_legacy_setup_and_accept_signed_patches() {
+        let legacy: GraspSetup = serde_json::from_value(json!({"table_z_m": 0.01})).unwrap();
+        assert_eq!(legacy.ibvs_forward_offset_m, 0.005);
+        assert_eq!(legacy.ibvs_lateral_offset_m, 0.0);
+        assert_eq!(legacy.ibvs_roll_offset_m, 0.010);
+        assert_eq!(legacy.ibvs_roll_offset_dir, "ccw_inner");
+        let patch = json!({
+            "ibvs_forward_offset_m": -0.05, "ibvs_lateral_offset_m": 0.05,
+            "ibvs_roll_offset_m": -0.012, "ibvs_roll_offset_dir": "both_inner"
+        });
+        let setup = legacy.patched(&patch).unwrap();
+        assert_eq!(setup.table_z_m, legacy.table_z_m);
+        assert_eq!(setup.ibvs_forward_offset_m, -0.05);
+        assert_eq!(setup.ibvs_lateral_offset_m, 0.05);
+        assert_eq!(setup.ibvs_roll_offset_m, -0.012);
+        assert_eq!(setup.ibvs_roll_offset_dir, "both_inner");
+        for mode in ["off", "ccw_inner", "cw_inner", "both_inner", "ccw_left", "ccw_right"] {
+            assert!(setup.patched(&json!({"ibvs_roll_offset_dir": mode})).is_ok());
+        }
+        assert!(setup.patched(&json!({"ibvs_roll_offset_dir": "inner"})).is_err());
+        for field in ["ibvs_forward_offset_m", "ibvs_lateral_offset_m", "ibvs_roll_offset_m"] {
+            for invalid in [-0.051, 0.051] {
+                assert!(setup.patched(&json!({(field): invalid})).unwrap_err().contains(field));
+            }
+        }
+        for invalid in [
+            GraspSetup { ibvs_forward_offset_m: f64::NAN, ..setup.clone() },
+            GraspSetup { ibvs_lateral_offset_m: f64::INFINITY, ..setup.clone() },
+            GraspSetup { ibvs_roll_offset_m: f64::NEG_INFINITY, ..setup },
+        ] {
+            assert!(invalid.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn any_pitch_uses_lower_of_measured_contact_and_end_with_open_jaws() {
+        let mut inner = SupervisorInner::new(crate::model::ArmConfig::rebot_dm());
+        inner.measured_positions = vec![
+            0.0,
+            -1.167,
+            -1.565,
+            1.0,
+            0.0,
+            0.0,
+            inner.config.gripper_policy.as_ref().unwrap().open_rad,
+        ];
+        let pose = inner
+            .config
+            .arm_model
+            .fk_f32(&inner.measured_positions)
+            .unwrap();
+        let strict = json!({"table_z_from_tcp":true});
+        let any = json!({"table_z_from_tcp_any_pitch":true});
+        let capture = |inner: &SupervisorInner, patch: &Value| {
+            prepare_setup_update(inner, patch, None, false).map(|p| p.setup.table_z_m)
+        };
+        let rounded = |z: f64| (z * 1e4).round() / 1e4;
+        let corners = &inner.config.workspace.as_ref().unwrap().check_points_end_m;
+        let corner_z = corners
+            .iter()
+            .map(|cp| pose.transform_point(&cp.map(f64::from))[2])
+            .reduce(f64::min)
+            .unwrap();
+        let contact = [0.005, 0.0, 0.0];
+        inner.config.physical_contact_end_m = Some(contact);
+        assert!(corner_z < pose.p[2].min(pose.transform_point(&contact)[2]) - 0.015);
+        assert_eq!(capture(&inner, &any).unwrap(), rounded(corner_z));
+        assert!(capture(&inner, &strict).unwrap_err().to_string().contains("5 deg"));
+
+        // With the tool pointing down the contact is below the stock corners.
+        inner.measured_positions[3] +=
+            std::f32::consts::FRAC_PI_2 - kinematics::r_to_rpy(&pose.r)[1] as f32;
+        let vertical = inner.config.arm_model.fk_f32(&inner.measured_positions).unwrap();
+        assert!(kinematics::column(&vertical.r, 0)[2] < -0.9999);
+        let contact_z = rounded(vertical.transform_point(&contact)[2]);
+        assert_eq!(capture(&inner, &any).unwrap(), contact_z);
+        assert!(capture(&inner, &strict).unwrap_err().to_string().contains("closed"));
+        inner.measured_positions[6] = inner.config.gripper_policy.as_ref().unwrap().closed_rad;
+        assert_eq!(capture(&inner, &strict).unwrap(), contact_z);
+
+        // The measured end still bounds capture when the entire tool is above it.
+        inner.config.workspace = None;
+        inner.config.physical_contact_end_m = Some([-0.03, 0.0, 0.0]);
+        assert_eq!(capture(&inner, &any).unwrap(), rounded(vertical.p[2]));
+        inner.measured_velocities[0] = 0.2;
+        assert!(prepare_setup_update(&inner, &any, None, false)
+            .unwrap_err()
+            .to_string()
+            .contains("velocities"));
+        inner.measured_velocities[0] = 0.0;
+        inner.config.active_tool.is_stock = false;
+        inner.config.physical_contact_end_m = None;
+        assert!(prepare_setup_update(&inner, &any, None, false)
+            .unwrap_err()
+            .to_string()
+            .contains("physical_contact_end_m"));
+    }
+
+    #[test]
+    fn capture_flags_validate_types_and_are_mutually_exclusive() {
+        for v in [json!(null), json!("true"), json!(1)] {
+            let mut patch = json!({"table_z_from_tcp_any_pitch":v});
+            let err = TableCapture::take(patch.as_object_mut().unwrap()).unwrap_err();
+            assert!(
+                matches!(err,MotionError::InvalidCommand(m) if m == "table_z_from_tcp_any_pitch must be boolean")
+            );
+        }
+        let mut both = json!({"table_z_from_tcp":true,"table_z_from_tcp_any_pitch":true});
+        assert!(matches!(
+            TableCapture::take(both.as_object_mut().unwrap()),
+            Err(MotionError::InvalidCommand(_))
+        ));
+    }
 }

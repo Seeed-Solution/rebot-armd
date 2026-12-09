@@ -764,6 +764,7 @@ body.ui-expert .topbar #btn-sset { display: none !important; }
 body.ui-expert .topbar .ui-mode-btn { margin: 0; min-height: 44px; height: 44px; padding: 0 12px; border-radius: var(--sc-radius-md); background: var(--sc-color-primary-soft); border: 1px solid var(--sc-color-border); color: var(--sc-color-primary-dark); }
 body.ui-expert .topbar .ex-top-grow { flex: 1; }
 body.ui-expert .topbar #btn-pset,
+body.ui-expert .topbar #btn-tidy,
 body.ui-expert .topbar #btn-ex-more,
 body.ui-expert .topbar #btn-op,
 body.ui-expert .topbar #btn-lang { min-height: 44px; min-width: 44px; height: 44px; padding: 0 12px; border-radius: var(--sc-radius-md); font-size: 13px; }
@@ -1090,7 +1091,7 @@ body.ui-expert .ops .ex-presets .gc-sw { grid-column: 1 / -1; min-height: 44px; 
   body.ui-expert .topbar #btn-pset { display: none !important; }
   body.ui-expert .topbar .ui-mode-btn { height: 38px; min-height: 38px; padding: 0 8px; font-size: 12px; }
   body.ui-expert .topbar .ui-mode-btn svg { display: none; }
-  body.ui-expert .topbar #btn-ex-more, body.ui-expert .topbar #btn-op, body.ui-expert .topbar #btn-lang { height: 34px; min-height: 34px; min-width: 34px; padding: 0 7px; font-size: 12px; }
+  body.ui-expert .topbar #btn-tidy, body.ui-expert .topbar #btn-ex-more, body.ui-expert .topbar #btn-op, body.ui-expert .topbar #btn-lang { height: 34px; min-height: 34px; min-width: 34px; padding: 0 7px; font-size: 12px; }
   body.ui-expert .topbar #btn-ex-more .ex-lbl-ph, body.ui-expert .topbar #btn-op .op-lbl { display: none; }
 
   body.ui-expert .main {

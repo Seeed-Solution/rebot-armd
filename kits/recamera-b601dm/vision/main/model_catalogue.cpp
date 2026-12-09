@@ -76,7 +76,7 @@ std::string trim_cr(std::string s) {
 
 std::string kind_of_role(const std::string& role) {
     if (role == "detector-detect") return "detect";
-    if (role == "detector-segment" || role == "detector-segment-fallback") return "segment";
+    if (role == "detector-segment" || role == "detector-segment-fallback" || role == "detector-fastsam") return "segment";
     if (role == "detector-obb") return "obb";
     if (role == "depth") return "depth";
     return "";
@@ -158,6 +158,10 @@ std::vector<ManifestEntry> builtin_manifest() {
          3187696, 8.0,
          "https://sensecraft-statics.seeed.cc/solution-app/rebot/models/yolo11n_obb_cv181x_int8_fuse-d9607b70.cvimodel",
          "optional"},
+        {"detector-fastsam", "fastsam-s-320-int8-qio.cvimodel", "2b4c1910066e1b551ca6f3a507cbddcf",
+         12313624, 15.0, "-", "optional"},
+        {"detector-fastsam", "fastsam-s-512-int8-qio.cvimodel", "25b66d16099c290ede2ee83039b3becc",
+         12989824, 24.0, "-", "optional"},
     };
 }
 
@@ -216,6 +220,7 @@ void add_default_models(Catalogue& cat, const std::function<bool(const std::stri
             e.ion_mb = m.ion_mb;
             if (e.kind == "depth") e.metric = true;
             if (e.kind == "obb") e.classes = kDota;
+            if (m.role == "detector-fastsam") e.classes = {"object"};
             if (cat.find(e.name) == nullptr) cat.models.push_back(e);
             break;
         }

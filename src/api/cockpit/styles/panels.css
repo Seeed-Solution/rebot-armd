@@ -209,6 +209,12 @@ body.ui-simple .tch-bar { position: fixed; z-index: 190; top: 8px; left: 50%; tr
 .grasp-info { display: flex; align-items: baseline; gap: 6px; min-width: 0; font-size: 14px; }
 .grasp-info b { font-weight: 600; color: var(--sc-color-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 140px; }
 .grasp-info span { font-size: 12px; color: var(--sc-color-text-secondary); }
+.grasp-heading { grid-column: 1 / -1; min-width: 0; }
+.grasp-heading:has(#grasp-info[hidden]):has(.grasp-place-row[hidden]) { display: none; }
+.grasp-place-row:not([hidden]) { display: flex; align-items: center; gap: 6px; min-height: 32px; font-size: 12px; cursor: pointer; }
+.grasp-place-row input { flex: none; margin: 0; accent-color: var(--sc-color-primary); }
+.grasp-place-row b { margin-left: auto; overflow-wrap: anywhere; }
+.grasp-place-row .bad { color: var(--sc-status-warning-fg); }
 .grasp-prog { display: grid; gap: 5px; min-width: 160px; font-size: 13px; font-weight: 500; color: var(--sc-color-text); }
 .grasp-prog .calib-bar { height: 6px; }
 .grasp-acts { display: flex; gap: 8px; }
@@ -279,9 +285,41 @@ body.ui-simple .tch-bar { position: fixed; z-index: 190; top: 8px; left: 50%; tr
 .cal-stale-txt { flex: 1 1 auto; min-height: 40px; padding: 0; border: 0; background: none; color: inherit; font: inherit; font-size: 13px; font-weight: 500; text-align: left; cursor: pointer; }
 .cal-stale .calib-x { width: 40px; min-height: 40px; font-size: 18px; flex-shrink: 0; }
 .gset-grid .field input { width: 100%; min-width: 0; }
+#tidy-drawer .calib-drawer { gap: 10px; }
+#tidy-drawer .field, #tidy-drawer .gset-row { min-width: 0; }
+#tidy-drawer .gset-row { grid-template-columns: minmax(0, 1fr); }
+#tidy-drawer .field select, #tidy-rule-labels { min-width: 0; width: 100%; }
+#tidy-drawer .bad { color: var(--sc-status-warning-fg); overflow-wrap: anywhere; }
+.tidy-toggle { display: flex; align-items: center; gap: 8px; min-height: 36px; font-size: 14px; cursor: pointer; }
+.tidy-toggle input { flex: none; width: 18px; height: 18px; margin: 0; accent-color: var(--sc-color-primary); }
+.tidy-rules { border-top: 1px solid var(--sc-color-border); }
+.tidy-rule-form, #tidy-rule-list { display: grid; gap: 8px; }
+.tidy-rule-form { grid-template-columns: minmax(0, 1fr) auto; }
+.tidy-rule-form > :is(small, ul, label:first-of-type) { grid-column: 1 / -1; }
+.tidy-rule-form > .btn { align-self: end; }
+#tidy-rule-list { margin: 0; padding: 0; list-style: none; }
+#tidy-rule-list:empty { display: none; }
+#tidy-rule-list li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; font-size: 13px; overflow-wrap: anywhere; }
+.tidy-btn-row, .tidy-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.tidy-btn-row .btn { white-space: normal; }
+:is(#tidy-drawer, #gset) .tidy-limit-row { grid-template-columns: minmax(0, 1fr) 5em auto; align-items: center; gap: 8px; }
+.tidy-limit-row input { width: 100%; min-width: 0; }
+.tidy-limit-row .btn { min-height: 36px; }
+.tidy-adv { border-block: 1px solid var(--sc-color-border); padding: 0 4px; }
+.tidy-adv summary, .tidy-rules summary { padding: 10px 0; cursor: pointer; font-size: 14px; font-weight: 600; }
+.tidy-adv .btn { margin: 10px 0; }
+#tidy-bar { position: absolute; z-index: 8; left: 50%; top: 12px; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 8px; max-width: 94%; padding: 4px 5px 4px 12px;
+  border-radius: var(--sc-radius-md); background: rgba(15,23,42,.86); color: white; font-size: 13px; }
+#tidy-bar-stop { min-height: 36px; }
+#tidy-stop, #tidy-bar-stop { color: var(--sc-status-danger-fg); }
+@media (orientation: landscape) and (max-height: 1200px) {
+  body.ui-simple #tidy-bar { top: calc(54px + var(--tb-below, 0px)); }
+}
 /* header icon buttons (settings, poses); same look as the full-screen button */
 .hd-btn { flex: none; display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; padding: 0; border-radius: var(--sc-radius-md); border: 1px solid var(--sc-color-border-neutral); background: #fff; color: var(--sc-color-text-secondary); cursor: pointer; touch-action: manipulation; }
 .hd-btn[hidden] { display: none; }
+#btn-tidy { width: auto; padding: 0 8px; font-size: 13px; font-weight: 500; white-space: nowrap; }
 /* the 点位 button is a header icon like its neighbours; from 1180 px it adds the short name ("点位" / "Poses"),
    no wider than the operator badge. The full name ("点位与动作" / "Positions & motions") is its tooltip and label. */
 .hd-lbl-s { display: none; }
@@ -897,8 +935,8 @@ body.ui-simple.is-hud #safety > .ready .fm-details pre { max-height: 22vh; }
 .jtable tr.hot td { background: var(--sc-color-primary-soft); }
 .rec-body { padding: 0 16px 14px; display: grid; gap: 10px; }
 .field { display: grid; gap: 4px; font-size: 12px; color: var(--sc-color-text-secondary); }
-.field input { height: 36px; padding: 0 10px; border-radius: var(--sc-radius-base); border: 1px solid var(--sc-color-border-neutral); background: #fff; font: 13px var(--mono); }
-.field input:focus { border-color: var(--sc-color-primary); outline: none; }
+.field input, .gset-row .field select { height: 36px; padding: 0 10px; border-radius: var(--sc-radius-base); border: 1px solid var(--sc-color-border-neutral); background: #fff; font: 13px var(--mono); }
+.field input:focus, .gset-row .field select:focus { border-color: var(--sc-color-primary); outline: none; }
 .rec-stat { display: flex; gap: 16px; font-size: 12px; color: var(--sc-color-text-secondary); }
 .rec-stat b { font-family: var(--mono); color: var(--sc-color-text); }
 .rec-row { display: grid; grid-template-columns: 1fr auto; gap: 8px; }

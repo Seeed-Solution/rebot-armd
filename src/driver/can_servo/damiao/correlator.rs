@@ -1131,7 +1131,8 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 });
             }
         }
-        if self.strict_stop_check(None).is_err() {
+        // Discarding queued work invalidates the clear-fault probe. Keep it across idle stopped ticks.
+        if (self.pending_tx.len() > 0 || self.pf_deferred_motion) && self.strict_stop_check(None).is_err() {
             self.discard_pending_tx_stopped();
         }
         let rx_stop_stamp = self.current_stop_stamp();
@@ -1139,10 +1140,12 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
         if stopped_pending > 0 {
             crate::diagnostics::tick::record_tx_dropped_stopped(stopped_pending as u32);
         }
-        if self.pending_stop_check(None).is_err() {
-            self.discard_pending_hold_tx();
-        } else {
-            let _ = self.drop_stopped_hold_tx(rx_stop_stamp);
+        if self.pending_hold_tx.len() > 0 {
+            if self.pending_stop_check(None).is_err() {
+                self.discard_pending_hold_tx();
+            } else {
+                let _ = self.drop_stopped_hold_tx(rx_stop_stamp);
+            }
         }
         // Unified owner-local `0xCC` refresh scheduler: reserves at most ONE `0xCC` slot per tick
         // BEFORE autonomous recovery and ordinary TX across `FailedHold`, `Idle`-torqued, and

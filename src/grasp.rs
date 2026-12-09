@@ -35,6 +35,7 @@ pub mod multiview;
 mod orchestrator;
 mod perception;
 mod planning;
+pub mod plugin;
 mod setup;
 mod tasks;
 
@@ -102,6 +103,7 @@ pub use setup::{
     PreparedGraspSetup, WidthSource, YawSource, CALIBRATED_FIELDS, CAMERA_DOWN_AUTO_TILT_DEG,
     DEFAULT_SETUP_PATH,
 };
+pub(crate) use setup::TableCapture;
 use setup::refuse_calibrated_request;
 
 pub use tasks::{

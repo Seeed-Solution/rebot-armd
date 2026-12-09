@@ -230,6 +230,12 @@ function presetTarget(name) {
     if (ARM.jaw && Number.isFinite(pos[GRIP])) q[GRIP] = pos[GRIP];
     return clampTarget(q);
   }
+  if (name === 'inspect') {
+    const model = CFG.presets.inspect;
+    const target = clampTarget(toMotor6(model.length === 4 ? [...model, 0, 0] : model));
+    if (Number.isFinite(pos[GRIP])) target[GRIP] = pos[GRIP];
+    return target;
+  }
   let t = pos.slice(0, S.dof);
   while (t.length < S.dof) t.push(0);
   if (name === 'park' && !CFG.presets.park) {
@@ -242,7 +248,7 @@ function presetTarget(name) {
   if (name === 'park' && t.length > GRIP) { t[GRIP] = CFG.gripClosed; S.grip = 0; S.gripCmdAt = Date.now(); }
   return clampTarget(t);
 }
-async function runPreset(name) {
+async function runPreset(name, positions) {
   if (!armUi.allows('preset', { name })) { armRefusal('preset', armUi.why('preset', { name })); return; } // the button is hidden too
   if (!canMove() || !isLive()) { toast(lockReason(), 'err'); flashLock(); return; }
   if (leaseModalOrPending()) return;
@@ -250,7 +256,7 @@ async function runPreset(name) {
   if (!snap) return;
   releaseAll();
   if (!isControlSnapValid(snap)) return;
-  const target = (name === 'home' || name === 'park') ? undefined : presetTarget(name);
+  const target = (name === 'home' || name === 'park') ? undefined : (positions ?? presetTarget(name));
   const why = target === null ? 'preset' : armUi.why('preset', { name, targets: target });
   if (why) { armRefusal('preset', why); return; }
   S.presetRunning = true;

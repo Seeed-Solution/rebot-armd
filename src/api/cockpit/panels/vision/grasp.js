@@ -4,25 +4,37 @@
    button or the E-stop stops it. The setup drawer reads / writes the armd grasp setup.
    ================================================================= */
 const GR = {
-  sel: null,        // {label, score, box:[x0,y0,x1,y1], seenAt}
+  sel: null,        // {label, score, box:[x0,y0,x1,y1], point:[u,v], seenAt}
   id: null,         // action id of the grasp this page started
-  sending: false,
+  sending: null,    // in-flight request, including any pre-grasp pose lookup
+  pendingPlace: null,
   stopAt: 0,        // last stop request (ms)
-  toasted: 0,       // last grasp id whose result was shown
+  toasted: [],      // telemetry may repeat both the current and the previous result
   gripSynced: 0,    // last gripper / grasp action id S.grip was synced from
   pickGrip: false,  // next video tap records the grip pixel
   tiltEdited: false, // the user typed in the camera tilt field since it was last filled
+  tableZEdited: false, liveZTimer: null,
   setup: null, path: null, supported: null, rev: null,
   camDown: null,    // GET /api/v1/grasp/setup camera_down: true = camera-down acquisition, grip pixel unused; null = unknown
 };
 // size measurement state (msRender, below); declared here because renderGrasp reads it
 const MS = { state: null, sel: null, id: null, res: null, err: null, est: null, phase: '', progress: 0 };
 const graspCodeKey = (code) => (/^IK_/.test(code || '') ? 'IK' : code);
+function tableCaptureHint(message) {
+  if (!message?.includes('table_z_from_tcp')) return null;
+  const tilt = message.match(/within 5 deg of vertical \(current tilt (\d+(?:\.\d+)?) deg\)/);
+  if (tilt) return t('gset.table.tilt', { deg: tilt[1] });
+  if (message.includes('requires the gripper closed')) return t('gset.table.closed');
+  if (/remain still|velocities|stationary/.test(message)) return t('gset.table.still');
+  return null;
+}
 function graspCodeText(code, message, detail) {
   if (code === 'WORKSPACE_VIOLATION') {
     const wsBox = formatWorkspaceViolation(detail);
     if (wsBox) return wsBox;
   }
+  const hint = tableCaptureHint(message);
+  if (hint) return hint;
   const k = 'grasp.code.' + graspCodeKey(code);
   const s = t(k);
   // a refused request: armd's message says which value (e.g. the box ray misses the table)
@@ -37,7 +49,7 @@ function graspRunningAction() {
 const graspDetOn = () => armUi.allows('cart_mode') && (armUi.allows('grasp') || armUi.allows('measure')) && DET.avail && (DET.enabled || detHeld());
 function graspRPC(path, body) {
   return commandRPC(path, body).then((d) => { syncEpoch(d.epoch_id); return d; }, (e) => {
-    if (!isCancelledErr(e)) toast(e.code && e.code !== 'LEASE_REQUIRED' && e.code !== 'COMMAND_TIMEOUT' ? graspCodeText(e.code, e.message, e.reply) : e.message, 'err', e.code || '');
+    if (!isCancelledErr(e)) toast(e.code !== 'LEASE_REQUIRED' && e.code !== 'COMMAND_TIMEOUT' ? graspCodeText(e.code, e.message, e.reply) : e.message, 'err', e.code || '');
     throw e;
   });
 }
@@ -75,17 +87,30 @@ function graspOnObs(o) {
   graspSyncGrip(o);
   const a = o.action, p = o.previous_action;
   for (const r of [a, p]) {
-    if (!r || r.kind !== 'grasp' || r.state === 'running' || r.id === GR.toasted) continue;
+    if (!r || r.kind !== 'grasp' || r.state === 'running') continue;
     // results of grasps started here, or finished within the last 3 s (agent-started)
-    if (r.id !== GR.id && !(o.timestamp - (r.finished_at ?? -1e9) < 3)) continue;
-    GR.toasted = r.id;
-    if (r.id === GR.id) { GR.id = null; GR.sel = null; }
+    if (r.id !== GR.id && (GR.sending || GR.toasted.includes(r.id) || !(o.timestamp - (r.finished_at ?? -1e9) < 3))) continue;
+    GR.toasted = [r.id, ...GR.toasted.slice(0, 1)];
+    if (r.id === GR.id) {
+      const pending = GR.pendingPlace;
+      GR.id = null; GR.sel = null; GR.pendingPlace = null;
+      if (r.state === 'done' && pending?.actionId === r.id && !TIDY.running) {
+        tidyPlaceAfterManualGrasp(pending);
+        continue;
+      }
+    }
     if (r.state === 'done') toast(t('grasp.res.ok'), 'ok');
     else if (r.state === 'failed' && GRASP_AIM_CODES.has(r.code)) graspFailToast(r);
     else toast(t(r.state === 'failed' ? 'grasp.res.fail' : 'grasp.res.cancel', { why: graspCodeText(r.code, r.message, r) }), r.state === 'failed' ? 'err' : 'warn', r.code || '');
   }
 }
+function graspCancelPlace() {
+  GR.pendingPlace = null;
+  if (GR.sending) GR.sending.cancelled = true;
+}
+holdCancels.push(graspCancelPlace);
 function graspStop(reason) {
+  graspCancelPlace();
   if (reason === 'button') { stopMotion({ okKey: 'grasp.stopped', okLevel: 'warn' }); return; }
   if ((!graspRunningAction() && !GR.sending) || S.leaseGeneration == null) return;
   const now = Date.now();
@@ -121,7 +146,7 @@ function graspVideoPoint(e) {
   return u >= 0 && u <= 1 && v >= 0 && v <= 1 ? [u, v] : null;
 }
 $('video-box').addEventListener('click', (e) => {
-  if (e.target.closest && e.target.closest('.hud, .grasp-bar, .grasp-pick, .vhint-btn, .depth-panel, .meas-card')) return;
+  if (e.target.closest && e.target.closest('.hud, .grasp-bar, .grasp-pick, #tidy-bar, .vhint-btn, .depth-panel, .meas-card')) return;
   const pt = graspVideoPoint(e);
   if (!pt) return;
   if (GR.pickGrip) { graspSetGrip(pt); return; }
@@ -133,13 +158,26 @@ $('video-box').addEventListener('click', (e) => {
   const hits = (S.detections || []).filter((d) => !d.aruco && u >= d.x0 && u <= d.x1 && v >= d.y0 && v <= d.y1)
     .sort((a, b) => a.w * a.h - b.w * b.h);
   const d = hits[0];
-  if (!d && !DET.enabled && detHeld()) { GR.sel = null; detClearOverlay(); renderGrasp(); return; } // empty-space tap dismisses a held single-shot result
-  GR.sel = d ? {
-    label: d.label, score: d.score, box: [d.x0, d.y0, d.x1, d.y1], seenAt: performance.now(),
-    contour: d.contour || null, contourBox: d.contour ? [d.x0, d.y0, d.x1, d.y1] : null, contourAt: d.contour ? performance.now() : 0,
-  } : null;
-  if (d && !DET.enabled && detHeld()) S.detHoldUntil = performance.now() + 60000;
-  if (d) { buzz(10); if (MS.state && MS.state !== 'running') msClose(); }
+  const held = !DET.enabled && detHeld();
+  const now = performance.now();
+  if (d) {
+    GR.sel = {
+      label: d.label, score: d.score, box: [d.x0, d.y0, d.x1, d.y1], point: pt, seenAt: now,
+      contour: d.contour || null, contourBox: d.contour ? [d.x0, d.y0, d.x1, d.y1] : null, contourAt: d.contour ? now : 0,
+    };
+  } else if (GR.strategy === 'ibvs_mask' && !(held && GR.sel)) {
+    const box = [Math.max(0, u - 0.03), Math.max(0, v - 0.03), Math.min(1, u + 0.03), Math.min(1, v + 0.03)];
+    GR.sel = { label: 'object', score: 1, box, point: pt, seenAt: now, contour: null };
+  } else {
+    GR.sel = null;
+    if (held) detClearOverlay();
+  }
+  if (GR.sel) {
+    if (armUi.allows('move_to_pose')) tidyManualPoses();
+    if (held) S.detHoldUntil = now + 60000;
+    buzz(10);
+    if (MS.state && MS.state !== 'running') msClose();
+  }
   renderGrasp();
 });
 $('video-box').addEventListener('pointermove', (e) => { ARU.hover = e.pointerType === 'mouse' ? (aruAt(e.clientX, e.clientY) ?? null) : null; });
@@ -165,6 +203,7 @@ function graspTrack() {
   if (best) { s.box = best.b; s.score = best.d.score; s.seenAt = performance.now(); }
 }
 function graspDraw(g, rect, fresh) {
+  if (TIDY.running) tidyDrawZone(g, rect);
   if (fresh) graspTrack();
   const s = GR.sel;
   if (s) {
@@ -215,20 +254,56 @@ async function graspGo() {
   if (leaseModalOrPending()) return;
   if (S.leaseGeneration == null) { promptTakeControl(); return; }
   releaseAll();
-  GR.sending = true; renderGrasp();
+  GR.pendingPlace = null;
+  GR.sending = { cancelled: false }; renderGrasp();
   try {
     const b = s.box.map((v) => Math.round(Math.min(1, Math.max(0, v)) * 10000) / 10000);
     const task = graspTaskCur();
-    const ack = await graspRPC('/api/v1/action/grasp', { label: s.label, box_norm: b, ts_ms: Date.now(), tag: 'cockpit', ...(task ? { task } : { strategy: GR.strategy }) });
+    if (!task && !GR.strategies.length) return;
+    const body = { label: s.label, box_norm: b, ts_ms: Date.now(), tag: 'cockpit', ...(task ? { task } : { strategy: GR.strategy }) };
+    if (s.point && !task && GR.strategy !== 'legacy' && GR.strategy !== 'adaptive') {
+      body.point_norm = s.point.map((v) => Math.round(v * 10000) / 10000);
+    }
+    if ($('tidy-auto-place')?.checked && armUi.allows('move_to_pose')) {
+      const fence = tidyRunFence();
+      await tidyManualPoses();
+      if (GR.sending.cancelled || GR.sel !== s || !isControlSnapValid(fence.snap) || !tidyIntentCurrent(fence) || isLocked()) return;
+      const dropName = tidyResolveManualDrop(s.label);
+      if (!dropName) toast(t('grasp.noDrop'), 'warn');
+      else GR.pendingPlace = { ...fence, dropName, label: s.label, returnObserve: $('tidy-return-observe').checked };
+    }
+    const torque = typeof tidyGripTorqueNm === 'function' ? tidyGripTorqueNm() : null;
+    if (Number.isFinite(torque) && torque > 0) body.close_torque_nm = torque;
+    const request = graspRPC('/api/v1/action/grasp', body);
+    // Dispatch advances the intent. A competing command during the ack wait must still invalidate placement.
+    if (GR.pendingPlace) GR.pendingPlace.intent = motionIntentSeq;
+    const ack = await request;
     GR.id = ack.action_id ?? null;
+    if (GR.id == null) GR.pendingPlace = null;
+    else {
+      if (GR.pendingPlace) GR.pendingPlace.actionId = GR.id;
+      if (S.obs && tidyResult(GR.id)) graspOnObs(S.obs);
+    }
     if (GR.setup == null) graspLoadSetup(true);
   } catch (_) {
     // the selection stays so the user can retry or cancel
-  } finally { GR.sending = false; renderGrasp(); }
+    GR.pendingPlace = null;
+  } finally { GR.sending = null; renderGrasp(); }
 }
 function renderGrasp() {
   const bar = $('grasp-bar');
   if (!bar) return;
+  // The schema arrives after the local preference and can change on reconnect.
+  if (!GR.strategies || GR.strategyCaps !== S.caps) {
+    GR.strategyCaps = S.caps;
+    const backends = S.caps && S.caps.grasp_backends;
+    GR.strategies = Array.isArray(backends)
+      ? backends.filter((b) => b.available !== false).map((b) => b.name === 'top_down' ? 'legacy' : b.name)
+      : ['legacy', 'adaptive'];
+    if (S.caps && !GR.strategies.includes(GR.strategy)) {
+      GR.strategy = GR.strategies.includes('legacy') ? 'legacy' : (GR.strategies[0] || 'legacy');
+    }
+  }
   const run = graspRunningAction();
   if (!run && !graspDetOn() && GR.sel && !GR.sending) GR.sel = null;
   const show = !!(run || (GR.sel && graspDetOn()) || GR.sending);
@@ -245,25 +320,39 @@ function renderGrasp() {
   }
   // simple: measuring note under the measure button, the grasp task row (Settings opens the grasp settings)
   const measOk = armUi.allows('measure'), graspOk = armUi.allows('grasp');
+  const placeRow = $('grasp-place-row');
+  if (placeRow) {
+    placeRow.hidden = !!run || !graspOk || !armUi.allows('move_to_pose');
+    if (!placeRow.hidden) {
+      $('grasp-auto-place').disabled = !!GR.sending || !!TIDY.running || TIDY.busy;
+      tidyRenderManualDrop();
+    }
+  }
   $('grasp-sub').hidden = !!run || !measOk;
   setText($('meas-sub'), t('oc.meas.sub', { cm: (MS_REQ.baseline_m * 50).toFixed(0) }));
   $('grasp-task').hidden = !!run || !(GR.supported || (S.caps && S.caps.grasp));
   const inv = graspSelectedInvalid();
   const tk = inv ? null : graspTaskCur();
   const tkObj = tk ? graspTasks()[tk] : null;
-  const orientKey = tk
-    ? (tkObj && tkObj.planner === 'adaptive' ? 'oc.orient.adaptive' : 'oc.orient.legacy')
-    : (GR.strategy === 'legacy' ? 'oc.orient.legacy' : 'oc.orient.adaptive');
+  function graspStrategyLabel(strategyOrPlanner) {
+    const name = strategyOrPlanner === 'top_down' ? 'legacy' : strategyOrPlanner;
+    const key = 'oc.orient.' + name;
+    if (name === 'legacy' || name === 'adaptive' || name === 'ibvs_mask') return t(key);
+    const label = t(key);
+    return label === key ? name : label;
+  }
+  const orient = tkObj ? graspStrategyLabel(tkObj.planner || 'top_down')
+    : GR.strategies.length ? graspStrategyLabel(GR.strategy) : '--';
   setText($('grasp-task-name'), inv ? (inv.name + ' — ' + inv.reason) : (tk || t('oc.task.def')));
   $('grasp-orient').hidden = $('grasp-task').hidden;
-  $('grasp-orient').disabled = !!(tk || inv);
-  setText($('grasp-orient-name'), t(orientKey));
+  $('grasp-orient').disabled = !!(tk || inv) || GR.strategies.length < 2;
+  setText($('grasp-orient-name'), orient);
   bar.querySelector('.grasp-acts').classList.toggle('one', !!run || !measOk || !graspOk);
   $('grasp-prog').hidden = !run;
   $('grasp-go').hidden = !!run || !graspOk;
   $('grasp-cancel').hidden = !!run;
   $('grasp-stop').hidden = !run;
-  $('grasp-go').disabled = GR.sending || !GR.sel || !graspOk || !!inv;
+  $('grasp-go').disabled = GR.sending || !GR.sel || !graspOk || !!inv || (!tk && !GR.strategies.length);
   const mg = $('meas-go');
   mg.hidden = !!run || !measOk;
   mg.disabled = GR.sending || !GR.sel || MS.state === 'running' || MS.state === 'starting';
@@ -429,25 +518,50 @@ i18nHooks.push(msRender);
 
 // ---- grasp setup drawer ----
 const mm = (m) => (Number.isFinite(m) ? Math.round(m * 1000) : null);
+const ibvsOffsetFields = [
+  ['gset-ibvs-fwd', 'ibvs_forward_offset_m'],
+  ['gset-ibvs-lat', 'ibvs_lateral_offset_m'],
+  ['gset-ibvs-roll-mm', 'ibvs_roll_offset_m'],
+];
 // the tilt field shows 1 decimal; Save sends camera_tilt_deg only after the user edited the field,
 // so a calibrated mount's derived tilt (e.g. -36.995338) is not overwritten by its rounded display
 const tilt1 = (v) => (Number.isFinite(v) ? (Math.round(v * 10) / 10).toFixed(1) : null);
-function gsetRender(status) {
+function graspHeightText(m) { return Number.isFinite(m) ? msMm(m) + ' mm' : '--'; }
+function graspLiveZText() { return graspHeightText(isLive() ? S.obs?.tcp?.xyz_m?.[2] : null); }
+function gsetRenderLiveZ() { setText($('gset-live-z'), t('gset.liveZ', { z: graspLiveZText() })); }
+function gsetRender(status, refreshTable = false) {
   const s = GR.setup;
   if (typeof gsetTasksRender === 'function') gsetTasksRender();
-  setText($('gset-table'), s ? (mm(s.table_z_m) + ' mm') : '--');
+  setText($('gset-table'), graspHeightText(s?.table_z_m));
+  gsetRenderLiveZ();
+  const table = $('gset-table-mm');
+  if (refreshTable || (!GR.tableZEdited && document.activeElement !== table)) {
+    GR.tableZEdited = false;
+    table.value = Number.isFinite(s?.table_z_m) ? Number((s.table_z_m * 1000).toPrecision(15)) : '';
+  }
+  table.disabled = !s;
+  const width = s && mm(s.max_grasp_width_m);
+  setText($('gset-max-width'), width ? width + ' mm' : '--');
+  for (const b of $('gset-width-presets').querySelectorAll('button[data-width-mm]')) {
+    b.setAttribute('aria-pressed', String(Number(b.dataset.widthMm) === width));
+    b.disabled = !s;
+  }
   // camera-down acquisition centres on the image centre: the grip pixel is not used, so it is not shown
   const cd = !!s && GR.camDown === true;
   setText($('gset-grip'), !s ? '--' : cd ? t('gset.grip.cd') : s.grip_pixel_norm.map((v) => Math.round(v * 100) + '%').join(' , '));
   $('gset-grip').classList.toggle('na', cd);
   setText($('gset-grip-hint'), t(cd ? 'gset.grip.cd.hint' : 'gset.grip.hint'));
   $('gset-grip-pick').hidden = cd;
-  for (const [id, v] of [['gset-approach', s && mm(s.approach_height_m)], ['gset-grasp', s && mm(s.grasp_height_m)], ['gset-tilt', s && tilt1(s.camera_tilt_deg)]]) {
+  for (const [id, v] of [
+    ['gset-approach', s && mm(s.approach_height_m)], ['gset-grasp', s && mm(s.grasp_height_m)], ['gset-tilt', s && tilt1(s.camera_tilt_deg)],
+    ...ibvsOffsetFields.map(([id, field]) => [id, s && mm(s[field])]),
+    ['gset-ibvs-roll-dir', s && s.ibvs_roll_offset_dir],
+  ]) {
     const el = $(id);
     if (document.activeElement !== el) { el.value = v == null ? '' : String(v); if (id === 'gset-tilt') GR.tiltEdited = false; }
     el.disabled = !s;
   }
-  for (const id of ['gset-table-tcp', 'gset-grip-pick', 'gset-save']) $(id).disabled = !s;
+  for (const id of ['gset-table-apply', 'gset-table-tcp', 'gset-table-any', 'gset-grip-pick', 'gset-save']) $(id).disabled = !s;
   if (status !== undefined) {
     const st = $('gset-status');
     setText(st, status);
@@ -477,7 +591,9 @@ async function gsetWrite(patch) {
     if (ack.setup) GR.setup = ack.setup;
     if (typeof ack.revision === 'number') GR.rev = ack.revision;
     const msg = ack.persisted === false ? t('gset.unsaved', { e: ack.persist_error || '' }) : t('gset.saved');
-    gsetRender(msg);
+    const wroteTable = 'table_z_m' in patch || patch.table_z_from_tcp || patch.table_z_from_tcp_any_pitch;
+    gsetRender(msg, wroteTable);
+    if (wroteTable) setText($('tidy-table-z'), graspHeightText(GR.setup?.table_z_m));
     toast(msg, ack.persisted === false ? 'warn' : 'ok');
     // the tilt decides camera-down acquisition (camera_down is only in the GET)
     graspLoadSetup(true).then(() => { if (!$('gset').hidden) gsetRender(); });
@@ -485,13 +601,20 @@ async function gsetWrite(patch) {
   } catch (e) {
     if (isCancelledErr(e)) return false;
     if (e.code === 'POLICY_REVISION_MISMATCH') graspLoadSetup(true);
-    gsetRender(e.message);
+    gsetRender(tableCaptureHint(e.message) || e.message);
     return false;
   }
 }
 function gsetOpen(open) {
   $('gset').hidden = !open;
-  if (open) { gsetRender(); graspLoadSetup(false); $('gset-close').focus({ preventScroll: true }); }
+  if (open) {
+    gsetRender(); graspLoadSetup(false); $('gset-close').focus({ preventScroll: true });
+    if (GR.liveZTimer == null) GR.liveZTimer = setInterval(gsetRenderLiveZ, 200);
+  } else {
+    clearInterval(GR.liveZTimer);
+    GR.liveZTimer = null;
+    GR.tableZEdited = false;
+  }
 }
 function graspSetGrip(pt) {
   GR.pickGrip = false;
@@ -502,17 +625,53 @@ $('btn-gset').addEventListener('click', () => gsetOpen(true));
 $('gset-close').addEventListener('click', () => gsetOpen(false));
 $('gset').addEventListener('click', (e) => { if (e.target === e.currentTarget) gsetOpen(false); });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('gset').hidden) gsetOpen(false); });
-$('gset-reload').addEventListener('click', () => graspLoadSetup(false));
+$('gset-reload').addEventListener('click', () => { GR.tableZEdited = false; return graspLoadSetup(false); });
 $('gset-table-tcp').addEventListener('click', () => gsetWrite({ table_z_from_tcp: true }));
+$('gset-table-any').addEventListener('click', () => gsetWrite({ table_z_from_tcp_any_pitch: true }));
+$('gset-width-presets').addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-width-mm]');
+  if (b && !b.disabled) gsetWrite({ max_grasp_width_m: Number(b.dataset.widthMm) / 1000 });
+});
 $('gset-grip-pick').addEventListener('click', () => { gsetOpen(false); GR.pickGrip = true; renderGrasp(); });
 $('grasp-pick-x').addEventListener('click', () => { GR.pickGrip = false; renderGrasp(); gsetOpen(true); });
 $('gset-tilt').addEventListener('input', () => { GR.tiltEdited = true; });
+$('gset-table-mm').addEventListener('input', () => { GR.tableZEdited = true; });
+function gsetTableMeters() {
+  const table = $('gset-table-mm');
+  const val = table.valueAsNumber;
+  if (!table.reportValidity() || !Number.isFinite(val) || val < -500 || val > 500) return null;
+  return val / 1000;
+}
+$('gset-table-apply').addEventListener('click', () => {
+  if (!GR.setup) return;
+  const z = gsetTableMeters();
+  if (z !== null) return gsetWrite({ table_z_m: z });
+});
+$('gset-table-mm').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.isComposing) {
+    e.preventDefault();
+    $('gset-table-apply').click();
+  }
+});
 $('gset-save').addEventListener('click', () => {
   const a = Number($('gset-approach').value), g = Number($('gset-grasp').value), tl = Number($('gset-tilt').value);
   if (![a, g, tl].every(Number.isFinite) || $('gset-approach').value === '' || $('gset-grasp').value === '' || $('gset-tilt').value === '') { gsetRender(t('gset.bad')); return; }
   const patch = { approach_height_m: a / 1000, grasp_height_m: g / 1000 };
+  for (const [id, field] of ibvsOffsetFields) {
+    const input = $(id);
+    if (!input.reportValidity()) return;
+    patch[field] = input.valueAsNumber / 1000;
+  }
+  const dir = $('gset-ibvs-roll-dir');
+  if (!dir.reportValidity()) return;
+  patch.ibvs_roll_offset_dir = dir.value;
   if (GR.tiltEdited) patch.camera_tilt_deg = tl;
-  gsetWrite(patch);
+  if (GR.tableZEdited) {
+    const z = gsetTableMeters();
+    if (z === null) return;
+    patch.table_z_m = z;
+  }
+  return gsetWrite(patch);
 });
 i18nHooks.push(() => { renderGrasp(); if (!$('gset').hidden) gsetRender(); });
 graspLoadSetup(true);
@@ -645,8 +804,8 @@ function initSVis() {
   $('grasp-x').addEventListener('click', () => { GR.sel = null; renderGrasp(); });
   $('grasp-task').addEventListener('click', () => gsetOpen(true));
   $('grasp-orient').addEventListener('click', () => {
-    if (graspTaskCur()) return;
-    GR.strategy = GR.strategy === 'legacy' ? 'adaptive' : 'legacy';
+    if (graspTaskCur() || GR.strategies.length < 2) return;
+    GR.strategy = GR.strategies[(GR.strategies.indexOf(GR.strategy) + 1) % GR.strategies.length];
     store('rebot.grasp.strategy', GR.strategy);
     renderGrasp();
   });
@@ -667,6 +826,7 @@ const EX = {
 const exIsPhone = () => S.ui === 'expert' && EX.phoneMq.matches;
 function exShortModelName(name) {
   if (!name) return '--';
+  if (/fastsam/i.test(name)) return 'fastsam';
   if (/seg.*384/i.test(name)) return 'seg_384';
   if (/segment/i.test(name)) return 'segment';
   if (/detection|detect/i.test(name)) return 'detect';
@@ -1418,9 +1578,7 @@ function placeMeasCard(card) {
    tasks the loaded detector serves without a switch (requires.model_kind = the loaded kind, models.detector = the loaded
    model or unset). The choice stays in this browser (rebot.grasp.task) and goes into the grasp request as `task`. */
 GR.task = store('rebot.grasp.task') || null;
-// Grasp approach (`strategy` in the grasp request): legacy (top-down, default) or adaptive (may choose an
-// angled approach; in 1.6.0 it can refuse wide objects that top-down grasps, see the 1.6.1 plan).
-GR.strategy = store('rebot.grasp.strategy') === 'adaptive' ? 'adaptive' : 'legacy';
+GR.strategy = store('rebot.grasp.strategy') || 'legacy';
 function graspTasks() { return (GR.setup && GR.setup.tasks && typeof GR.setup.tasks === 'object') ? GR.setup.tasks : {}; }
 function taskInvalidReason(name) {
   if (!name || !GR.invalidTasks || typeof GR.invalidTasks !== 'object') return null;

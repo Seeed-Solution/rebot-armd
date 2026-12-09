@@ -20,7 +20,8 @@ async function posesLoad(quiet) {
     PS.loaded = true;
     const nStale = PS.list.filter((p) => p.stale).length;
     posesRender(PS.list.length ? (nStale ? t('pose.stale.count', { n: PS.list.length, m: nStale }) : t('pose.count', { n: PS.list.length })) : '--');
-  } catch (e) { posesRender(t('pose.err', { e: e.message })); }
+    return true;
+  } catch (e) { posesRender(t('pose.err', { e: e.message })); return false; }
 }
 function posesRender(status) {
   const ol = $('pose-list');

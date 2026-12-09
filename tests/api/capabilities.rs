@@ -12,11 +12,11 @@ async fn rebot_dm_schema_declares_its_features() {
     assert_eq!(caps.profile_version, ARM_PROFILE_VERSION);
     assert!(caps.cartesian && caps.workspace_check && caps.gripper && caps.grasp && caps.damiao_ranges);
     assert_eq!(caps.version, 12);
-    assert_eq!(caps.grasp_backends.len(), 2);
+    assert_eq!(caps.grasp_backends.len(), 3);
     assert!(caps.grasp_backends.iter().all(|b| b.available && b.reason.is_none()));
     assert_eq!(
         caps.grasp_backends.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(),
-        vec!["top_down", "adaptive"]
+        vec!["top_down", "adaptive", "ibvs_mask"]
     );
     let teach = caps.teach.clone().expect("teach v1");
     assert_eq!((teach.version, teach.episodes, teach.sequences), (1, true, true));

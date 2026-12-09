@@ -1,5 +1,4 @@
-// Class names per model: catalogue `classes`, sidecar `.names`, COCO for 80-class detect /
-// segment models, else "class_<id>"; and the class count of a detection head from its shapes.
+// Class name precedence and fallbacks, and the class count of a detection head from its shapes.
 #include <cstdio>
 #include <fstream>
 #include <string>
@@ -37,6 +36,9 @@ static void test_fallbacks() {
     CHECK(det.name(80) == "class_80" && det.name(-1) == "class_-1");
     // segment (yolo11n-seg, COCO): COCO as well
     CHECK(resolve_class_names({}, none, "segment", 80).name(39) == "bottle");
+    const auto single = resolve_class_names({}, none, "segment", 1);
+    CHECK(!single.coco && single.source == "single_class" && single.name(0) == "object" && single.name(1) == "class_1");
+    CHECK(resolve_class_names({}, none, "detect", 1).name(0) == "class_0");
     // a 15-class DOTA OBB model: class 0 is not "person"
     ClassNames obb = resolve_class_names({}, none, "obb", 15);
     CHECK(!obb.coco && obb.source == "class_<id>" && obb.name(0) == "class_0" && obb.name(14) == "class_14");
@@ -65,6 +67,8 @@ static void test_catalogue_and_sidecar() {
     ClassNames cat = resolve_class_names({"bolt", "nut"}, model, "obb", 2);
     CHECK(cat.source == "catalogue" && cat.name(0) == "bolt" && cat.name(1) == "nut");
     CHECK(resolve_class_names({}, model, "detect", 80).name(0) == "plane");
+    CHECK(resolve_class_names({}, model, "segment", 1).name(0) == "plane");
+    CHECK(resolve_class_names({"part"}, model, "segment", 1).name(0) == "part");
     std::remove((std::string(dir) + "/dota_obb.names").c_str());
     rmdir(dir);
 }

@@ -2292,6 +2292,10 @@ async fn handle_socket(socket: WebSocket, supervisor: Arc<ArmSupervisor>, deps: 
     auth_task.abort();
     let _ = auth_task.await;
     let fatal_close = fatal_triggered.load(Ordering::Acquire);
+    tracing::info!(
+        conn_id, first_exit = match first_exit { FirstExit::Writer => "writer", FirstExit::Reader => "reader" },
+        closing_gen, fatal = fatal_close, "WebSocket disconnected"
+    );
     if !fatal_close && !matches!(first_exit, FirstExit::Reader) {
         reader_task.abort();
         let _ = (&mut reader_task).await;

@@ -204,6 +204,21 @@ pub struct GripperPolicy {
 pub const DEFAULT_CLOSE_SPEED_RAD_S: f32 = 0.3;
 
 impl GripperPolicy {
+    /// Limit a single closing motion while retaining the profile's force ceiling.
+    pub fn apply_close_torque_override(&mut self, close_torque_nm: Option<f32>) {
+        let Some(req) = close_torque_nm.filter(|v| v.is_finite() && *v > 0.0) else { return };
+        let cap = self.max_close_torque_nm.map_or(req, |profile_cap| req.min(profile_cap)).max(self.holding_torque_nm);
+        self.max_close_torque_nm = Some(cap);
+        if let Some(contact) = self.contact_torque_nm {
+            let contact_cap = if cap > self.holding_torque_nm {
+                (cap * 0.75).max(self.holding_torque_nm).min(cap * 0.95)
+            } else {
+                cap * 0.95
+            };
+            self.contact_torque_nm = Some(contact.min(contact_cap));
+        }
+    }
+
     /// `close_speed_rad_s` or [`DEFAULT_CLOSE_SPEED_RAD_S`] (rad/s).
     pub fn close_speed(&self) -> f64 { f64::from(self.close_speed_rad_s.unwrap_or(DEFAULT_CLOSE_SPEED_RAD_S)) }
 
@@ -469,6 +484,30 @@ pub fn check_grasp_width(g: &GripperPolicy, max_w: f64, require_real_curve: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn close_torque_override_respects_profile_and_holding_thresholds() {
+        let profile = GripperPolicy::rebot_dm();
+        for req in [None, Some(f32::NAN), Some(f32::INFINITY), Some(0.0), Some(-0.1), Some(1.0), Some(2.0)] {
+            let mut policy = profile.clone();
+            policy.apply_close_torque_override(req);
+            assert_eq!(policy, profile);
+        }
+        for (req, cap, contact) in [
+            (0.4, 0.4, 0.3),
+            (0.08, 0.08, profile.holding_torque_nm),
+            (0.01, profile.holding_torque_nm, profile.holding_torque_nm * 0.95),
+        ] {
+            let mut policy = profile.clone();
+            policy.apply_close_torque_override(Some(req));
+            assert_eq!(policy.max_close_torque_nm, Some(cap));
+            assert_eq!(policy.contact_torque_nm, Some(contact));
+        }
+        let mut uncapped = GripperPolicy { max_close_torque_nm: None, contact_torque_nm: None, ..profile };
+        uncapped.apply_close_torque_override(Some(0.4));
+        assert_eq!(uncapped.max_close_torque_nm, Some(0.4));
+        assert_eq!(uncapped.contact_torque_nm, None);
+    }
 
     #[test]
     fn jaw_opening_interpolation_and_clamping() {

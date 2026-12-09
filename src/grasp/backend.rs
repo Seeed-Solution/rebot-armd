@@ -1,8 +1,6 @@
 //! Grasp planner backend selection, resolution, and device availability.
 //!
-//! A backend produces a [`super::PlannedGrasp`]; everything after `plan()` (preflight,
-//! `BeginMacro`, children, J7 intents, holding, finish) is backend-agnostic and dispatches
-//! on the route kind, never on the backend name.
+//! All backends produce a [`super::PlannedGrasp`] for the shared macro-action runtime.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,15 +10,29 @@ use crate::model::{ArmConfig, GraspBackendCapability};
 use crate::motion::MotionError;
 use crate::supervisor::ArmError;
 
+use super::plugin::StrategyRegistry;
 use super::{GraspRequest, TASK_UNSUPPORTED};
 
 /// Grasp planner backend (`GraspTask.planner`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Planner {
     #[default]
     TopDown,
     Adaptive,
+    Plugin(&'static str),
+}
+
+impl Serialize for Planner {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
+}
+
+impl<'de> Deserialize<'de> for Planner {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let name = String::deserialize(deserializer)?;
+        Self::from_name(&name).ok_or_else(|| serde::de::Error::custom(format!("unknown grasp planner {name:?}")))
+    }
 }
 
 /// Where the effective [`Planner`] of a grasp request came from.
@@ -42,13 +54,14 @@ pub struct ResolvedPlanner {
 }
 
 impl Planner {
-    /// All compiled-in planners, in capability-listing order.
+    /// Core planners, listed before registered plugins.
     pub const ALL: [Planner; 2] = [Planner::TopDown, Planner::Adaptive];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::TopDown => "top_down",
             Self::Adaptive => "adaptive",
+            Self::Plugin(name) => name,
         }
     }
 
@@ -56,7 +69,7 @@ impl Planner {
         match name {
             "top_down" => Some(Self::TopDown),
             "adaptive" => Some(Self::Adaptive),
-            _ => None,
+            _ => StrategyRegistry::global().resolve_name(name).map(Self::Plugin),
         }
     }
 
@@ -68,7 +81,7 @@ impl Planner {
     }
 
     /// Resolve the planner once from the request body's compatibility alias `strategy`
-    /// (`"legacy"` | `"adaptive"`) and the optional task's explicit `planner`.
+    /// and the optional task's explicit `planner`.
     ///
     /// Precedence:
     /// - request `strategy` only -> used
@@ -83,13 +96,9 @@ impl Planner {
     ) -> Result<ResolvedPlanner, MotionError> {
         let req_strategy = parse_explicit_strategy(body)?;
         match (task_planner, req_strategy) {
-            (Some(tp), Some(rs)) => {
-                let rp = Self::from_strategy(rs);
+            (Some(tp), Some(rp)) => {
                 if tp != rp {
-                    let s_name = match rs {
-                        Strategy::Legacy => "legacy",
-                        Strategy::Adaptive => "adaptive",
-                    };
+                    let s_name = body["strategy"].as_str().unwrap_or(rp.name());
                     let task_label = task_name.unwrap_or("<unnamed>");
                     return Err(MotionError::InvalidCommand(format!(
                         "conflicting grasp planner: task {task_label:?} sets planner {:?} \
@@ -102,7 +111,7 @@ impl Planner {
             }
             (Some(tp), None) => Ok(ResolvedPlanner { planner: tp, source: PlannerSource::Task }),
             (None, Some(rs)) => Ok(ResolvedPlanner {
-                planner: Self::from_strategy(rs),
+                planner: rs,
                 source: PlannerSource::RequestStrategy,
             }),
             (None, None) => Ok(ResolvedPlanner {
@@ -117,6 +126,9 @@ impl Planner {
     pub fn availability(self, config: &ArmConfig) -> Result<(), String> {
         let grasp = grasp_supported(config);
         match self {
+            Self::Plugin(name) => StrategyRegistry::global().get(name)
+                .ok_or_else(|| format!("grasp plugin {name:?} is not registered"))?
+                .availability(config),
             Self::TopDown => {
                 if grasp {
                     Ok(())
@@ -145,14 +157,15 @@ fn grasp_supported(config: &ArmConfig) -> bool {
 }
 
 /// Parse an explicit `strategy` field on a grasp request (`None` when absent or `null`).
-pub fn parse_explicit_strategy(body: &Value) -> Result<Option<Strategy>, MotionError> {
+pub fn parse_explicit_strategy(body: &Value) -> Result<Option<Planner>, MotionError> {
     match body.get("strategy") {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(s)) if s == "legacy" => Ok(Some(Strategy::Legacy)),
-        Some(Value::String(s)) if s == "adaptive" => Ok(Some(Strategy::Adaptive)),
-        Some(_) => Err(MotionError::InvalidCommand(
-            "strategy must be \"legacy\", \"adaptive\" or null".into(),
-        )),
+        Some(Value::String(s)) if s == "legacy" => Ok(Some(Planner::TopDown)),
+        Some(Value::String(s)) if s == "adaptive" => Ok(Some(Planner::Adaptive)),
+        Some(Value::String(s)) => StrategyRegistry::global().resolve_name(s)
+            .map(|name| Some(Planner::Plugin(name)))
+            .ok_or_else(|| MotionError::InvalidCommand(format!("unknown grasp strategy {s:?}"))),
+        Some(_) => Err(MotionError::InvalidCommand("strategy must be a string or null".into())),
     }
 }
 
@@ -166,6 +179,7 @@ pub(super) fn body_requests_adaptive(body: &Value) -> bool {
 pub fn backend_capabilities(config: &ArmConfig) -> Vec<GraspBackendCapability> {
     Planner::ALL
         .into_iter()
+        .chain(StrategyRegistry::global().list().iter().map(|p| Planner::Plugin(p.name())))
         .map(|p| match p.availability(config) {
             Ok(()) => GraspBackendCapability {
                 name: p.name().to_string(),
@@ -217,6 +231,7 @@ pub fn check_availability(request: &GraspRequest, config: &ArmConfig) -> Result<
         });
     }
     let msg = match request.planner {
+        Planner::Plugin(name) => format!("strategy {name:?} {why}"),
         Planner::Adaptive => format!("strategy \"adaptive\" {why}"),
         Planner::TopDown => format!("Grasp {why}"),
     };
@@ -228,6 +243,21 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn plugin_names_round_trip_and_resolve_task_conflicts() {
+        let plugin = Planner::Plugin("ibvs_mask");
+        for name in ["ibvs", "ibvs_mask"] {
+            assert_eq!(serde_json::from_value::<Planner>(json!(name)).unwrap(), plugin);
+            let body = json!({"strategy": name});
+            assert_eq!(Planner::resolve(&body, None, None).unwrap(), ResolvedPlanner { planner: plugin, source: PlannerSource::RequestStrategy });
+            assert_eq!(Planner::resolve(&body, Some("pick"), Some(plugin)).unwrap(), ResolvedPlanner { planner: plugin, source: PlannerSource::Task });
+        }
+        assert_eq!(serde_json::to_value(plugin).unwrap(), json!("ibvs_mask"));
+        let err = Planner::resolve(&json!({"strategy":"legacy"}), Some("pick"), Some(plugin)).unwrap_err();
+        assert!(matches!(err, MotionError::InvalidCommand(ref m) if m.contains("legacy") && m.contains("ibvs_mask")));
+        assert!(Planner::Plugin("missing").availability(&ArmConfig::rebot_dm()).unwrap_err().contains("not registered"));
+    }
 
     #[test]
     fn resolve_precedence_and_conflicts() {

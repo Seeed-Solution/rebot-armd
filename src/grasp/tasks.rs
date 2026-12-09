@@ -20,7 +20,7 @@ pub struct GraspTask {
     /// Models the provider loads for the task (`POST /api/models` before the grasp begins).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<TaskModels>,
-    /// Grasp planner backend (`top_down` default, or `adaptive`).
+    /// Grasp planner backend (defaults to `top_down`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planner: Option<Planner>,
     /// Free text, at most 200 bytes.
@@ -71,9 +71,9 @@ pub(super) fn check_static_task_requirements(request: &GraspRequest) -> Result<(
     details.insert("task_reason".into(), serde_json::json!(why));
     if adaptive {
         details.insert("adaptive_planner".into(), serde_json::json!(true));
-        if request.planner_source == super::PlannerSource::Task {
-            details.insert("planner".into(), serde_json::json!(Planner::Adaptive.name()));
-        }
+    }
+    if request.planner_source == super::PlannerSource::Task && request.planner != Planner::TopDown {
+        details.insert("planner".into(), serde_json::json!(request.planner.name()));
     }
     let br = crate::grasp_select::BestRefusal {
         candidate_id: None,
@@ -458,9 +458,9 @@ pub(super) async fn run_preflight(
     selected_chord: bool,
     preflight_mode: PreflightMode,
 ) -> Result<PreflightOutcome, ArmError> {
-    let is_adaptive = selected_chord || spec.planner == Planner::Adaptive;
+    let require_online = selected_chord || spec.planner != Planner::TopDown;
     if let Some(task) = spec.task.as_deref().filter(|_| !spec.requires.is_empty() || spec.models.is_some()) {
-        return preflight_task_reqs(source, task, spec, is_adaptive, preflight_mode).await;
+        return preflight_task_reqs(source, task, spec, require_online, preflight_mode).await;
     }
     if selected_chord {
         return preflight_chord(source, spec, preflight_mode).await;
@@ -481,7 +481,7 @@ async fn preflight_task_reqs(
     source: &dyn DetectionSource,
     task: &str,
     spec: &PreflightSpec,
-    is_adaptive: bool,
+    require_online: bool,
     preflight_mode: PreflightMode,
 ) -> Result<PreflightOutcome, ArmError> {
     let _serial = if preflight_mode == PreflightMode::Live {
@@ -496,7 +496,7 @@ async fn preflight_task_reqs(
     };
     let m = match source.mode_info().await {
         Ok(m) => m,
-        Err(e) if is_adaptive || preflight_mode == PreflightMode::DryRun => {
+        Err(e) if require_online || preflight_mode == PreflightMode::DryRun => {
             let msg = format!("vision provider unreachable: {e}");
             return Ok(PreflightOutcome {
                 mode: Some(Err(e)),
@@ -609,7 +609,7 @@ async fn preflight_task_reqs(
             phase: "task",
             message: why,
         }),
-        Err(e) if is_adaptive => Some(PreflightRefusal {
+        Err(e) if require_online => Some(PreflightRefusal {
             status: 503,
             code: "DETECTION_UNAVAILABLE",
             phase: "vision_preflight",

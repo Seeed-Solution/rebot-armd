@@ -25,6 +25,7 @@ const html = readCockpitHtmlBuffer();
 const LIMITS = [[-3.14159, 3.14159, 2], [-2.0944, 2.0944, 2], [-2.61799, 2.61799, 2], [-3.14159, 3.14159, 3], [-2.0944, 2.0944, 3], [-6.28318, 6.28318, 4], [-5, 5, 3]]
   .map(([a, b, v]) => ({ min_position: a, max_position: b, max_velocity: v }));
 const SETUP = { table_z_m: 0.012, approach_height_m: 0.15, grasp_height_m: 0.015, lift_height_m: 0.12, grip_pixel_norm: [0.52, 0.64], camera_tilt_deg: -36.995338439941406,
+  ibvs_forward_offset_m: 0.005, ibvs_lateral_offset_m: 0, ibvs_roll_offset_m: 0.010, ibvs_roll_offset_dir: 'ccw_inner',
   image_size_px: [640, 360], fx_px: 600, fy_px: 600, centre_tol_px: 10 };
 const VCALLS = []; // /api/v1/vision/* requests: [method, path, body]
 const json = (res, o) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(o)); };
@@ -272,8 +273,14 @@ for (const ui of ['simple', 'expert']) for (const lang of ['zh', 'en']) for (con
   const w1 = (await sent(page, '/api/v1/grasp/setup')).at(-1);
   check(`${tag} use TCP height`, w1 && w1.body.table_z_from_tcp === true && (await page.evaluate(() => document.getElementById('gset-table').textContent)) === '21 mm', JSON.stringify(w1 && w1.body));
   await page.fill('#gset-approach', '170'); await page.fill('#gset-grasp', '20');
+  check(`${tag} IBVS offset defaults`, await page.inputValue('#gset-ibvs-fwd') === '5' && await page.inputValue('#gset-ibvs-lat') === '0'
+    && await page.inputValue('#gset-ibvs-roll-mm') === '10' && await page.inputValue('#gset-ibvs-roll-dir') === 'ccw_inner');
+  await page.fill('#gset-ibvs-fwd', '-12'); await page.fill('#gset-ibvs-lat', '7');
+  await page.fill('#gset-ibvs-roll-mm', '-20'); await page.selectOption('#gset-ibvs-roll-dir', 'cw_inner');
   await page.click('#gset-save'); await page.waitForTimeout(150);
   const w2 = (await sent(page, '/api/v1/grasp/setup')).at(-1);
+  check(`${tag} save IBVS offsets`, w2 && w2.body.ibvs_forward_offset_m === -0.012 && w2.body.ibvs_lateral_offset_m === 0.007
+    && w2.body.ibvs_roll_offset_m === -0.020 && w2.body.ibvs_roll_offset_dir === 'cw_inner', JSON.stringify(w2 && w2.body));
   // the rounded tilt display is not written back unless the user edits the field
   check(`${tag} save heights`, w2 && Math.abs(w2.body.approach_height_m - 0.17) < 1e-9 && Math.abs(w2.body.grasp_height_m - 0.02) < 1e-9 && !('camera_tilt_deg' in w2.body)
     && await page.evaluate(() => window.__setup.camera_tilt_deg) === -36.995338439941406, JSON.stringify(w2 && w2.body));

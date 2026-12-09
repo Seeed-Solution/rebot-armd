@@ -129,6 +129,55 @@ static double angle_err(double a, double b) {
     return std::abs(diff - 90.0);
 }
 
+static void test_min_area_obb() {
+    // Unordered corners, an interior point, a collinear edge point and a duplicate.
+    const double xs[] = {8, 0, 4, 0, 8, 3, 8};
+    const double ys[] = {3, 0, 0, 3, 0, 1, 3};
+    const auto axis = mask_min_area_obb(xs, ys, 7);
+    CHECK(axis.ok && axis.angle_deg == 0 && axis.width_px == 4 && axis.length_px == 9 && axis.area_px2 == 24);
+    CHECK(!mask_min_area_obb(xs, xs, 7).ok);
+    CHECK(!mask_min_area_obb(xs, ys, 2).ok);
+    CHECK(!mask_min_area_obb(nullptr, ys, 7).ok);
+
+    // All three edge-aligned rectangles of an equilateral triangle have the same area.
+    // With one edge at 10 degrees, the 70-degree major axis gives the smallest grasp rotation.
+    const double tilt = 10 * std::acos(-1.0) / 180.0;
+    const double tx[] = {0, 4 * std::cos(tilt), 4 * std::cos(tilt + std::acos(-1.0) / 3)};
+    const double ty[] = {0, 4 * std::sin(tilt), 4 * std::sin(tilt + std::acos(-1.0) / 3)};
+    const auto triangle = mask_min_area_obb(tx, ty, 3);
+    CHECK(triangle.ok && angle_err(triangle.angle_deg, 70) < 1e-8);
+
+    // A rectangle rotated in frame pixels, sampled on anisotropic, reflected axes.
+    const double theta = -27.0 * std::acos(-1.0) / 180.0;
+    const double c = std::cos(theta), s = std::sin(theta);
+    double rx[4], ry[4];
+    for (int i = 0; i < 4; ++i) {
+        const double a = (i & 1) ? 42 : 0, b = (i & 2) ? 11 : 0;
+        rx[i] = (100 + a * c - b * s) / 2;
+        ry[i] = (200 + a * s + b * c) / -3;
+    }
+    const auto rotated = mask_min_area_obb(rx, ry, 4, 2, -3);
+    CHECK(rotated.ok && angle_err(rotated.angle_deg, -27) < 1e-8);
+    CHECK(std::abs(rotated.area_px2 - 42 * 11) < 1e-8);
+    CHECK(std::abs(rotated.length_px - (42 + 2 * std::abs(c) + 3 * std::abs(s))) < 1e-8);
+    CHECK(std::abs(rotated.width_px - (11 + 2 * std::abs(s) + 3 * std::abs(c))) < 1e-8);
+
+    // Raster diamond with nonzero stride padding. Its PCA axis is undefined.
+    const int side = 41, stride = side + 3;
+    std::vector<uint8_t> diamond(side * stride, 1);
+    for (int y = 0; y < side; ++y)
+        for (int x = 0; x < side; ++x)
+            diamond[y * stride + x] = std::abs(x - 20) + std::abs(y - 20) <= 20;
+    const MaskView mask{diamond.data(), side, side, stride, 1, 1};
+    const auto square = mask_min_area_obb(mask);
+    CHECK(square.ok && std::abs(std::abs(square.angle_deg) - 45) < 2);
+    CHECK(std::abs(square.width_px - 21 * std::sqrt(2.0)) < 1e-8);
+    CHECK(std::abs(square.length_px - square.width_px) < 1e-8);
+    CHECK(mask_moments(mask).conf == 0);
+    const auto cs = mask_cross_section(mask);
+    CHECK(cs.ok && angle_err(cs.angle_deg, square.angle_deg) < 2);
+}
+
 static void test_all_cases_execute_and_produce_valid_outputs(const std::map<std::string, TestCase>& cases) {
     for (const auto& kv : cases) {
         const auto& c = kv.second;
@@ -551,6 +600,7 @@ static void test_cross_section_raster_golden() {
 
 int main() {
     std::printf("Running mask_geom tests...\n");
+    test_min_area_obb();
     test_cross_section_raster_golden();
     test_contour_trace();
     test_contour_logits();

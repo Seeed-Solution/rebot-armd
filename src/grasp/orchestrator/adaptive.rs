@@ -950,6 +950,7 @@ impl Orchestrator {
                 route.pre_open_command,
                 route.pre_open_fraction,
                 false,
+                None,
                 rev,
             )
             .await?;
@@ -1213,7 +1214,7 @@ impl Orchestrator {
         // ---- Stage 3: Close -> Separation -> Lift -> Post-lift holding confirmation ----
         let closed = self
             .ctx
-            .run_gripper_fenced("close", 0.70, GripperCommand::Close, None, true, rev)
+            .run_gripper_fenced("close", 0.70, GripperCommand::Close, None, true, self.close_torque_nm, rev)
             .await?;
         if let Some(w) = self.held_width_m().await {
             self.emit_diag(crate::rt_core::action_diag::ActionDiagKind::HeldWidth { held_width_m: w });

@@ -71,10 +71,14 @@ impl ArmConfig {
             || self.max_jerk.is_some_and(|j| !j.is_finite() || j <= 0.0) {
             return Err("Invalid control, temperature, following-error or jerk configuration".into());
         }
+        let age_ms = self.resolved_tx_frame_max_age_ms();
+        if !(45..=500).contains(&age_ms) {
+            return Err(format!("tx_frame_max_age_ms ({age_ms} ms) must be in 45..=500 ms"));
+        }
         {
             let period_ms = (1000 / u64::from(self.control_frequency_hz.max(1))).max(1);
             let half_period_ms = period_ms / 2;
-            let max_ms = half_period_ms.min(45);
+            let max_ms = half_period_ms.min(age_ms);
             if max_ms == 0 {
                 return Err(format!(
                     "control_frequency_hz ({}) has period {period_ms} ms; half control period is < 1 ms for tx_budget_ms",
@@ -84,7 +88,7 @@ impl ArmConfig {
             let ms = self.resolved_tx_budget_ms();
             if ms == 0 || ms > max_ms {
                 return Err(format!(
-                    "effective tx_budget_ms ({ms} ms) must be in 1..={max_ms} (tx_budget_ms <= period/2 = {half_period_ms} ms at {} Hz, frame max age 45 ms)",
+                    "effective tx_budget_ms ({ms} ms) must be in 1..={max_ms} (tx_budget_ms <= period/2 = {half_period_ms} ms at {} Hz, frame max age {age_ms} ms)",
                     self.control_frequency_hz
                 ));
             }
@@ -94,7 +98,7 @@ impl ArmConfig {
             if let Some(ticks) = self.tx_stall_ticks {
                 if ticks < min_stall_ticks {
                     return Err(format!(
-                        "tx_stall_ticks ({ticks}) must be >= {min_stall_ticks} (ceil(45 ms / period) + 1 at {} Hz)",
+                        "tx_stall_ticks ({ticks}) must be >= {min_stall_ticks} (ceil({age_ms} ms / period) + 1 at {} Hz)",
                         self.control_frequency_hz
                     ));
                 }

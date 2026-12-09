@@ -61,6 +61,7 @@
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 21s-7-6.2-7-11.5A7 7 0 0 1 19 9.5C19 14.8 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.5"/></svg>
       <span class="hd-lbl-s" data-i18n="pose.title">点位</span>
     </button>
+    <button class="hd-btn" id="btn-tidy" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="tidy-drawer" data-i18n="tidy.button" data-i18n-title="tidy.title" title="整理桌面" hidden>整理桌面</button>
     <button class="hd-btn" id="btn-sset" type="button" aria-label="设置" title="设置" data-i18n-aria="sset.title" data-i18n-title="sset.title" hidden>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2l2.4 2.6 3.5-.4.4 3.5L21 10l-1.7 3 1 3.4-3.3 1.3-1.3 3.3-3.4-1-3 1.7-2.3-2.7-3.5.4-.4-3.5L1 14.5l1.7-3-1-3.4L5 6.8 6.3 3.5l3.4 1z" transform="scale(.9) translate(1.3 1.3)"/><circle cx="12" cy="12" r="3.2"/></svg>
     </button>
@@ -101,7 +102,8 @@
         </div>
         <div class="hud">
           <button class="btn det-btn vis-chip only-simple" id="btn-vis" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="det-ctl" hidden>识别</button>
-          <span class="det-ctl" id="det-ctl" hidden><button class="btn det-btn" id="btn-det" type="button" aria-pressed="false" data-op="/api/v1/detection/inference" disabled>识别</button><span class="seg seg-sm vmode" id="vmode" role="group" aria-label="视觉模式" hidden><span class="vm-k" id="vm-k" aria-hidden="true" hidden>显示</span><button type="button" aria-pressed="false" data-vm="off" data-i18n="vm.off">关</button><button type="button" aria-pressed="false" data-vm="yolo" data-op="/api/v1/vision/mode" data-i18n="vm.yolo">YOLO</button><button type="button" aria-pressed="false" data-vm="aruco" data-op="/api/v1/vision/mode" data-i18n="vm.aruco">ArUco</button><button type="button" aria-pressed="false" data-vm="depth" data-op="/api/v1/vision/depth" data-i18n="depth.btn" aria-controls="depth-panel">深度（估计）</button></span><button class="btn det-btn det-trig" id="btn-trigger" type="button" data-op="/api/v1/detection/trigger" disabled>单次识别</button><span class="fps-pill" id="fps-pill" role="status" aria-live="polite">待机 -- FPS</span><button class="btn det-btn det-gset" id="btn-gset" type="button" data-op="/api/v1/grasp/setup" data-op-mode="offer" data-i18n="gset.open" hidden>抓取设置</button></span>
+          <span class="det-ctl" id="det-ctl" hidden><button class="btn det-btn" id="btn-det" type="button" aria-pressed="false" data-op="/api/v1/detection/inference" disabled>识别</button><span class="seg seg-sm vmode" id="vmode" role="group" aria-label="视觉模式" hidden><span class="vm-k" id="vm-k" aria-hidden="true" hidden>显示</span><button type="button" aria-pressed="false" data-vm="off" data-i18n="vm.off">关</button><button type="button" aria-pressed="false" data-vm="yolo" data-op="/api/v1/vision/mode" data-i18n="vm.yolo">YOLO</button><button type="button" aria-pressed="false" data-vm="aruco" data-op="/api/v1/vision/mode" data-i18n="vm.aruco">ArUco</button><button type="button" aria-pressed="false" data-vm="depth" data-op="/api/v1/vision/depth" data-i18n="depth.btn" aria-controls="depth-panel">深度（估计）</button></span><button class="btn det-btn det-trig" id="btn-trigger" type="button" data-op="/api/v1/detection/trigger" disabled>单次识别</button><span class="fps-pill" id="fps-pill" role="status" aria-live="polite">待机 -- FPS</span><button class="btn det-btn det-gset" id="btn-gset" type="button" data-op="/api/v1/grasp/setup" data-op-mode="offer" data-i18n="gset.open" hidden>抓取设置</button>
+          </span>
           <div class="s-vis only-simple" id="s-vis" role="dialog" data-i18n-aria="sv.title" aria-label="识别" hidden>
             <div class="sv-head"><b data-i18n="sv.title">识别</b><span class="sv-meta mono" id="sv-meta"></span><button class="svt" id="sv-on" type="button" role="switch" aria-checked="false" data-i18n-aria="sv.on.aria" aria-label="识别开关"><i></i></button><button class="sv-x" id="sv-x" type="button" data-i18n-aria="op.close" aria-label="关闭">×</button></div>
             <div class="sv-note warn" id="sv-model-warn" role="status" hidden></div>
@@ -135,7 +137,10 @@
           <div class="v3-legend"><span class="k-meas"><i></i><b data-i18n="v3.leg.meas">实测</b></span><span class="k-cmd"><i></i><b data-i18n="v3.leg.cmd">指令</b></span><span class="k-ws"><i></i><b data-i18n="v3.leg.ws">工作空间</b></span><span class="k-ko"><i></i><b data-i18n="v3.leg.ko">禁入区</b></span><span class="k-pose"><i></i><b data-i18n="v3.leg.pose">已存点位</b></span></div>
         </div>
         <div class="grasp-bar" id="grasp-bar" role="group" data-i18n-aria="grasp.aria" aria-label="点框抓取" hidden>
-          <div class="grasp-info" id="grasp-info"><b id="grasp-label">--</b><span class="mono" id="grasp-score">--</span><span class="oc-src" id="grasp-src"></span><button class="oc-x" id="grasp-x" type="button" data-i18n-aria="oc.x" aria-label="取消选择">×</button></div>
+          <div class="grasp-heading">
+            <div class="grasp-info" id="grasp-info"><b id="grasp-label">--</b><span class="mono" id="grasp-score">--</span><span class="oc-src" id="grasp-src"></span><button class="oc-x" id="grasp-x" type="button" data-i18n-aria="oc.x" aria-label="取消选择">×</button></div>
+            <label class="grasp-place-row" id="grasp-place-row" hidden><input id="grasp-auto-place" type="checkbox"><span data-i18n="grasp.autoPlace">抓起后放到放置点</span><b class="mono" id="grasp-place-target"></b></label>
+          </div>
           <div class="grasp-prog" id="grasp-prog" hidden><span id="grasp-phase">--</span><div class="calib-bar"><i id="grasp-fill"></i></div></div>
           <div class="grasp-acts">
             <button class="btn btn-primary" id="grasp-go" type="button" data-i18n="grasp.go">抓取</button>
@@ -156,6 +161,10 @@
         </div>
         <div class="depth-read" id="depth-read" hidden></div>
         <div class="grasp-pick" id="grasp-pick" role="status" hidden><span data-i18n="gset.grip.tap">点击画面中夹爪之间物体的中心</span><button class="btn" id="grasp-pick-x" type="button" data-i18n="grasp.cancel">取消</button></div>
+        <div id="tidy-bar" hidden>
+          <span id="tidy-bar-status" role="status"></span>
+          <button class="btn" id="tidy-bar-stop" type="button" data-i18n="stop">停止</button>
+        </div>
         <div class="banner" data-i18n="banner.lock">遥测断开 · 控制已锁定</div>
       </div>
       <!-- expert: video card wrapper (attached perception toolbar + clean video + transient model popover) -->
@@ -872,6 +881,100 @@
     <div class="calib-live tch-status" id="teach-status" role="status" aria-live="polite">--</div>
   </aside>
 </div>
+<div class="calib-mask" id="tidy-drawer" hidden>
+  <aside class="calib-drawer" role="dialog" aria-modal="true" aria-labelledby="tidy-title">
+    <div class="calib-head">
+      <h3 id="tidy-title" data-i18n="tidy.title">整理桌面</h3>
+      <button class="btn calib-x" id="tidy-close" type="button" data-i18n-aria="calib.close" aria-label="关闭">×</button>
+    </div>
+    <div class="gset-row">
+      <label class="field"><span data-i18n="tidy.observe">观察位</span><select id="tidy-inspect-select" aria-describedby="tidy-inspect-info"><option value="" data-i18n="tidy.defaultInspect">默认观察位（inspect）</option></select></label>
+      <small id="tidy-inspect-info" role="status"></small>
+      <div class="tidy-btn-row">
+        <button class="btn" id="tidy-inspect-record" type="button" data-op="/api/v1/poses/save" data-i18n="tidy.recordInspect">记录当前观察位</button>
+        <button class="btn" id="tidy-inspect-test" type="button" data-op="/api/v1/action/move_to_pose" data-op-mode="move" data-i18n="tidy.testInspect">测试观察位</button>
+      </div>
+    </div>
+    <div class="gset-row">
+      <label class="field"><span data-i18n="tidy.drop">放置点</span><select id="tidy-drop-select" aria-describedby="tidy-drop-info"></select></label>
+      <small id="tidy-drop-info" role="status"></small>
+      <div class="tidy-btn-row">
+        <button class="btn" id="tidy-drop-record" type="button" data-op="/api/v1/poses/save" data-i18n="tidy.record">记录当前放置点</button>
+        <button class="btn" id="tidy-drop-test" type="button" data-op="/api/v1/action/move_to_pose" data-op-mode="move" data-i18n="tidy.test">测试放置点</button>
+      </div>
+      <details class="tidy-rules">
+        <summary data-i18n="tidy.rules">分类放置规则（可选）</summary>
+        <div class="tidy-rule-form">
+          <small data-i18n="tidy.ruleHint">匹配的标签使用规则中的点位。其他标签及 FastSAM 通用掩膜使用上方的默认放置点。</small>
+          <ul id="tidy-rule-list"></ul>
+          <label class="field"><span data-i18n="tidy.ruleLabels">目标标签</span><input id="tidy-rule-labels" type="text" data-i18n-placeholder="tidy.ruleExample" placeholder="例如 cup，bottle"></label>
+          <label class="field"><span data-i18n="tidy.drop">放置点</span><select id="tidy-rule-pose"></select></label>
+          <button class="btn" id="tidy-rule-add" type="button" data-i18n="tidy.ruleAdd">添加规则</button>
+        </div>
+      </details>
+      <small id="tidy-rule-error" role="status" class="bad" hidden></small>
+    </div>
+    <div class="gset-row">
+      <div class="gset-k"><span data-i18n="tidy.tableZ">桌面高度（Z 轴零点）</span><b class="mono" id="tidy-table-z">--</b></div>
+      <div class="gset-k"><span data-i18n="tidy.liveTcpZ">当前末端 Z</span><b class="mono" id="tidy-live-tcp-z">--</b></div>
+      <div class="tidy-btn-row">
+        <button class="btn" id="tidy-table-tcp" type="button" data-op="/api/v1/grasp/setup" data-i18n="tidy.tableTcp">记录桌面 Z（垂直）</button>
+        <button class="btn" id="tidy-table-any" type="button" data-op="/api/v1/grasp/setup" data-i18n="tidy.tableAny">记录桌面 Z（任意角度）</button>
+        <button class="btn" id="tidy-open-gset" type="button" data-op="/api/v1/grasp/setup" data-op-mode="offer" data-i18n="tidy.openGset">抓取设置…</button>
+      </div>
+    </div>
+    <div class="gset-row">
+      <label class="tidy-toggle"><input id="tidy-auto-grasp" type="checkbox" checked><span data-i18n="tidy.autoGrasp">检测到目标后自动抓取（关闭则仅停下提示）</span></label>
+      <label class="tidy-toggle"><input id="tidy-auto-place" type="checkbox" checked><span data-i18n="tidy.autoPlace">手动抓取后自动放到放置点</span></label>
+      <label class="tidy-toggle"><input id="tidy-return-observe" type="checkbox"><span data-i18n="tidy.returnObserve">放置后自动回观察位</span></label>
+      <div class="gset-k"><span data-i18n="tidy.liveJ4">当前手腕俯仰 J4</span><b class="mono" id="tidy-live-j4">--</b></div>
+      <div class="field tidy-limit-row">
+        <label for="tidy-up-limit" data-i18n="tidy.upLimit">抬头最高限位（°）</label>
+        <input id="tidy-up-limit" type="number" min="-180" max="180" step="1" value="32" aria-describedby="tidy-limit-hint">
+        <button class="btn" id="tidy-up-cap" type="button" data-i18n="tidy.capture">设为当前</button>
+      </div>
+      <div class="field tidy-limit-row">
+        <label for="tidy-down-limit" data-i18n="tidy.downLimit">低头最低限位（°）</label>
+        <input id="tidy-down-limit" type="number" min="-180" max="180" step="1" value="87" aria-describedby="tidy-limit-hint">
+        <button class="btn" id="tidy-down-cap" type="button" data-i18n="tidy.capture">设为当前</button>
+      </div>
+      <small id="tidy-limit-hint" role="status"></small>
+      <div class="gset-grid tidy-grid">
+        <label class="field"><span data-i18n="tidy.sweepSec">单程扫描时间（秒）</span><input id="tidy-sweep-sec" type="number" min="1.5" max="30" step="0.5" value="5"></label>
+        <label class="field"><span data-i18n="tidy.moveSpeed">移动速度（%）</span><input id="tidy-move-speed" type="number" min="20" max="100" step="5" value="50"></label>
+        <label class="field"><span data-i18n="tidy.gripTorque">夹取力矩（N·m）</span><input id="tidy-grip-torque" type="number" min="0.15" max="1" step="0.05" value="1" aria-describedby="tidy-torque-hint"></label>
+      </div>
+      <small id="tidy-torque-hint" role="status"></small>
+    </div>
+    <div class="gset-row">
+      <label class="tidy-toggle"><input id="tidy-bg-on" type="checkbox"><span data-i18n="tidy.bgOn">屏蔽已学习的空桌背景</span></label>
+      <small id="tidy-bg-info" role="status"></small>
+      <div class="tidy-btn-row">
+        <button class="btn" id="tidy-bg-learn" type="button" data-op="/api/v1/action/move_to_pose" data-op-mode="move" data-i18n="tidy.bgLearn">学习空桌背景</button>
+        <button class="btn" id="tidy-bg-clear" type="button" data-i18n="tidy.bgClear">清除背景</button>
+      </div>
+    </div>
+    <details class="tidy-adv">
+      <summary data-i18n="tidy.advanced">高级参数</summary>
+      <div class="gset-grid tidy-grid">
+        <label class="field"><span data-i18n="tidy.zoneW">居中区宽度（%）</span><input id="tidy-zone-w" type="number" min="20" max="80" step="2" value="44"></label>
+        <label class="field"><span data-i18n="tidy.zoneH">居中区高度（%）</span><input id="tidy-zone-h" type="number" min="20" max="80" step="2" value="36"></label>
+        <label class="field"><span data-i18n="tidy.stableFrames">确认帧数</span><input id="tidy-stable-frames" type="number" min="1" max="8" step="1" value="3"></label>
+        <label class="field"><span data-i18n="tidy.minScore">最低置信度</span><input id="tidy-min-score" type="number" min="0.1" max="0.9" step="0.05" value="0.45"></label>
+        <label class="field"><span data-i18n="tidy.maxArea">最大目标面积（%）</span><input id="tidy-max-area" type="number" min="10" max="85" step="5" value="65"></label>
+        <label class="field"><span data-i18n="tidy.maxFails">最大连续重试</span><input id="tidy-max-fails" type="number" min="1" max="5" step="1" value="3"></label>
+      </div>
+      <label class="tidy-toggle"><input id="tidy-width-filter" type="checkbox" checked><span data-i18n="tidy.widthFilter">自动抓取时按夹爪开口过滤过宽目标</span></label>
+      <button class="btn" id="tidy-reset" type="button" data-i18n="tidy.reset">恢复默认参数</button>
+    </details>
+    <div class="gset-k"><span data-i18n="tidy.picked">已放置</span><b id="tidy-count">0</b></div>
+    <div class="calib-live" id="tidy-status" role="status"></div>
+    <div class="calib-actions">
+      <button class="btn btn-primary" id="tidy-start" type="button" data-op="/api/v1/action/grasp" data-op-mode="move" data-i18n="tidy.start">开始整理</button>
+      <button class="btn" id="tidy-stop" type="button" data-i18n="stop" disabled>停止</button>
+    </div>
+  </aside>
+</div>
 <div class="calib-mask" id="gset" hidden>
   <aside class="calib-drawer" role="dialog" aria-modal="true" aria-labelledby="gset-title">
     <div class="calib-head">
@@ -883,25 +986,64 @@
       <div id="gset-task-list"></div>
       <small class="gset-tasks-note" id="gset-tasks-note" hidden></small>
     </div>
-    <p class="calib-hint" data-i18n="gset.hint">选择 YOLO（或开启「识别」）后点画面里的框即可抓取。下面三项每次换桌面或相机支架后设置一次，保存在机械臂上。</p>
+    <p class="calib-hint" data-i18n="gset.hint">开启识别后，点选画面中的目标框。使用 IBVS 时也可以直接点选物体。更换桌面或相机支架后，请更新下方设置。设置保存在机械臂上。</p>
     <div class="gset-row">
       <div class="gset-k"><span data-i18n="gset.table">桌面高度</span><b class="mono" id="gset-table">--</b></div>
-      <button class="btn" id="gset-table-tcp" type="button" data-i18n="gset.table.tcp">用当前夹爪尖高度</button>
-      <small data-i18n="gset.table.hint">先把夹爪尖慢慢点动到刚好碰到桌面，再点上面的按钮。</small>
+      <small id="gset-live-z"></small>
+      <div class="field tidy-limit-row">
+        <label for="gset-table-mm" data-i18n="gset.tableMm">桌面高度微调（mm）</label>
+        <input id="gset-table-mm" type="number" inputmode="decimal" step="any" min="-500" max="500" required>
+        <button class="btn" id="gset-table-apply" type="button" data-op="/api/v1/grasp/setup" data-i18n="gset.table.apply" disabled>应用</button>
+      </div>
+      <div class="calib-actions">
+        <button class="btn" id="gset-table-tcp" type="button" data-i18n="gset.table.tcp">用当前夹爪尖高度</button>
+        <button class="btn" id="gset-table-any" type="button" data-i18n="gset.table.any">任意角度记录桌面</button>
+      </div>
+      <small data-i18n="gset.table.hint">缓慢点动夹爪，直到指尖刚好接触桌面。夹爪闭合且垂直朝下时可记录夹爪尖高度，倾斜时请选「任意角度记录桌面」。</small>
     </div>
     <div class="gset-row">
       <div class="gset-k"><span data-i18n="gset.grip">夹爪位置（画面）</span><b class="mono" id="gset-grip">--</b></div>
       <button class="btn" id="gset-grip-pick" type="button" data-i18n="gset.grip.pick">在画面上点选</button>
       <small id="gset-grip-hint">夹爪朝下停在接近高度，张开，把物体放在桌面上两指正中间，然后点画面上物体的中心。</small>
     </div>
+    <div class="gset-row">
+      <div class="gset-k"><span id="gset-max-width-label" data-i18n="gset.maxw">夹爪最大开口（mm）</span><b class="mono" id="gset-max-width">--</b></div>
+      <div class="sv-chips" id="gset-width-presets" role="group" aria-labelledby="gset-max-width-label">
+        <button class="btn ck" type="button" data-width-mm="35" aria-pressed="false">35</button>
+        <button class="btn ck" type="button" data-width-mm="50" aria-pressed="false">50</button>
+        <button class="btn ck" type="button" data-width-mm="65" aria-pressed="false">65</button>
+        <button class="btn ck" type="button" data-width-mm="75" aria-pressed="false">75</button>
+        <button class="btn ck" type="button" data-width-mm="0" aria-pressed="false" data-i18n="gset.maxw.auto">自动</button>
+      </div>
+      <small data-i18n="gset.maxw.hint">点选宽度即可保存。选「自动」可清除自定义开口上限。</small>
+    </div>
     <div class="gset-grid">
       <label class="field"><span data-i18n="gset.approach">接近高度 mm</span><input type="number" id="gset-approach" inputmode="decimal" step="5" min="30" max="400"></label>
       <label class="field"><span data-i18n="gset.grasp">抓取高度 mm</span><input type="number" id="gset-grasp" inputmode="decimal" step="1" min="5" max="200"></label>
       <label class="field"><span data-i18n="gset.tilt">相机俯角 °</span><input type="number" id="gset-tilt" inputmode="decimal" step="any" min="-60" max="60"></label>
     </div>
+    <section class="gset-row" aria-labelledby="gset-ibvs-title">
+      <div class="gset-k" id="gset-ibvs-title" data-i18n="gset.ibvs.title">IBVS 下降前偏移</div>
+      <div class="gset-grid">
+        <label class="field"><span data-i18n="gset.ibvs.fwd">前向偏移 mm</span><input type="number" id="gset-ibvs-fwd" step="1" min="-50" max="50" required></label>
+        <label class="field"><span data-i18n="gset.ibvs.lat">左右偏移 mm</span><input type="number" id="gset-ibvs-lat" step="1" min="-50" max="50" required></label>
+        <label class="field"><span data-i18n="gset.ibvs.roll">旋转偏移幅度 mm</span><input type="number" id="gset-ibvs-roll-mm" step="1" min="-50" max="50" required></label>
+      </div>
+      <label class="field"><span data-i18n="gset.ibvs.dir">旋转偏移方向</span>
+        <select id="gset-ibvs-roll-dir" required>
+          <option value="ccw_inner" data-i18n="gset.ibvs.ccw_inner">逆时针向内侧夹指</option>
+          <option value="cw_inner" data-i18n="gset.ibvs.cw_inner">顺时针向内侧夹指</option>
+          <option value="both_inner" data-i18n="gset.ibvs.both_inner">双向旋转均向内侧夹指</option>
+          <option value="ccw_left" data-i18n="gset.ibvs.ccw_left">逆时针向左</option>
+          <option value="ccw_right" data-i18n="gset.ibvs.ccw_right">逆时针向右</option>
+          <option value="off" data-i18n="gset.ibvs.off">关闭旋转偏移</option>
+        </select>
+      </label>
+      <small data-i18n="gset.ibvs.hint">下降前对齐时生效。以机械臂朝向为准，前向正值向前，左右正值向左。旋转偏移在 90° 时达到设定幅度。三项偏移取负值时方向反转。</small>
+    </section>
     <div class="calib-live mono" id="gset-status">--</div>
     <div class="calib-actions">
-      <button class="btn btn-primary" id="gset-save" type="button" data-op="/api/v1/grasp/setup" data-i18n="gset.save">保存高度</button>
+      <button class="btn btn-primary" id="gset-save" type="button" data-op="/api/v1/grasp/setup" data-i18n="gset.save">保存设置</button>
       <button class="btn" id="gset-reload" type="button" data-i18n="gset.reload">重新读取</button>
     </div>
   </aside>
@@ -1208,6 +1350,7 @@
 <!-- @include cockpit/panels/diagnostics/collision.js -->
 <!-- @include cockpit/panels/calibration/tools.js -->
 <!-- @include cockpit/panels/teaching/teach.js -->
+<!-- @include cockpit/panels/vision/tidy.js -->
 <!-- @include cockpit/panels/diagnostics/ext_monitor.js -->
 <!-- @include cockpit/panels/view3d/view3d.js -->
 <!-- @include cockpit/shared/render.js -->

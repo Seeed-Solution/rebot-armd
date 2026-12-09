@@ -69,6 +69,11 @@ ClassNames resolve_class_names(const std::vector<std::string>& catalogue_classes
         }
         return c;
     }
+    if (kind == "segment" && num_classes == 1) {
+        c.names = {"object"};
+        c.source = "single_class";
+        return c;
+    }
     c.coco = (kind == "detect" || kind == "segment") && num_classes == 80;
     c.source = c.coco ? "coco" : "class_<id>";
     return c;

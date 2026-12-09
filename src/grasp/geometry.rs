@@ -267,21 +267,20 @@ mod tests {
 
     #[test]
     fn acquisition_height_keeps_the_pitched_envelope_clear() {
-        // rot 90, tilt -38: pitch about end_link z, the axis along which the kit check points
-        // are 92.5 mm out
-        let setup = GraspSetup { camera_tilt_deg: -38.0, table_z_m: 0.10, approach_height_m: 0.035, ..Default::default() };
+        // At this pitch a fingertip sits about 28 mm below the TCP.
+        let setup = GraspSetup { camera_tilt_deg: -38.0, table_z_m: 0.10, grasp_height_m: 0.005, approach_height_m: 0.025, ..Default::default() };
         let mount = CameraMount { rot_deg: 90.0, tilt_deg: -38.0, offset_m: Some([-0.0731, 0.0005, 0.066]), ..Default::default() };
         let cam = CamModel::assumed(&crate::chain::ArmModel::REBOT_DEV_ARM, &setup, &mount);
         let pts = envelope(crate::model::ArmConfig::rebot_dm().workspace.as_ref(), &mount, &cam.rec);
-        assert_eq!(pts.len(), 18, "TCP, 8 check points, lens centre, 8 body corners");
+        assert_eq!(pts.len(), 22, "TCP, 12 check points, lens centre, 8 body corners");
         let target = [0.28, 0.0, setup.table_z_m + setup.grasp_height_m];
         let low = camera_down_pose(&inspect_r(), &target, &setup, &cam, &[]);
-        assert!((low.p[2] - 0.135).abs() < 1e-12, "TCP only: approach height");
+        assert!((low.p[2] - 0.125).abs() < 1e-12, "TCP only: approach height");
         let bound = setup.table_z_m + TABLE_CLEARANCE_M;
         let min_z = |pose: &Pose| pts.iter().map(|p| pose.transform_point(p)[2]).fold(f64::INFINITY, f64::min);
-        assert!(min_z(&low) < setup.table_z_m - 0.02, "unraised: {:.4}", min_z(&low));
+        assert!(min_z(&low) < setup.table_z_m, "unraised: {:.4}", min_z(&low));
         let pose = camera_down_pose(&inspect_r(), &target, &setup, &cam, &pts);
-        assert!(pose.p[2] > low.p[2] + 0.02 && (min_z(&pose) - bound).abs() < 1e-3, "raised to the bound: {:.4}", min_z(&pose));
+        assert!(pose.p[2] > low.p[2] + TABLE_CLEARANCE_M && (min_z(&pose) - bound).abs() < 1e-3, "raised to the bound: {:.4}", min_z(&pose));
         let tool = approach_pose(&pose.r, &target, &setup);
         assert!(path_samples(&pose, &tool).iter().all(|(_, p)| min_z(p) >= bound - 1e-3), "transition clear");
         assert!(table_violation(&pose, &tool, &pts, setup.table_z_m).is_none());
