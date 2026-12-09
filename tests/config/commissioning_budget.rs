@@ -55,23 +55,6 @@ fn b601_limits() -> Vec<DamiaoLimits> {
         .collect()
 }
 
-fn spin_for(dur: Duration) {
-    if dur.is_zero() {
-        return;
-    }
-    let start = Instant::now();
-    // Sleep the bulk minus a 300 us spin tail so parallel test runs don't saturate host cores
-    // while keeping sub-50 us timing accuracy for SG2002 0.4–1.5 ms I/O intervals.
-    if let Some(sleep_part) = dur.checked_sub(Duration::from_micros(300)) {
-        if !sleep_part.is_zero() {
-            std::thread::sleep(sleep_part);
-        }
-    }
-    while start.elapsed() < dur {
-        std::hint::spin_loop();
-    }
-}
-
 fn median_u64(samples: &[u64]) -> u64 {
     if samples.is_empty() {
         return 0;
@@ -154,14 +137,13 @@ struct Sg2002WallBusState {
     reg_tx_by_release: Vec<usize>,
     /// Optional hook invoked on the first commissioning TX frame (used to verify ordering after publish).
     on_first_comm_tx: Option<Box<dyn FnMut() + Send>>,
-    /// Optional deterministic virtual clock; when present, SG2002 RX/TX durations advance `clock`
-    /// instead of burning wall time via `spin_for`.
-    clock: Option<MockClock>,
+    /// Deterministic virtual clock; SG2002 RX/TX durations advance `clock` instead of burning wall time.
+    clock: MockClock,
 }
 
 impl Sg2002WallBusState {
     fn now(&self) -> Instant {
-        self.clock.as_ref().map_or_else(Instant::now, MockClock::now)
+        self.clock.now()
     }
 
     fn drain_matured(&mut self, now: Instant) {
@@ -198,20 +180,7 @@ impl Sg2002WallBusState {
 struct Sg2002WallBus(Arc<Mutex<Sg2002WallBusState>>);
 
 impl Sg2002WallBus {
-    fn new(seed: u64, reply_min_us: u64, reply_max_us: u64) -> Self {
-        Self::new_inner(seed, reply_min_us, reply_max_us, None)
-    }
-
     fn with_clock(seed: u64, reply_min_us: u64, reply_max_us: u64, clock: MockClock) -> Self {
-        Self::new_inner(seed, reply_min_us, reply_max_us, Some(clock))
-    }
-
-    fn new_inner(
-        seed: u64,
-        reply_min_us: u64,
-        reply_max_us: u64,
-        clock: Option<MockClock>,
-    ) -> Self {
         let cfg = ArmConfig::rebot_dm();
         let rest_pos = cfg.resting_positions();
         let limits = b601_limits();
@@ -269,12 +238,7 @@ impl Sg2002WallBus {
 
 impl CanTransport for Sg2002WallBus {
     fn clock(&self) -> Option<Arc<dyn DriverClock>> {
-        self.0
-            .lock()
-            .unwrap()
-            .clock
-            .as_ref()
-            .map(|c| Arc::new(c.clone()) as Arc<dyn DriverClock>)
+        Some(Arc::new(self.0.lock().unwrap().clock.clone()))
     }
 
     fn supports_bounded_flush(&self) -> bool {
@@ -288,7 +252,7 @@ impl CanTransport for Sg2002WallBus {
     }
 
     fn transmit(&mut self, frame: &CanFrame) -> Result<(), TransportError> {
-        let (tx_dur, mock_clock) = {
+        let (tx_dur, clock) = {
             let mut s = self.0.lock().unwrap();
             let dur = if s.timing_active {
                 let (lo, hi) = (s.tx_min_us, s.tx_max_us);
@@ -298,16 +262,10 @@ impl CanTransport for Sg2002WallBus {
             };
             (dur, s.clock.clone())
         };
-        let tx_elapsed_us = if let Some(clock) = &mock_clock {
-            if !tx_dur.is_zero() {
-                clock.advance(tx_dur);
-            }
-            tx_dur.as_micros() as u64
-        } else {
-            let tx_start = Instant::now();
-            spin_for(tx_dur);
-            tx_start.elapsed().as_micros() as u64
-        };
+        if !tx_dur.is_zero() {
+            clock.advance(tx_dur);
+        }
+        let tx_elapsed_us = tx_dur.as_micros() as u64;
 
         let mut s = self.0.lock().unwrap();
         let now = s.now();
@@ -429,7 +387,7 @@ impl CanTransport for Sg2002WallBus {
     fn receive_with_rx_time(&mut self) -> Result<(CanFrame, Option<CanRxTime>), TransportError> {
         // Charge the SG2002 per-release RX drain latency (1.0–1.5 ms) once per control release
         // on the first RX drain call of that release.
-        let (drain_dur, mock_clock) = {
+        let (drain_dur, clock) = {
             let mut s = self.0.lock().unwrap();
             let dur = if s.timing_active && s.rx_drain_armed {
                 s.rx_drain_armed = false;
@@ -441,15 +399,12 @@ impl CanTransport for Sg2002WallBus {
             (dur, s.clock.clone())
         };
         if let Some(dur) = drain_dur {
-            let actual_us = if let Some(clock) = &mock_clock {
-                clock.advance(dur);
-                dur.as_micros() as u64
-            } else {
-                let drain_start = Instant::now();
-                spin_for(dur);
-                drain_start.elapsed().as_micros() as u64
-            };
-            self.0.lock().unwrap().rx_drain_samples_us.push(actual_us);
+            clock.advance(dur);
+            self.0
+                .lock()
+                .unwrap()
+                .rx_drain_samples_us
+                .push(dur.as_micros() as u64);
         }
 
         let mut s = self.0.lock().unwrap();
@@ -853,7 +808,7 @@ async fn sg2002_positive_control_old_1ms_tick_start_cap_starves() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sg2002_legacy_tick_output_precedes_commissioning_and_release_cutoff_is_enforced() {
-    let bus = Sg2002WallBus::new(0x5602_0003, 0, 0);
+    let bus = Sg2002WallBus::with_clock(0x5602_0003, 0, 0, MockClock::new());
     let dm = build_sg2002_driver(bus.clone());
     let cfg = ArmConfig {
         lease_timeout_ms: 15_000,
