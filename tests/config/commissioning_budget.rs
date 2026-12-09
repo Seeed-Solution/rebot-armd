@@ -564,7 +564,7 @@ async fn sg2002_legacy_mit_timeout_dry_run_and_write_meet_latency_and_guard_boun
     let calib_path = dir.path().join("calibration.json");
     let setup_path = dir.path().join("grasp_setup.json");
 
-    let bus = Sg2002WallBus::new(0x5602_0001, 500, 1_500);
+    let bus = Sg2002WallBus::with_clock(0x5602_0001, 500, 1_500, MockClock::new());
     let dm = build_sg2002_driver(bus.clone());
 
     let cfg = ArmConfig {
