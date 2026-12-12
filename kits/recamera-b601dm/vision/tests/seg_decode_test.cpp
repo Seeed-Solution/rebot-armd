@@ -2,6 +2,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -145,6 +146,30 @@ static void test_edge_cases() {
     for (int i = 0; i < 4; ++i) CHECK(out[i] == 0);
 }
 
+static void test_nonfinite_crop() {
+    const float max = std::numeric_limits<float>::max();
+    // A single invalid logit must invalidate the entire mask, including valid foreground pixels.
+    for (int x : {0, -1}) {
+        auto reject = [x](float a, float b, float c) {
+            const float proto[] = {1, a, 1, 1, b, 1};
+            const float coef[] = {c, 1};
+            uint8_t out[] = {1, 1, 1};
+            float scratch[] = {1, 1, 1};
+            decode_crop_mask(proto, 3, 1, 2, coef, x, 0, 3, 1, out, scratch);
+            for (int i = 0; i < 3; ++i) {
+                CHECK(out[i] == 0);
+                CHECK(scratch[i] == 0);
+            }
+        };
+        for (float bad : {NAN, INFINITY, -INFINITY}) {
+            reject(bad, 1, 1);
+            reject(1, 1, bad);
+        }
+        reject(max, 1, 2);
+        reject(max, max, 1);
+    }
+}
+
 static FocusCandidate make_candidate(float cx_cont, float cy_cont, float w_cont, float h_cont,
                                       float score, int class_id, const std::string& label) {
     float cx_px = cx_cont * 640.0f;
@@ -235,6 +260,7 @@ int main() {
     std::printf("Running seg_decode tests...\n");
     test_random_crops();
     test_edge_cases();
+    test_nonfinite_crop();
     test_mask_focus_selection();
 
     if (g_fail == 0) {

@@ -8,11 +8,12 @@
 #   detector-detect           = yolo11n_detection_cv181x_int8.cvimodel (reCamera OS /usr/share/supervisor/models)
 #   depth                     = zipdepth_metric_384x224_bf16_rgb.cvimodel (bundled; tabletop re-distill round 1)
 #   detector-obb              = yolo11n_obb_cv181x_int8_fuse_qout.cvimodel (optional; CDN only)
+#   detector-fastsam          = optional, locally installed FastSAM-s segmentation models
 #
 # Delivery (ship column):
 #   bundled  = copied into /usr/share/rebot-teleop/models in the .deb; CDN is fallback/update source; required for optimal
 #   os       = ships with reCamera OS in /usr/share/supervisor/models
-#   optional = CDN only; not bundled in the .deb and not required for optimal
+#   optional = installed separately, from the CDN when a URL is listed
 #
 # Measured numbers (SG2002 reCamera):
 #   detector-segment (seg384 fuse, 5ad01b51): model_tool ION 12.54 MB (catalogue 13.1 MB), standalone CVI_NN_Forward
@@ -32,3 +33,5 @@ detector-segment-fallback	yolo11n_segment_cv181x_int8.cvimodel	b3312af49a5d59a25
 detector-detect	yolo11n_detection_cv181x_int8.cvimodel	7819bd8d3958f5184fb20cd8b0490525	3113208	8.5	-	os	AGPL-3.0 (Ultralytics YOLO11n, COCO classes)	reCamera OS stock 640x640 detect model (/usr/share/supervisor/models)
 depth	zipdepth_metric_384x224_bf16_rgb.cvimodel	d0a6ee396c12680188a1cb8d56cd4a94	12918008	20.0	https://sensecraft-statics.seeed.cc/solution-app/rebot/models/zipdepth_metric_384x224_bf16_rgb-d0a6ee39.cvimodel	bundled	MIT (ZipDepth); distilled from Depth-Anything-V2-Metric-Indoor-Large (CC-BY-NC-4.0)	tabletop re-distill round 1, BF16, RGB_PACKED uint8 input 384x224
 detector-obb	yolo11n_obb_cv181x_int8_fuse_qout.cvimodel	d9607b7039dda5981fb62b957f678bdf	3187696	8.0	https://sensecraft-statics.seeed.cc/solution-app/rebot/models/yolo11n_obb_cv181x_int8_fuse-d9607b70.cvimodel	optional	AGPL-3.0 (Ultralytics YOLO11n-obb, DOTAv1 classes)	TPU-MLIR INT8 fused decoupled head, quantised int8 outputs
+detector-fastsam	fastsam-s-320-int8-qio.cvimodel	2b4c1910066e1b551ca6f3a507cbddcf	12313624	15.0	-	optional	Apache-2.0 (FastSAM upstream); AGPL-3.0 (Ultralytics assets)	FastSAM-s 320x320 INT8 QIO class-agnostic segmentation
+detector-fastsam	fastsam-s-512-int8-qio.cvimodel	25b66d16099c290ede2ee83039b3becc	12989824	24.0	-	optional	Apache-2.0 (FastSAM upstream); AGPL-3.0 (Ultralytics assets)	FastSAM-s 512x512 INT8 QIO class-agnostic segmentation

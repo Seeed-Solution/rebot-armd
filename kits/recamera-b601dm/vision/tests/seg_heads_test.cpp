@@ -1,4 +1,4 @@
-// Host tests of the 10-output YOLO11-seg decoder (main/seg_heads.*).
+// Host tests of the 10-output YOLO11-seg and FastSAM-s decoder (main/seg_heads.*).
 //
 //   seg_heads_test [TENSOR_DIR]
 //
@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -44,10 +45,45 @@ static std::vector<ObbTensorSpec> seg384_specs() {
             spec(64, 24, 40), spec(80, 48, 80), spec(32, 96, 160), spec(32, 48, 80), spec(64, 48, 80)};
 }
 
+static std::vector<ObbTensorSpec> fastsam_specs(int side, ObbDataType dtype) {
+    std::vector<ObbTensorSpec> s;
+    for (int g : {side / 8, side / 16, side / 32}) {
+        for (int c : {64, 1, kSegCoef}) s.push_back(spec(c, g, g, dtype));
+    }
+    s.push_back(spec(kSegCoef, side / 4, side / 4, dtype));
+    return s;
+}
+
+static void test_live_tensor_bounds() {
+    const auto specs = seg384_specs();
+    const auto info = resolve_seg_heads(specs.data(), specs.size(), 640, 384);
+    auto check = [](const SegShape& dims) {
+        const size_t n = static_cast<size_t>(dims[1]) * dims[2] * dims[3];
+        for (size_t step : {size_t{1}, sizeof(float)}) {
+            CHECK(valid_seg_buffer(dims.data(), 4, n * step, step, &dims));
+            CHECK(!valid_seg_buffer(dims.data(), 4, n * step - 1, step, &dims));
+            CHECK(!valid_seg_buffer(dims.data(), 3, n * step, step, &dims));
+            auto changed = dims;
+            std::swap(changed[2], changed[3]);
+            CHECK(!valid_seg_buffer(changed.data(), 4, n * step, step, &dims));
+        }
+    };
+    check({1, 3, 384, 640});
+    check({1, 384, 640, 3});
+    for (size_t i = 0; i < specs.size(); ++i) {
+        CHECK(info.shapes[i] == specs[i].dims);
+        check(info.shapes[i]);
+    }
+    for (int dim : {0, -1, INT32_MAX}) {
+        const SegShape bad{1, 32, dim, dim};
+        CHECK(!valid_seg_buffer(bad.data(), 4, SIZE_MAX, 4));
+    }
+}
+
 static void test_layout() {
     const auto s = seg384_specs();
     const SegHeadsInfo info = resolve_seg_heads(s.data(), s.size(), 640, 384);
-    CHECK(info.valid);
+    CHECK(info.valid && info.dtype == ObbDataType::FP32);
     CHECK(info.num_classes == 80);
     CHECK(info.proto == 7 && info.proto_w == 160 && info.proto_h == 96);
     CHECK(info.box[0] == 9 && info.cls[0] == 6 && info.coef[0] == 8);
@@ -86,6 +122,19 @@ static void test_layout() {
     CHECK(!resolve_seg_heads(obb.data(), obb.size(), 640, 640).valid);
     CHECK(!resolve_obb_layout_b(s.data(), s.size()).valid);
     CHECK(!resolve_obb_layout_b(s.data(), 9).valid);
+
+    CHECK(valid_seg_scale(127.0f) && valid_seg_scale(1.0f / 127.0f));
+    for (float scale : {0.0f, -1.0f, INFINITY, NAN}) CHECK(!valid_seg_scale(scale));
+    for (int side : {320, 512}) {
+        for (auto dtype : {ObbDataType::FP32, ObbDataType::INT8}) {
+            auto fs = fastsam_specs(side, dtype);
+            const auto f = resolve_seg_heads(fs.data(), fs.size(), side, side);
+            CHECK(f.valid && f.dtype == dtype && f.num_classes == 1);
+            CHECK(f.proto == 9 && f.proto_w == side / 4 && f.proto_h == side / 4);
+            fs.back().dtype = dtype == ObbDataType::INT8 ? ObbDataType::FP32 : ObbDataType::INT8;
+            CHECK(!resolve_seg_heads(fs.data(), fs.size(), side, side).valid);
+        }
+    }
 }
 
 static void test_dfl_logit() {
@@ -109,6 +158,78 @@ static bool same(const std::vector<SegCandidate>& a, const std::vector<SegCandid
     return true;
 }
 
+static void test_int8_decode() {
+    const auto specs = fastsam_specs(320, ObbDataType::INT8);
+    const auto info = resolve_seg_heads(specs.data(), specs.size(), 320, 320);
+    const auto floats = fastsam_specs(320, ObbDataType::FP32);
+    const auto fp_info = resolve_seg_heads(floats.data(), floats.size(), 320, 320);
+    std::array<std::vector<int8_t>, kSegHeadsOutputs> quant;
+    std::array<std::vector<float>, kSegHeadsOutputs> real;
+    std::array<SegTensorView, kSegHeadsOutputs> views, fp_views;
+    std::array<const float*, kSegHeadsOutputs> ptrs;
+    for (int t = 0; t < kSegHeadsOutputs; ++t) {
+        const auto& d = specs[t].dims;
+        const int count = d[1] * d[2] * d[3];
+        const float scale = 0.025f * (t + 1);
+        const int zp = 2 * t - 9;
+        quant[t].resize(count);
+        real[t].resize(count);
+        for (int i = 0; i < count; ++i) {
+            // One high class logit per scale. All four DFL sides and coefficients vary by channel.
+            const int q = d[1] == 1 ? (i == t ? 36 : -42) : (i * 13 + t) % 123 - 61;
+            quant[t][i] = static_cast<int8_t>(q);
+            real[t][i] = (q - zp) * scale;
+        }
+        views[t] = {quant[t].data(), true, scale, zp};
+        ptrs[t] = real[t].data();
+        fp_views[t] = {ptrs[t], false};
+    }
+    const auto ref = decode_seg_heads(fp_info, ptrs.data(), 0.5f, false);
+    CHECK(ref.size() == 3);
+    std::vector<float> scratch;
+    for (bool prefilter : {true, false}) {
+        CHECK(same(ref, decode_seg_heads_views(info, views.data(), 0.5f, prefilter, &scratch)));
+        CHECK(same(ref, decode_seg_heads_views(fp_info, fp_views.data(), 0.5f, prefilter, &scratch)));
+    }
+    const float max = std::numeric_limits<float>::max();
+    CHECK(valid_seg_output_quant(max / 128, 0));
+    CHECK(!valid_seg_output_quant(max / 128, 1));
+    CHECK(!valid_seg_output_quant(max / 128, -2));
+    CHECK(valid_seg_output_quant(0.1f, -128) && valid_seg_output_quant(0.1f, 127));
+    for (size_t idx : {info.box[0], info.cls[1], info.coef[2], info.proto}) {
+        auto bad = views;
+        for (float scale : {max, 0.0f, -1.0f, INFINITY, NAN}) {
+            bad[idx].scale = scale;
+            CHECK(decode_seg_heads_views(info, bad.data(), 0.5f).empty());
+        }
+        bad[idx].scale = views[idx].scale;
+        for (int zp : {-129, 128, INT32_MIN, INT32_MAX}) {
+            bad[idx].zero_point = zp;
+            CHECK(decode_seg_heads_views(info, bad.data(), 0.5f).empty());
+        }
+    }
+    // Each tensor fits alone. Reject a product or a channel sum that would overflow.
+    for (auto idx : info.coef) {
+        auto bad = views;
+        bad[info.proto].scale = 1e20f;
+        for (float scale : {1e20f, 1e13f}) {
+            bad[idx].scale = scale;
+            CHECK(valid_seg_output_quant(scale, bad[idx].zero_point));
+            CHECK(!valid_seg_outputs(info, bad.data()));
+            CHECK(decode_seg_heads_views(info, bad.data(), 0.5f).empty());
+        }
+        bad[idx].scale = 1.0f;
+        CHECK(valid_seg_outputs(info, bad.data()));
+    }
+    // FP32 tensors bypass quantization checks. A non-finite DFL bin invalidates only its box.
+    real[info.box[0]][info.cls[0]] = INFINITY;
+    for (bool prefilter : {true, false}) {
+        const auto kept = decode_seg_heads_views(fp_info, fp_views.data(), 0.5f, prefilter);
+        CHECK(kept.size() == 2);
+        CHECK(same({ref[1], ref[2]}, kept));
+    }
+}
+
 struct Tensors {
     SegHeadsInfo info;
     std::vector<std::vector<float>> data;  // by output index
@@ -130,6 +251,29 @@ static Tensors synthetic(unsigned seed) {
     }
     for (auto& d : t.data) t.ptrs.push_back(d.data());
     return t;
+}
+
+static void test_nonfinite_cells() {
+    auto t = synthetic(10);
+    const auto& info = t.info;
+    for (auto i : info.cls) std::fill(t.data[i].begin(), t.data[i].end(), -5.0f);
+    auto& cls = t.data[info.cls[0]];
+    auto& box = t.data[info.box[0]];
+    const size_t plane = static_cast<size_t>(info.grid_h[0]) * info.grid_w[0];
+    cls[0] = cls[1] = 3.0f;
+    const auto ref = decode_seg_heads(info, t.ptrs.data(), 0.5f);
+    CHECK(ref.size() == 2);
+    if (ref.size() != 2) return;
+    for (auto* field : {&cls[0], &cls[plane], &box[0], &box[63 * plane]}) {
+        const float saved = *field;
+        for (float bad : {NAN, INFINITY, -INFINITY}) {
+            *field = bad;
+            for (bool prefilter : {true, false}) {
+                CHECK(same({ref[1]}, decode_seg_heads(info, t.ptrs.data(), 0.5f, prefilter)));
+            }
+        }
+        *field = saved;
+    }
 }
 
 static void test_prefilter_synthetic() {
@@ -188,6 +332,35 @@ static void test_letterbox() {
     CHECK(std::fabs(o.x - 90.0f / 640) < 1e-6f && std::fabs(o.w - 160.0f / 640) < 1e-6f);
     CHECK(std::fabs(o.y - (140 + 50.0f) / 640) < 1e-6f && std::fabs(o.h - 100.0f / 640) < 1e-6f);
     CHECK(o.crop_x == 2 && o.crop_y == 3 && o.crop_w == 41 && o.crop_h == 25);
+    for (float x : {NAN, INFINITY, -INFINITY}) {
+        c.x0 = x;
+        const auto invalid = seg_box_to_frame(c, info, g, 640, 640);
+        CHECK(invalid.crop_w == 0 && invalid.crop_h == 0 && invalid.w == 0 && invalid.h == 0);
+    }
+}
+
+static void test_planar_letterbox() {
+    // Crop at (1,1), stride includes row padding. A half-size 4x2 crop fills the middle of 2x3.
+    uint8_t frame[3 * 19] = {};
+    const uint8_t row[] = {0, 128, 255, 9, 9, 9, 255, 64, 1, 8, 8, 8};
+    std::memcpy(frame + 19 + 3, row, sizeof(row));
+    const auto g = letterbox_geom(1, 1, 4, 2, 2, 3);
+    const int plane = 6;
+    float fp[3 * plane];
+    int8_t q[3 * plane];
+    letterbox_rgb_planar_f32(frame, 5, 3, 19, g, fp, 2, 3);
+    CHECK(letterbox_rgb_planar_i8(frame, 5, 3, 19, g, q, 2, 3, 1.0f / 127, 0));
+    const int pixels[] = {114, 114, 0, 255, 114, 114, 114, 114, 128, 64, 114, 114, 114, 114, 255, 1, 114, 114};
+    for (int i = 0; i < 3 * plane; ++i) {
+        CHECK(std::abs(fp[i] - pixels[i] / 255.0f) < 1e-6f);
+        CHECK(q[i] == std::lround(pixels[i] * 127.0 / 255.0));
+    }
+    CHECK(letterbox_rgb_planar_i8(frame, 5, 3, 19, g, q, 2, 3, 1.0f / 500, -140));
+    CHECK(q[2] == -128 && q[3] == 127 && q[0] == 84);
+    uint8_t u[3 * plane];
+    CHECK(letterbox_rgb_planar_u8(frame, 5, 3, 19, g, u, 2, 3, 1.0f / 255, 10));
+    CHECK(u[2] == 10 && u[3] == 255 && u[0] == 124 && u[plane + 2] == 138);
+    CHECK(!letterbox_rgb_planar_i8(frame, 5, 3, 19, g, q, 2, 3, 0, 0));
 }
 
 static bool load(const std::string& path, std::vector<float>& out, size_t count) {
@@ -301,9 +474,13 @@ static void test_seg384_contour_mapping() {
 int main(int argc, char** argv) {
     test_seg384_contour_mapping();
     test_layout();
+    test_live_tensor_bounds();
+    test_nonfinite_cells();
     test_dfl_logit();
     test_prefilter_synthetic();
+    test_int8_decode();
     test_letterbox();
+    test_planar_letterbox();
     if (argc > 1 && argv[1][0] != '\0') {
         test_real(argv[1]);
     } else {

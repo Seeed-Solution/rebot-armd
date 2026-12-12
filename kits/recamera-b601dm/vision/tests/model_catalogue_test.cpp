@@ -1,6 +1,9 @@
 // Model catalogue parsing, the ION budget rule and swap request validation.
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -228,6 +231,33 @@ static void test_default_models() {
     CHECK(!custom_det.empty() && custom_det[0] == "/userdata/local/models/seg.cvimodel");
 }
 
+static void test_fastsam_manifest() {
+    const auto tsv = std::filesystem::path(__FILE__).parent_path() / "../models/models.tsv";
+    std::ifstream f(tsv);
+    CHECK(f.good());
+    std::ostringstream contents;
+    contents << f.rdbuf();
+    for (const auto& manifest : {parse_manifest(contents.str()), builtin_manifest()}) {
+        for (int side : {320, 512}) {
+            const std::string name = "fastsam-s-" + std::to_string(side) + "-int8-qio";
+            const std::string path = "/userdata/local/models/" + name + ".cvimodel";
+            const double ion = side == 320 ? 15.0 : 24.0;
+            int matches = 0;
+            for (const auto& m : manifest) {
+                if (m.file != name + ".cvimodel") continue;
+                CHECK(m.role == "detector-fastsam" && m.ship == "optional" && m.ion_mb == ion);
+                ++matches;
+            }
+            CHECK(matches == 1);
+            Catalogue cat;
+            add_default_models(cat, [&](const std::string& p) { return p == path; }, manifest);
+            const auto* entry = cat.find(name);
+            CHECK(cat.models.size() == 1 && entry && entry->path == path && entry->kind == "segment");
+            CHECK(entry && entry->ion_mb == ion && entry->classes == std::vector<std::string>{"object"});
+        }
+    }
+}
+
 static void test_first_loadable() {
     const std::vector<std::string> c = {"seg384", "missing", "detect", "obb"};
     std::vector<std::string> tried, failed;
@@ -249,6 +279,7 @@ static void test_first_loadable() {
 int main() {
     test_first_loadable();
     test_default_models();
+    test_fastsam_manifest();
     test_budget_table();
     test_catalogue_parsing();
     test_swap_request();

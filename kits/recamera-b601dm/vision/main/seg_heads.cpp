@@ -3,12 +3,17 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 namespace rv {
 
 namespace {
 
 float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+
+bool finite_box(const SegCandidate& c) {
+    return std::isfinite(c.x0) && std::isfinite(c.y0) && std::isfinite(c.x1) && std::isfinite(c.y1);
+}
 
 float iou(const SegCandidate& a, const SegCandidate& b) {
     const float iw = std::min(a.x1, b.x1) - std::max(a.x0, b.x0);
@@ -21,14 +26,30 @@ float iou(const SegCandidate& a, const SegCandidate& b) {
 
 }  // namespace
 
+bool valid_seg_buffer(const int32_t* dims, size_t rank, size_t bytes, size_t element_bytes,
+                      const SegShape* expected) {
+    if (!dims || rank != 4 || (element_bytes != 1 && element_bytes != sizeof(float))) return false;
+    size_t count = 1;
+    for (size_t i = 0; i < rank; ++i) {
+        if (dims[i] <= 0 || (expected && dims[i] != (*expected)[i])) return false;
+        if (count > static_cast<size_t>(std::numeric_limits<int>::max()) / dims[i]) return false;
+        count *= dims[i];
+    }
+    return count <= bytes / element_bytes;
+}
+
 SegHeadsInfo resolve_seg_heads(const ObbTensorSpec* outputs, size_t num_outputs, int in_w, int in_h) {
     SegHeadsInfo info;
     if (outputs == nullptr || num_outputs != kSegHeadsOutputs || in_w < 32 || in_h < 32 || in_w % 32 || in_h % 32) {
         return info;
     }
+    const auto dtype = outputs[0].dtype;
+    if (dtype != ObbDataType::FP32 && dtype != ObbDataType::INT8) return info;
     for (size_t i = 0; i < num_outputs; ++i) {
         const ObbTensorSpec& s = outputs[i];
-        if (s.dtype != ObbDataType::FP32 || s.num_dims != 4 || s.dims[0] != 1 || s.dims[1] <= 0) return info;
+        if (s.dtype != dtype || s.dims[0] != 1 ||
+            !valid_seg_buffer(s.dims.data(), s.num_dims, SIZE_MAX, dtype == ObbDataType::FP32 ? sizeof(float) : 1)) return info;
+        info.shapes[i] = s.dims;
     }
     info.in_w = in_w;
     info.in_h = in_h;
@@ -73,13 +94,18 @@ SegHeadsInfo resolve_seg_heads(const ObbTensorSpec* outputs, size_t num_outputs,
         info.grid_w[k] = gw;
         info.stride[k] = strides[k];
     }
+    info.dtype = dtype;
     info.valid = true;
     return info;
 }
 
 float dfl16(const float* bins, size_t bin_stride) {
     float mx = bins[0];
-    for (int k = 1; k < 16; ++k) mx = std::max(mx, bins[k * bin_stride]);
+    for (int k = 0; k < 16; ++k) {
+        const float bin = bins[k * bin_stride];
+        if (!std::isfinite(bin)) return std::numeric_limits<float>::quiet_NaN();
+        mx = std::max(mx, bin);
+    }
     float sum = 0, acc = 0;
     for (int k = 0; k < 16; ++k) {
         const float e = std::exp(bins[k * bin_stride] - mx);
@@ -94,10 +120,28 @@ float seg_logit(float threshold) {
     return std::log(t / (1.0f - t));
 }
 
-std::vector<SegCandidate> decode_seg_heads(const SegHeadsInfo& info, const float* const* outputs, float conf,
-                                           bool prefilter, std::vector<float>* scratch) {
+namespace {
+
+template <bool Int8>
+float value_at(const SegTensorView& t, size_t i) {
+    if constexpr (Int8) return t.dequantize(i);
+    return static_cast<const float*>(t.data)[i];
+}
+
+template <bool Int8>
+float box_distance(const SegTensorView& box, size_t i, size_t hw) {
+    if constexpr (Int8) {
+        float bins[16];
+        for (size_t j = 0; j < 16; ++j) bins[j] = box.dequantize(i + j * hw);
+        return dfl16(bins, 1);
+    }
+    return dfl16(static_cast<const float*>(box.data) + i, hw);
+}
+
+template <bool Int8>
+std::vector<SegCandidate> decode_heads(const SegHeadsInfo& info, const SegTensorView* outputs, float conf,
+                                       bool prefilter, std::vector<float>* scratch) {
     std::vector<SegCandidate> out;
-    if (!info.valid || outputs == nullptr) return out;
     const float logit_thr = seg_logit(conf);
     std::vector<float> local;
     std::vector<float>& best = scratch ? *scratch : local;
@@ -106,64 +150,113 @@ std::vector<SegCandidate> decode_seg_heads(const SegHeadsInfo& info, const float
     for (int k = 0; k < 3; ++k) {
         const int gw = info.grid_w[k];
         const size_t hw = static_cast<size_t>(info.grid_h[k]) * gw;
-        const float* box = outputs[info.box[k]];
-        const float* cls = outputs[info.cls[k]];
-        const float* coef = outputs[info.coef[k]];
-        if (!box || !cls || !coef) return {};
+        const auto& box = outputs[info.box[k]];
+        const auto& cls = outputs[info.cls[k]];
+        const auto& coef = outputs[info.coef[k]];
+        if (!box.data || !cls.data || !coef.data) return {};
         const float stride = static_cast<float>(info.stride[k]);
 
         auto make = [&](size_t idx, float score, int c) {
             SegCandidate cand;
             const float gx = static_cast<float>(idx % gw) + 0.5f;
             const float gy = static_cast<float>(idx / gw) + 0.5f;
-            cand.x0 = (gx - dfl16(box + idx, hw)) * stride;
-            cand.y0 = (gy - dfl16(box + 16 * hw + idx, hw)) * stride;
-            cand.x1 = (gx + dfl16(box + 32 * hw + idx, hw)) * stride;
-            cand.y1 = (gy + dfl16(box + 48 * hw + idx, hw)) * stride;
+            cand.x0 = (gx - box_distance<Int8>(box, idx, hw)) * stride;
+            cand.y0 = (gy - box_distance<Int8>(box, 16 * hw + idx, hw)) * stride;
+            cand.x1 = (gx + box_distance<Int8>(box, 32 * hw + idx, hw)) * stride;
+            cand.y1 = (gy + box_distance<Int8>(box, 48 * hw + idx, hw)) * stride;
             cand.score = score;
             cand.class_id = c;
-            for (int j = 0; j < kSegCoef; ++j) cand.coef[j] = coef[j * hw + idx];
+            for (int j = 0; j < kSegCoef; ++j) cand.coef[j] = value_at<Int8>(coef, j * hw + idx);
             return cand;
         };
 
         if (prefilter) {
             // plane by plane: sequential reads of each class plane (the outputs are large, the
             // per-cell walk across 80 planes misses the cache on every read)
-            best.assign(cls, cls + hw);
+            best.resize(hw);
+            for (size_t i = 0; i < hw; ++i) {
+                const float v = value_at<Int8>(cls, i);
+                best[i] = (!Int8 && !std::isfinite(v)) ? std::numeric_limits<float>::quiet_NaN() : v;
+            }
             best_cls.assign(hw, 0);
             for (int c = 1; c < info.num_classes; ++c) {
-                const float* plane = cls + static_cast<size_t>(c) * hw;
+                const size_t plane = static_cast<size_t>(c) * hw;
                 for (size_t i = 0; i < hw; ++i) {
-                    if (plane[i] > best[i]) {
-                        best[i] = plane[i];
+                    const float v = value_at<Int8>(cls, plane + i);
+                    // A corrupt class plane invalidates this cell even if another class scores higher.
+                    if (!Int8 && !std::isfinite(v)) {
+                        best[i] = std::numeric_limits<float>::quiet_NaN();
+                    } else if (v > best[i]) {
+                        best[i] = v;
                         best_cls[i] = c;
                     }
                 }
             }
             for (size_t i = 0; i < hw; ++i) {
-                if (best[i] < logit_thr) continue;
+                if (best[i] < logit_thr || (!Int8 && !std::isfinite(best[i]))) continue;
                 const float score = sigmoid(best[i]);
-                if (score < conf) continue;
-                out.push_back(make(i, score, best_cls[i]));
+                if (!(score >= conf)) continue;
+                const auto cand = make(i, score, best_cls[i]);
+                if (finite_box(cand)) out.push_back(cand);
             }
         } else {
             for (size_t i = 0; i < hw; ++i) {
                 float score = -1;
                 int c_best = 0;
                 for (int c = 0; c < info.num_classes; ++c) {
-                    const float s = sigmoid(cls[static_cast<size_t>(c) * hw + i]);
+                    const float logit = value_at<Int8>(cls, static_cast<size_t>(c) * hw + i);
+                    if (!Int8 && !std::isfinite(logit)) {
+                        score = -1;
+                        break;
+                    }
+                    const float s = sigmoid(logit);
                     if (s > score) {
                         score = s;
                         c_best = c;
                     }
                 }
+                if (score < 0) continue;
                 // every cell decoded in full, then thresholded
                 const SegCandidate cand = make(i, score, c_best);
-                if (score >= conf) out.push_back(cand);
+                if (score >= conf && finite_box(cand)) out.push_back(cand);
             }
         }
     }
     return out;
+}
+
+}  // namespace
+
+std::vector<SegCandidate> decode_seg_heads(const SegHeadsInfo& info, const float* const* outputs, float conf,
+                                           bool prefilter, std::vector<float>* scratch) {
+    if (!info.valid || !outputs) return {};
+    std::array<SegTensorView, kSegHeadsOutputs> views{};
+    for (size_t i = 0; i < views.size(); ++i) views[i].data = outputs[i];
+    return decode_heads<false>(info, views.data(), conf, prefilter, scratch);
+}
+
+bool valid_seg_outputs(const SegHeadsInfo& info, const SegTensorView* outputs) {
+    if (!info.valid || !outputs) return false;
+    const bool int8 = info.dtype == ObbDataType::INT8;
+    for (int i = 0; i < kSegHeadsOutputs; ++i) {
+        const auto& t = outputs[i];
+        if (t.is_int8 != int8 || (int8 && !valid_seg_output_quant(t.scale, t.zero_point))) return false;
+    }
+    if (!int8) return true;
+    // Bound the entire mask dot product, leaving headroom for FP32 rounding.
+    const auto bound = [outputs](size_t i) { return seg_output_bound(outputs[i].scale, outputs[i].zero_point); };
+    for (size_t i : info.coef) {
+        if (bound(info.proto) * bound(i) * kSegCoef > std::numeric_limits<float>::max() / 2.0) return false;
+    }
+    return true;
+}
+
+std::vector<SegCandidate> decode_seg_heads_views(const SegHeadsInfo& info, const SegTensorView* outputs, float conf,
+                                                 bool prefilter, std::vector<float>* scratch) {
+    if (!valid_seg_outputs(info, outputs)) return {};
+    const bool int8 = info.dtype == ObbDataType::INT8;
+    return int8 ? decode_heads<true>(info, outputs, conf, prefilter, scratch)
+                : decode_heads<false>(info, outputs, conf, prefilter, scratch);
 }
 
 std::vector<SegCandidate> seg_nms(std::vector<SegCandidate> cands, float iou_thr, size_t max_nms, size_t max_det) {
@@ -226,8 +319,63 @@ void letterbox_rgb(const uint8_t* frame, int frame_w, int frame_h, int stride, c
     }
 }
 
+namespace {
+
+template <typename T, typename Encode>
+void letterbox_planar(const uint8_t* frame, int frame_w, int frame_h, int stride, const LetterboxGeom& g,
+                      T* input, int in_w, int in_h, uint8_t pad_value, Encode encode) {
+    // A byte lookup keeps normalization and rounding out of the resampling loop.
+    std::array<T, 256> lut;
+    for (size_t i = 0; i < lut.size(); ++i) lut[i] = encode(static_cast<float>(i) / 255.0f);
+    const size_t plane = static_cast<size_t>(in_w) * in_h;
+    std::fill_n(input, 3 * plane, lut[pad_value]);
+    const int sx0 = static_cast<int>(std::lround(g.src_x)), sy0 = static_cast<int>(std::lround(g.src_y));
+    for (int y = 0; y < g.dst_h; ++y) {
+        const int sy = std::clamp(sy0 + static_cast<int>(y / g.scale), 0, frame_h - 1);
+        const uint8_t* row = frame + static_cast<size_t>(sy) * stride;
+        T* dst = input + static_cast<size_t>(y + g.pad_y) * in_w + g.pad_x;
+        for (int x = 0; x < g.dst_w; ++x) {
+            const int sx = std::clamp(sx0 + static_cast<int>(x / g.scale), 0, frame_w - 1);
+            const uint8_t* rgb = row + sx * 3;
+            dst[x] = lut[rgb[0]];
+            dst[plane + x] = lut[rgb[1]];
+            dst[2 * plane + x] = lut[rgb[2]];
+        }
+    }
+}
+
+template <typename T>
+bool letterbox_quantized(const uint8_t* frame, int frame_w, int frame_h, int stride, const LetterboxGeom& g,
+                         T* input, int in_w, int in_h, float scale, int32_t zero_point, uint8_t pad_value) {
+    if (!valid_seg_scale(scale)) return false;
+    letterbox_planar(frame, frame_w, frame_h, stride, g, input, in_w, in_h, pad_value, [=](float v) {
+        const float q = std::round(v / scale + static_cast<float>(zero_point));
+        return static_cast<T>(std::clamp(q, static_cast<float>(std::numeric_limits<T>::min()),
+                                         static_cast<float>(std::numeric_limits<T>::max())));
+    });
+    return true;
+}
+
+}  // namespace
+
+void letterbox_rgb_planar_f32(const uint8_t* frame, int frame_w, int frame_h, int stride, const LetterboxGeom& g,
+                              float* input, int in_w, int in_h, uint8_t pad_value) {
+    letterbox_planar(frame, frame_w, frame_h, stride, g, input, in_w, in_h, pad_value, [](float v) { return v; });
+}
+
+bool letterbox_rgb_planar_i8(const uint8_t* frame, int frame_w, int frame_h, int stride, const LetterboxGeom& g,
+                             int8_t* input, int in_w, int in_h, float scale, int32_t zero_point, uint8_t pad_value) {
+    return letterbox_quantized(frame, frame_w, frame_h, stride, g, input, in_w, in_h, scale, zero_point, pad_value);
+}
+
+bool letterbox_rgb_planar_u8(const uint8_t* frame, int frame_w, int frame_h, int stride, const LetterboxGeom& g,
+                             uint8_t* input, int in_w, int in_h, float scale, int32_t zero_point, uint8_t pad_value) {
+    return letterbox_quantized(frame, frame_w, frame_h, stride, g, input, in_w, in_h, scale, zero_point, pad_value);
+}
+
 SegBoxOut seg_box_to_frame(const SegCandidate& c, const SegHeadsInfo& info, const LetterboxGeom& g, float frame_w,
                            float frame_h) {
+    if (!finite_box(c)) return {};
     SegBoxOut o;
     const float lx = static_cast<float>(g.pad_x), ly = static_cast<float>(g.pad_y);
     const float hx = lx + static_cast<float>(g.dst_w), hy = ly + static_cast<float>(g.dst_h);
