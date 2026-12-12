@@ -1588,6 +1588,8 @@ pub(crate) async fn run_motor_executor_with_guard(
                 let mut res_guard = ReservationGuard::new(Arc::clone(&sup_w), reservation);
 
                 // 2. Non-blocking RT disable-all + per-motor disabled confirmation (M1).
+                // Box both commissioning futures here to avoid overflowing the Tokio worker poll stack.
+                let run_op = |req| Box::pin(run_rt_commissioning_op(&sup_w, req, auth.auth_check.as_ref()));
                 let disable_req = CommissioningStartRequest {
                     kind: CommissioningOpKind::MotorZeroDisable,
                     joints: joints_arr,
@@ -1606,7 +1608,7 @@ pub(crate) async fn run_motor_executor_with_guard(
                     txn_deadline,
                     prior_disk_mutated: false,
                 };
-                let disable_snap = match run_rt_commissioning_op(&sup_w, disable_req, auth.auth_check.as_ref()).await {
+                let disable_snap = match run_op(disable_req).await {
                     Ok(s) => s,
                     Err(e) => {
                         if let Some(r_tok) = res_guard.take() {
@@ -1914,7 +1916,7 @@ pub(crate) async fn run_motor_executor_with_guard(
                     txn_deadline,
                     prior_disk_mutated: false,
                 };
-                let snap = match run_rt_commissioning_op(&sup_w, zero_req, auth.auth_check.as_ref()).await {
+                let snap = match run_op(zero_req).await {
                     Ok(s) => s,
                     Err(crate::mit::CommissioningRunError::DefinitivePreTxRefusal(e)) => {
                         let mp_rm = marker_path.clone();
