@@ -937,7 +937,7 @@ impl Orchestrator {
             self.phase("descend", 0.75).await?;
         }
         self.descend(&gate_pass, close_h, planned.request.approach, contact).await?;
-        let closed = self.gripper_phase("close", 0.8, GripperCommand::Close).await?;
+        let closed = self.gripper_phase_with_torque("close", 0.8, GripperCommand::Close, planned.request.close_torque_nm).await?;
         if let Some(w) = self.held_width_m().await {
             self.emit_diag(crate::rt_core::action_diag::ActionDiagKind::HeldWidth { held_width_m: w });
             self.update_action_if_legacy(|a| a.held_width_m = Some(w)).await;
@@ -972,7 +972,7 @@ impl Orchestrator {
             return Ok((true, closed.gripper_gap_rad));
         }
         tracing::info!("Grasp {}: grip torque gone after the lift (gap {gap:.2} rad), re-gripping", self.id);
-        let regrip = self.gripper_phase("regrip", 0.95, GripperCommand::Close).await?;
+        let regrip = self.gripper_phase_with_torque("regrip", 0.95, GripperCommand::Close, planned.request.close_torque_nm).await?;
         let gap = regrip.gripper_gap_rad.unwrap_or(gap);
         if regrip.holding == Some(true) {
             if let Some(w) = self.held_width_m().await {

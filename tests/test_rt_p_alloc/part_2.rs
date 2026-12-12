@@ -87,6 +87,7 @@ fn b2_r2_m5_1000_refused_rt_gripper_installs_preserve_learning_pool_and_are_zero
     s_arr[..start_q.len()].copy_from_slice(&start_q);
     let mut standalone_slot = PlanSlot::default();
     standalone_slot.set(Primitive::Action(StagedAction::Gripper {
+        close_torque_nm: None,
         learn: armd::rt_core::requests::actions::StagedLearn::Opening,
         child: None,
         dof: start_q.len() as u8,
@@ -141,6 +142,7 @@ fn b2_r2_m5_1000_refused_rt_gripper_installs_preserve_learning_pool_and_are_zero
     };
     let mut child_bad_budget_slot = PlanSlot::default();
     child_bad_budget_slot.set(Primitive::Action(StagedAction::Gripper {
+        close_torque_nm: None,
         learn: armd::rt_core::requests::actions::StagedLearn::Opening,
         child: Some(child_bad_budget),
         dof: start_q.len() as u8,
@@ -157,6 +159,7 @@ fn b2_r2_m5_1000_refused_rt_gripper_installs_preserve_learning_pool_and_are_zero
 
     let mut child_ok_slot = PlanSlot::default();
     child_ok_slot.set(Primitive::Action(StagedAction::Gripper {
+        close_torque_nm: None,
         learn: armd::rt_core::requests::actions::StagedLearn::Opening,
         child: Some(child_bad_budget),
         dof: start_q.len() as u8,
@@ -615,4 +618,65 @@ async fn phase_b_adaptive_macro_fenced_and_j7_locked_is_zero_alloc_on_rt() {
     assert_eq!(handle.stats().total_allocs().delta_since(handle_alloc_baseline), AllocCounts::ZERO, "fenced FinishMacro commit must be 0-alloc");
 
     handle.stop_and_join();
+}
+
+#[test]
+fn capped_grasp_child_refusal_then_acceptance_is_zero_alloc() {
+    let mut inner = SupervisorInner::new(ArmConfig { collision: None, ..ArmConfig::rebot_dm() });
+    inner.lease_enabled = false;
+    let mut start = INSPECT;
+    start[6] = inner.config.gripper_policy.as_ref().unwrap().open_rad;
+    inner.commanded_positions = start.to_vec();
+    inner.measured_positions = start.to_vec();
+    inner.target_positions = start.to_vec();
+    let stamp = inner.current_admission_stamp();
+    SupervisorInner::enable_torque(inner.check_admission(stamp).unwrap()).unwrap();
+    inner.tick(0.02);
+    inner.register_live_connection(1).unwrap();
+    inner.prewarm_rt_buffers();
+    let boot = BootId(11);
+    let (mut fx, mut broker, _tw, _stop) = armd::rt_core::ops::ReleaseFixture::new(
+        inner, boot, armd::rt_core::broker::Capacities::default(),
+    );
+    for _ in 0..4 { fx.step(); }
+    let mut auth = Authority {
+        epoch: fx.core.safety.epoch_id(), stop_generation: fx.core.stop_gen.load(Ordering::Acquire),
+        lease_generation: 0, config_revision: fx.core.workspace_revision, parent_generation: 0,
+    };
+    let mut begin = BeginMacroSpec::new(MacroKind::Grasp, boot);
+    begin.admission_request_id = 42;
+    broker.submit(ClientId(1), 1, auth, fx.now() + DEFAULT_ACTION_DEADLINE,
+        Submit::Action(ActionSubmit::BeginMacro(begin))).unwrap();
+    fx.step();
+    broker.poll(|_, _| true);
+    let parent = fx.active().unwrap();
+    auth.parent_generation = parent.0;
+    let spec = ChildSpec {
+        ticket: ChildTicket { parent, child_seq: 1 }, timeout_s: 10.0,
+        timeout_code: "GRASP_TIMEOUT", contact: None,
+    };
+    let mut slot = prepare_child_gripper_slot(&start, GripperCommand::Close, None, true, 0.3,
+        Some(8.0), None, false, spec, armd::rt_core::requests::actions::StagedLearn::Opening).unwrap();
+    armd::diagnostics::alloc::time_this_thread();
+    for (seq, cap) in [(2, 1.5), (3, 0.3)] {
+        let Primitive::Action(StagedAction::Gripper { close_torque_nm, .. }) = &mut slot.primitive else { unreachable!() };
+        *close_torque_nm = Some(cap);
+        let write = |dst: &mut PlanSlot| dst.copy_from(&slot).unwrap();
+        let req = broker.submit(ClientId(1), seq, auth, fx.now() + DEFAULT_ACTION_DEADLINE,
+            Submit::Action(ActionSubmit::InstallChild {
+                write: &write, prepared_boot: boot, check_workspace_revision: false,
+                calibration_revision: None, grasp_setup_revision: None,
+                gripper_calib_revision: None, power_budget_revision: None,
+            })).unwrap();
+        let before = armd::diagnostics::alloc::snapshot_counts();
+        let report = fx.step();
+        assert_eq!(armd::diagnostics::alloc::snapshot_counts().delta_since(before), AllocCounts::ZERO);
+        if seq == 2 {
+            assert_eq!(report.command, Some((req, Err("INVALID_COMMAND"))));
+            assert_eq!(fx.core.target_positions, start);
+        } else {
+            assert!(matches!(report.command, Some((id, Ok(_))) if id == req), "{report:?}");
+        }
+        broker.poll(|_, _| true);
+    }
 }

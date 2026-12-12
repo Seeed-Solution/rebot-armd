@@ -329,6 +329,7 @@ pub enum StagedAction {
         command: GripperCommandKind,
         fraction: Option<f64>,
         grasp: bool,
+        close_torque_nm: Option<f32>,
         speed: f64,
         timeout_s: Option<f64>,
         max_budget_s: Option<f64>,
@@ -391,6 +392,8 @@ impl StagedAction {
 mod begin_macro;
 mod child;
 use child::precheck_macro_child;
+pub use child::prepare_child_gripper_slot;
+pub(crate) use child::prepare_child_gripper_slot_with_torque;
 pub use begin_macro::BeginMacroSpec;
 
 /// Request descriptor payload for `FinishMacro` (A7). Reserves ACK/Refused only; triggers
@@ -2045,6 +2048,7 @@ impl PreparedGripperAction {
             command: self.request.command.into(),
             fraction: self.request.fraction,
             grasp: self.request.grasp,
+            close_torque_nm: None,
             speed: self.request.speed,
             timeout_s: self.request.timeout_s,
             max_budget_s: self.max_budget_s,
@@ -3093,44 +3097,6 @@ pub fn prepare_child_joint_slot_certified(
     slot.static_restricted = prepared.static_restricted;
     slot.return_cert = prepared.return_cert.map(|c| c.with_identity(snap.stamp.admission.stop_gen, child.ticket.parent.0, child.ticket.child_seq));
     slot.measured_start = (prepared.measured.len() == dof).then(|| { let mut m = [0.0f32; MAX_DOF]; m[..dof].copy_from_slice(&prepared.measured); m });
-    Ok(slot)
-}
-
-/// Off-thread helper: stage a prepared gripper macro child into a [`PlanSlot`].
-#[allow(clippy::too_many_arguments)]
-pub fn prepare_child_gripper_slot(
-    start: &[f32],
-    command: GripperCommand,
-    fraction: Option<f64>,
-    grasp: bool,
-    speed: f64,
-    timeout_s: Option<f64>,
-    max_budget_s: Option<f64>,
-    extend_pos_force_close_timeout: bool,
-    child: ChildSpec,
-    learn: StagedLearn,
-) -> Result<PlanSlot, &'static str> {
-    let dof = start.len();
-    if dof == 0 || dof > MAX_DOF {
-        return Err("INVALID_COMMAND");
-    }
-    let mut s = [0.0f32; MAX_DOF];
-    s[..dof].copy_from_slice(start);
-    let mut slot = PlanSlot::default();
-    slot.set(Primitive::Action(StagedAction::Gripper {
-        learn,
-        child: Some(child),
-        dof: dof as u8,
-        start: s,
-        command: command.into(),
-        fraction,
-        grasp,
-        speed,
-        timeout_s,
-        max_budget_s,
-        extend_pos_force_close_timeout,
-        speed_scale: None,
-    }));
     Ok(slot)
 }
 
@@ -4669,6 +4635,7 @@ pub enum MacroChildPayload {
         spec: ChildSpec,
         start: Vec<f32>,
         request: GripperRequest,
+        close_torque_nm: Option<f32>,
         learn: LearnMode,
         max_budget_s: Option<f64>,
         extend_pos_force_close_timeout: bool,
@@ -5002,34 +4969,26 @@ pub fn install_macro_child(
             spec,
             start,
             request,
+            close_torque_nm,
             learn,
             max_budget_s,
             extend_pos_force_close_timeout,
         } => {
             let parent_id = precheck_macro_child(inner, stamp, ctx, &spec, &start, None)
                 .map_err(|r| r.into_arm_error(inner))?;
-            inner.guard_next_macro_child(parent_id, spec.contact);
+            let checked = motion::CheckedCloseTorque::check(
+                inner.config.gripper_policy.as_ref(), request.command, request.grasp, close_torque_nm,
+            ).map_err(|reason| MotionError::InvalidCommand(reason.into()))?;
+            let prepared = inner.prepare_macro_gripper_child(
+                parent_id, request, max_budget_s, extend_pos_force_close_timeout, checked,
+            )?;
             let admitted = match consume_action_admission(inner, stamp, ctx.stop_generation) {
                 Ok(a) => a,
-                Err(r) => {
-                    inner.guard_next_macro_child(parent_id, None);
-                    return Err(r.into_arm_error(inner));
-                }
+                Err(r) => return Err(r.into_arm_error(inner)),
             };
-            let (dur, timeout_s, is_pf) = match SupervisorInner::start_macro_gripper_learning_within(
-                admitted,
-                parent_id,
-                request,
-                learn,
-                max_budget_s,
-                extend_pos_force_close_timeout,
-            ) {
-                Ok(v) => v,
-                Err(e) => {
-                    inner.guard_next_macro_child(parent_id, None);
-                    return Err(e);
-                }
-            };
+            let (this, proof) = admitted.consume()?;
+            this.guard_next_macro_child(parent_id, spec.contact);
+            let (dur, timeout_s, is_pf) = this.install_prepared_macro_gripper(&proof, parent_id, prepared, learn)?;
             let explicit_timeout = if is_pf {
                 Some(timeout_s + 10.0)
             } else {
@@ -5411,12 +5370,16 @@ fn install_macro_child_slot_rt(
             command,
             fraction,
             grasp,
+            close_torque_nm,
             speed,
             timeout_s,
             max_budget_s,
             extend_pos_force_close_timeout,
             ..
         } => {
+            let checked = motion::CheckedCloseTorque::check(
+                inner.config.gripper_policy.as_ref(), command.into(), grasp, close_torque_nm,
+            ).map_err(|_| CommitRefusal::code("INVALID_COMMAND"))?;
             if !speed.is_finite() || speed <= 0.0 {
                 return Err(CommitRefusal::code("INVALID_COMMAND"));
             }
@@ -5467,6 +5430,7 @@ fn install_macro_child_slot_rt(
                 close_cap,
             )?
             .with_ceiling_torque_estimate(ceiling_est);
+            motion.apply_checked_close_torque(checked);
             let is_pf = close_cap.is_some() && motion.is_closing();
             if is_pf && extend_pos_force_close_timeout && motion.request.timeout_s.is_some() {
                 motion.use_default_timeout();
@@ -5492,21 +5456,14 @@ fn install_macro_child_slot_rt(
             let target_g = motion.target;
             let is_open = matches!(motion.request.command, GripperCommand::Open);
             let wire_vel = motion.wire_velocity_ceiling();
-            inner.guard_next_macro_child(parent_id, spec.contact);
-            let admitted = match consume_action_admission(inner, stamp, ctx.stop_generation) {
-                Ok(a) => a,
-                Err(r) => {
-                    inner.guard_next_macro_child(parent_id, None);
-                    return Err(CommitRefusal::code(r.code));
-                }
-            };
+            let admitted = consume_action_admission(inner, stamp, ctx.stop_generation)
+                .map_err(|r| CommitRefusal::code(r.code))?;
             let (this, _proof) = admitted
                 .consume()
                 .map_err(|e| CommitRefusal::code(static_code(e.into())))?;
-            if let Err(e) = this.safety.mark_motion_started() {
-                this.guard_next_macro_child(parent_id, None);
-                return Err(CommitRefusal::code(static_code(ArmError::Safety(e))));
-            }
+            this.safety.mark_motion_started()
+                .map_err(|e| CommitRefusal::code(static_code(ArmError::Safety(e))))?;
+            this.guard_next_macro_child(parent_id, spec.contact);
             this.set_macro_sub_running(parent_id);
             let override_s = is_pf.then_some(mot_timeout_s + 10.0);
             let Some(ticket) = arm_child_deadline_clamped(this, parent_id, &spec, ctx.now, override_s) else {
@@ -5682,6 +5639,7 @@ pub fn commit_action(
                 )?,
                 StagedAction::Gripper {
                     learn: StagedLearn::Opening,
+                    close_torque_nm: None,
                     dof,
                     start,
                     command,

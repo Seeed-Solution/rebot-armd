@@ -488,9 +488,8 @@ impl SupervisorInner {
     /// `JointQuinticLimited` plans from the commanded state with `max_velocity` (0: the
     /// profile's); `duration_s` is the prepared estimate and is not enforced.
     pub fn commit_macro_child(admitted: Admitted<'_>, primitive: &crate::rt_core::ops::Primitive, now: Instant) -> Result<crate::rt_core::broker::ActionId, &'static str> {
-        let (this, proof) = admitted
-            .consume()
-            .map_err(|e| crate::rt_core::ops::static_code(e.into()))?;
+        admitted.verify_live().map_err(|e| crate::rt_core::ops::static_code(e.into()))?;
+        let this = &*admitted.inner;
         use crate::rt_core::ops::Primitive;
         let Some(spec) = primitive.child().copied() else { return Err("INVALID_COMMAND"); };
         let start = match primitive {
@@ -505,8 +504,8 @@ impl SupervisorInner {
         // Zero-allocation stale-J7 fast-fail before entering `commit_child_install` (preserves
         // exact refusal precedence while keeping `armd-control` strictly 0 alloc / 0 free).
         match primitive {
-            Primitive::Gripper { .. } => {
-                this.commit_child_checks(&spec, start, None)?;
+            Primitive::Gripper { fraction, speed, grasp, .. } => {
+                let id = this.commit_child_checks(&spec, start, None)?;
                 if this.config.gripper_index().is_none() || this.config.gripper_policy.is_none() {
                     return Err("UNSUPPORTED");
                 }
@@ -516,6 +515,15 @@ impl SupervisorInner {
                 }
                 this.action_preconditions_static()?;
                 this.check_pos_force_gripper_fresh_static()?;
+                let command = if *grasp && *fraction <= 0.0 { GripperCommand::Close } else if !*grasp && *fraction >= 1.0 { GripperCommand::Open } else { GripperCommand::Move };
+                let request = GripperRequest { command, fraction: (command == GripperCommand::Move).then_some(f64::from(*fraction)), grasp: *grasp,
+                    speed: f64::from(*speed), timeout_s: Some(spec.timeout_s), tag: None };
+                let prepared = this.prepare_macro_gripper_child(id, request, None, false, None)
+                    .map_err(crate::rt_core::ops::static_code)?;
+                let (this, proof) = admitted.consume().map_err(|e| crate::rt_core::ops::static_code(e.into()))?;
+                return this.commit_child_install(spec, start, None, now, move |this, id| {
+                    this.install_prepared_macro_gripper(&proof, id, prepared, crate::motion::LearnMode::Opening).map(drop)
+                });
             }
             Primitive::JointQuinticLimited { dof, q, .. } => {
                 this.commit_child_checks(&spec, start, None)?;
@@ -551,6 +559,7 @@ impl SupervisorInner {
             }
             _ => {}
         }
+        let (this, proof) = admitted.consume().map_err(|e| crate::rt_core::ops::static_code(e.into()))?;
         let primitive = *primitive;
         let hold_j7 = match primitive {
             Primitive::CartesianPath { .. } => this.config.gripper_index(),
@@ -563,12 +572,6 @@ impl SupervisorInner {
                     if max_velocity[i] > 0.0 { l.max_velocity = l.max_velocity.min(max_velocity[i]); }
                 }
                 this.install_macro_quintic_inner(&proof, id, q[..usize::from(dof)].to_vec(), &limits, None).map(drop)
-            }
-            Primitive::Gripper { fraction, speed, grasp, .. } => {
-                let command = if grasp && fraction <= 0.0 { GripperCommand::Close } else if !grasp && fraction >= 1.0 { GripperCommand::Open } else { GripperCommand::Move };
-                let request = GripperRequest { command, fraction: (command == GripperCommand::Move).then_some(f64::from(fraction)), grasp,
-                    speed: f64::from(speed), timeout_s: Some(spec.timeout_s), tag: None };
-                this.start_macro_gripper_learning_within_inner(&proof, id, request, crate::motion::LearnMode::Opening, None, false).map(drop)
             }
             Primitive::CartesianPath { waypoints, speed_mps, .. } => {
                 let w = waypoints[0];
@@ -900,11 +903,19 @@ impl SupervisorInner {
     /// [`Self::start_macro_gripper_within`] with an explicit baseline [`crate::motion::LearnMode`].
     #[doc(hidden)]
     pub fn start_macro_gripper_learning_within(admitted: Admitted<'_>, id: u64, request: GripperRequest, learn: crate::motion::LearnMode, max_budget_s: Option<f64>, extend_pos_force_close_timeout: bool) -> Result<(f64, f64, bool), ArmError> {
+        admitted.verify_live()?;
+        let prepared = admitted.inner.prepare_macro_gripper_child(
+            id, request, max_budget_s, extend_pos_force_close_timeout, None,
+        )?;
         let (this, proof) = admitted.consume()?;
-        this.start_macro_gripper_learning_within_inner(&proof, id, request, learn, max_budget_s, extend_pos_force_close_timeout)
+        this.install_prepared_macro_gripper(&proof, id, prepared, learn)
     }
 
-    pub(crate) fn start_macro_gripper_learning_within_inner(&mut self, _proof: &crate::supervisor::AdmittedProof, id: u64, request: GripperRequest, learn: crate::motion::LearnMode, max_budget_s: Option<f64>, extend_pos_force_close_timeout: bool) -> Result<(f64, f64, bool), ArmError> {
+    /// Check the live parent, feedback and budget without consuming admission or replacing its guard.
+    pub(crate) fn prepare_macro_gripper_child(
+        &self, id: u64, request: GripperRequest, max_budget_s: Option<f64>,
+        extend_pos_force_close_timeout: bool, close_torque_nm: Option<crate::motion::CheckedCloseTorque>,
+    ) -> Result<(GripperMotion, bool), ArmError> {
         let epoch = self.macro_sub_ready(id)?;
         let gripper_idx = self.config.gripper_index().ok_or_else(|| {
             MotionError::Unsupported("Gripper actions need a profile with a gripper joint".into())
@@ -922,6 +933,7 @@ impl SupervisorInner {
             request, policy, self.config.limits[gripper_idx].clone(),
             self.commanded_positions[gripper_idx], gripper_idx, close_cap,
         )?.with_ceiling_torque_estimate(ceiling_est);
+        motion.apply_checked_close_torque(close_torque_nm);
         let is_pos_force_close = close_cap.is_some() && motion.is_closing();
         if is_pos_force_close && extend_pos_force_close_timeout && motion.request.timeout_s.is_some() {
             motion.use_default_timeout();
@@ -940,6 +952,16 @@ impl SupervisorInner {
                 )).into());
             }
         }
+        Ok((motion, is_pos_force_close))
+    }
+
+    pub(crate) fn install_prepared_macro_gripper(
+        &mut self, _proof: &crate::supervisor::AdmittedProof, id: u64,
+        (motion, is_pos_force_close): (GripperMotion, bool), learn: crate::motion::LearnMode,
+    ) -> Result<(f64, f64, bool), ArmError> {
+        let duration = motion.expected_duration();
+        let timeout_s = motion.timeout_s;
+        let gripper_idx = motion.gripper_index;
         self.safety.mark_motion_started()?;
         let baseline = self.gripper_baseline_for_motion();
         let motion = motion.with_baseline(baseline, learn);

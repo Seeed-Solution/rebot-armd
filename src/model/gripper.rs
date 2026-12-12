@@ -204,6 +204,19 @@ pub struct GripperPolicy {
 pub const DEFAULT_CLOSE_SPEED_RAD_S: f32 = 0.3;
 
 impl GripperPolicy {
+    /// Validate the per-grasp request against the current tool before planning and again at commit.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn validate_close_torque_override(&self, close_torque_nm: Option<f32>) -> Result<(), &'static str> {
+        let Some(req) = close_torque_nm else { return Ok(()); };
+        let Some(cap) = self.max_close_torque_nm else {
+            return Err("close_torque_nm requires a profile with max_close_torque_nm");
+        };
+        if !req.is_finite() || req <= 0.0 || !(self.holding_torque_nm..=cap).contains(&req) {
+            return Err("close_torque_nm must be positive and within holding_torque_nm..=max_close_torque_nm");
+        }
+        Ok(())
+    }
+
     /// `close_speed_rad_s` or [`DEFAULT_CLOSE_SPEED_RAD_S`] (rad/s).
     pub fn close_speed(&self) -> f64 { f64::from(self.close_speed_rad_s.unwrap_or(DEFAULT_CLOSE_SPEED_RAD_S)) }
 

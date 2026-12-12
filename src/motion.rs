@@ -1812,8 +1812,8 @@ impl GripperContactDetector {
         }
     }
 }
-/// Squeeze after a torque cap trip: press in from the measured position, reaching squeeze_rad
-/// in half the squeeze window (settle_ms), until |τ| reaches this fraction of the cap (or squeeze_rad past the measured position).
+/// Nominal squeeze hold torque after a trip, as a fraction of the cap. Low caps
+/// also account for the policy's holding torque threshold.
 pub const SQUEEZE_RAMP_FRACTION: f32 = 0.6;
 pub const SETTLE_MAX_S: f64 = 2.0;
 
@@ -2093,13 +2093,18 @@ impl CapRamp {
     /// Step (rad, >= 0, in the closing direction) for the current |τ| toward `hold_nm`, at most
     /// `max_step`; 0 at or above `hold_nm - CAP_RAMP_MARGIN_NM` or once exhausted.
     pub fn step(&mut self, tau_abs: f32, hold_nm: f32, max_step: f32) -> f32 {
+        self.step_with_margin(tau_abs, hold_nm, max_step, CAP_RAMP_MARGIN_NM)
+    }
+
+    /// As [`Self::step`], with a stopping margin in N·m specific to the hold target.
+    fn step_with_margin(&mut self, tau_abs: f32, hold_nm: f32, max_step: f32, margin_nm: f32) -> f32 {
         if self.last_step > 1e-6 && tau_abs.is_finite() {
             let k_obs = (tau_abs - self.last_tau) / self.last_step;
             if k_obs.is_finite() { self.k_est = self.k_est.max(k_obs.min(CAP_RAMP_K_MAX)); }
         }
         self.last_tau = tau_abs;
         let room = hold_nm - tau_abs;
-        let dq = if self.exhausted() || !tau_abs.is_finite() || room <= CAP_RAMP_MARGIN_NM { 0.0 } else { (room / self.k_est).min(max_step).max(0.0) };
+        let dq = if self.exhausted() || !tau_abs.is_finite() || room <= margin_nm { 0.0 } else { (room / self.k_est).min(max_step).max(0.0) };
         self.last_step = dq;
         dq
     }
@@ -2110,47 +2115,10 @@ impl CapRamp {
 #[cfg(not(target_arch = "wasm32"))]
 pub const GRIPPER_SQUEEZE_SAMPLE_CAP: usize = 256;
 
-/// Bounded, inline, zero-allocation sample ring for `GripPhase::Squeeze`.
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct SqueezeSamples {
-    buf: [f32; GRIPPER_SQUEEZE_SAMPLE_CAP],
-    len: usize,
-    stride: usize,
-    offered: usize,
-}
-
+mod squeeze;
 #[cfg(not(target_arch = "wasm32"))]
-impl SqueezeSamples {
-    fn new() -> Self {
-        Self { buf: [0.0; GRIPPER_SQUEEZE_SAMPLE_CAP], len: 0, stride: 1, offered: 0 }
-    }
-
-    fn push(&mut self, value: f32) {
-        self.offered += 1;
-        if !(self.offered - 1).is_multiple_of(self.stride) {
-            return;
-        }
-        if self.len == GRIPPER_SQUEEZE_SAMPLE_CAP {
-            for i in 0..GRIPPER_SQUEEZE_SAMPLE_CAP / 2 {
-                self.buf[i] = self.buf[2 * i];
-            }
-            self.len = GRIPPER_SQUEEZE_SAMPLE_CAP / 2;
-            self.stride = self.stride.saturating_mul(2).max(1);
-        }
-        self.buf[self.len] = value;
-        self.len += 1;
-    }
-
-    fn median_in_place(&mut self) -> f32 {
-        if self.len == 0 {
-            return 0.0;
-        }
-        // `sort_unstable_by` sorts in place with O(1) stack space and zero heap allocation.
-        self.buf[..self.len].sort_unstable_by(|a, b| a.total_cmp(b));
-        self.buf[self.len / 2]
-    }
-}
+use squeeze::SqueezeWindow;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -2161,14 +2129,12 @@ enum GripPhase {
     /// settle timer once `hold` (or `advance_budget_s`) is reached, and bounded inline samples of
     /// |τ_gripper| and |load_gripper|.
     /// `ramp`: the squeeze started at the measured position after a torque cap trip and
-    /// presses in (squeeze_rad over half the window) until the torque reaches SQUEEZE_RAMP_FRACTION of the cap.
+    /// presses in (squeeze_rad over half the window) toward a hold torque below the cap.
     Squeeze {
         hold: f32,
         advance_elapsed: f64,
         advance_budget_s: f64,
-        elapsed: f64,
-        taus: SqueezeSamples,
-        loads: SqueezeSamples,
+        window: SqueezeWindow,
         ramp: bool,
         cap_ramp: CapRamp,
     },
@@ -2224,6 +2190,30 @@ pub struct GripperMotion {
     window_unloaded: bool,
     /// Stiffness estimate of the supervisor's torque-cap latch ([`Self::set_cap_stiffness`]).
     cap_k: Option<f32>,
+    /// The low-cap recovery window applies only to a grasp that explicitly lowered its limit.
+    reduced_close_cap: bool,
+}
+
+/// Validated against the live tool before the owner consumes admission or sets a child guard.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct CheckedCloseTorque(f32);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CheckedCloseTorque {
+    pub(crate) fn check(
+        policy: Option<&GripperPolicy>,
+        command: GripperCommand,
+        grasp: bool,
+        requested: Option<f32>,
+    ) -> Result<Option<Self>, &'static str> {
+        let Some(cap) = requested else { return Ok(None); };
+        if command != GripperCommand::Close || !grasp {
+            return Err("close_torque_nm requires a grasp close");
+        }
+        let policy = policy.ok_or("close_torque_nm requires a gripper policy")?;
+        policy.validate_close_torque_override(Some(cap))?;
+        Ok((policy.max_close_torque_nm != Some(cap)).then_some(Self(cap)))
+    }
 }
 
 /// Which finished gripper moves are offered to the free-motion baseline.
@@ -2319,7 +2309,7 @@ impl GripperMotion {
             baseline: None, learn: LearnMode::Off, samples: None, staged_learning: None,
             last_contact: None, loaded: false, learned: None,
             extendable: false, hard_timeout_s: 0.0, progress_ref: (0.0, start),
-            window_unloaded: true, cap_k: None,
+            window_unloaded: true, cap_k: None, reduced_close_cap: false,
         };
         m.extendable = m.request.timeout_s.is_none();
         m.timeout_s = m.request.timeout_s.unwrap_or_else(|| m.default_timeout_s());
@@ -2400,6 +2390,7 @@ impl GripperMotion {
         self.progress_ref = (0.0, start);
         self.window_unloaded = true;
         self.cap_k = None;
+        self.reduced_close_cap = false;
         Ok(())
     }
 
@@ -2467,7 +2458,7 @@ impl GripperMotion {
             baseline: None, learn: LearnMode::Off, samples: None, staged_learning: None,
             last_contact: None, loaded: false, learned: None,
             extendable: false, hard_timeout_s: 0.0, progress_ref: (0.0, start),
-            window_unloaded: true, cap_k: None,
+            window_unloaded: true, cap_k: None, reduced_close_cap: false,
         };
         m.extendable = m.request.timeout_s.is_none();
         m.timeout_s = m.request.timeout_s.unwrap_or_else(|| m.default_timeout_s());
@@ -2477,6 +2468,25 @@ impl GripperMotion {
             m.timeout_s
         };
         Ok(m)
+    }
+
+    /// Lower a grasp close limit on the motion's private policy before either owner installs it.
+    pub fn apply_close_torque_override(&mut self, close_torque_nm: Option<f32>) -> Result<(), &'static str> {
+        let checked = CheckedCloseTorque::check(
+            Some(&self.policy), self.request.command, self.request.grasp, close_torque_nm,
+        )?;
+        self.apply_checked_close_torque(checked);
+        Ok(())
+    }
+
+    pub(crate) fn apply_checked_close_torque(&mut self, checked: Option<CheckedCloseTorque>) {
+        let Some(CheckedCloseTorque(cap)) = checked else { return; };
+        self.policy.max_close_torque_nm = Some(cap);
+        if let Some(contact) = self.policy.contact_torque_nm.as_mut() {
+            let threshold = (cap * 0.75).max(self.policy.holding_torque_nm).min(cap * 0.95);
+            *contact = contact.min(threshold);
+        }
+        self.reduced_close_cap = true;
     }
 
     /// Switch from an explicit caller timeout to the unified derived default deadline.
@@ -2729,11 +2739,12 @@ impl GripperMotion {
         let contact_stop = self.contact_stop();
         let yielded = self.contact_yielded(m_g, tau_g, ctx.torque_feedback);
         let mut rearm = false;
-        // the deadline covers the squeeze too (with its rearms): past it the action fails; a
-        // squeeze keeps its hold (wire-stepped in pos_force so no speed ceiling is exceeded)
-        if self.elapsed > self.timeout_s {
-            if let GripPhase::Squeeze { hold, .. } = &self.phase {
+        if let GripPhase::Squeeze { hold, advance_elapsed, advance_budget_s, window, ramp, cap_ramp } = &mut self.phase {
+            let impact = self.reduced_close_cap && force_cap.is_some_and(|cap| tau_g.abs() > cap);
+            // A timeout must not restore the squeeze lead after a reduced-cap trip.
+            if self.elapsed > self.timeout_s {
                 let next_q = match self.planned_vel_raw {
+                    _ if impact => m_g,
                     Some(raw) => Self::step_pos_force_advance(q_g, *hold, dir, raw, ctx.dt),
                     None => *hold,
                 };
@@ -2749,8 +2760,9 @@ impl GripperMotion {
                     },
                 };
             }
-        }
-        if let GripPhase::Squeeze { hold, advance_elapsed, advance_budget_s, elapsed, taus, loads, ramp, cap_ramp } = &mut self.phase {
+            if impact {
+                window.impact(!*ramp);
+            }
             // torque cap: over it the squeeze holds the measured jaw and ramps in again on CapRamp
             if let Some(cap) = force_cap {
                 let hold_press = (*hold - m_g) * dir;
@@ -2764,14 +2776,21 @@ impl GripperMotion {
                 };
                 if tau_g.abs() > cap {
                     // over the cap: hold the measured jaw (no press), like the supervisor's latch,
-                    // then press in again on the stiffness-sized ramp (CapRamp) up to
-                    // SQUEEZE_RAMP_FRACTION of the cap; after CAP_RAMP_MAX_TRIPS trips it holds
+                    // then press in again on the stiffness-sized ramp up to the hold target
                     if *ramp { cap_ramp.trip(tau_g.abs(), active_press.max(0.0)); } else { *cap_ramp = CapRamp::from_trip(tau_g.abs(), active_press.max(0.0)); }
                     if hold_press > 0.0 { *hold = m_g; }
                     *ramp = true;
                 } else if *ramp && hold_press < squeeze_rad {
                     let max_step = ((ramp_rate * ctx.dt) as f32).min(squeeze_rad - hold_press);
-                    *hold += dir * cap_ramp.step(tau_g.abs(), SQUEEZE_RAMP_FRACTION * cap, max_step);
+                    let target = SQUEEZE_RAMP_FRACTION * cap;
+                    let step = if self.reduced_close_cap {
+                        let hold_target = target.max(self.policy.holding_torque_nm * 2.0).min(cap * 0.85);
+                        let margin = CAP_RAMP_MARGIN_NM.min((hold_target - self.policy.holding_torque_nm).max(0.01) * 0.4);
+                        cap_ramp.step_with_margin(tau_g.abs(), hold_target, max_step, margin)
+                    } else {
+                        cap_ramp.step(tau_g.abs(), target, max_step)
+                    };
+                    *hold += dir * step;
                 }
             }
             let next_q = match self.planned_vel_raw {
@@ -2782,14 +2801,18 @@ impl GripperMotion {
                 positions[idx] = next_q;
             }
             let cmd_reached = (next_q - *hold).abs() <= 1e-4;
-            if cmd_reached || *advance_elapsed >= *advance_budget_s - 1e-9 {
-                *elapsed += ctx.dt;
-                taus.push(tau_g.abs());
-                loads.push(ctx.loads.get(idx).copied().unwrap_or(0.0).abs());
-            } else {
-                *advance_elapsed += ctx.dt;
+            let recovering = self.reduced_close_cap && *ramp;
+            let rebuilding = tau_g.abs() < self.policy.holding_torque_nm
+                && (*hold - m_g) * dir < squeeze_rad - 1e-4
+                && !cap_ramp.exhausted();
+            if !(impact || recovering && window.waiting(ctx.dt, rebuilding)) {
+                if (recovering && window.started()) || cmd_reached || *advance_elapsed >= *advance_budget_s - 1e-9 {
+                    window.record(ctx.dt, tau_g, ctx.loads.get(idx).copied().unwrap_or(0.0));
+                } else {
+                    *advance_elapsed += ctx.dt;
+                }
             }
-            let window_done = *elapsed * 1000.0 >= self.policy.settle_ms as f64 - 1e-6;
+            let window_done = window.complete(self.policy.settle_ms);
             // The contact gave way: the squeeze, limited to the contact stop, ends with the jaw
             // past the contact and little torque, so the object turned or slid in the jaws (a box
             // closed on across its corners squares up) and the hold would grip with about 0 N·m.
@@ -2807,10 +2830,9 @@ impl GripperMotion {
             if idx < positions.len() { positions[idx] = m_g; }
             return StepOut { positions, velocities, status: StepStatus::Running, progress: progress_of(m_g), clear_gripper_stall: true };
         }
-        if let GripPhase::Squeeze { elapsed, taus, loads, .. } = &mut self.phase {
-            let status = if *elapsed * 1000.0 >= self.policy.settle_ms as f64 - 1e-6 {
-                let tau = taus.median_in_place();
-                let median_abs_load = loads.median_in_place();
+        if let GripPhase::Squeeze { window, .. } = &mut self.phase {
+            let status = if window.complete(self.policy.settle_ms) {
+                let (tau, median_abs_load) = window.medians();
                 let gap = (self.policy.closed_rad - m_g) * self.close_dir();
                 let holding = match self.policy.holding_mode {
                     HoldingMode::TorqueAndGap => ctx.torque_feedback && gap >= self.policy.holding_gap_rad && tau >= self.policy.holding_torque_nm,
@@ -2958,9 +2980,7 @@ impl GripperMotion {
                     hold,
                     advance_elapsed: 0.0,
                     advance_budget_s,
-                    elapsed: 0.0,
-                    taus: SqueezeSamples::new(),
-                    loads: SqueezeSamples::new(),
+                    window: SqueezeWindow::new(self.reduced_close_cap && ramp),
                     ramp,
                     cap_ramp,
                 };
@@ -3454,120 +3474,4 @@ pub struct EstimateEntry {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::kinematics;
-    use crate::model::ArmConfig;
-
-    fn inspect_input_with_tcp(tcp_offset: [f64; 3]) -> PlanInput {
-        let mut config = ArmConfig::rebot_dm();
-        config.tcp_offset = tcp_offset;
-        config.rebuild_effective_check_points().unwrap();
-        let q0 = [0.0, -1.167, -1.565, 1.435, 0.0, 0.0];
-        PlanInput {
-            epoch: 1,
-            workspace_revision: 0,
-            q0,
-            j7: 0.0,
-            limits: config.limits.clone(),
-            speed_cap: config.speed_cap,
-            arm: config.arm_model.clone(),
-            ws: config.workspace.clone(),
-            cam: config.camera_mount.clone(),
-            power: None,
-            static_restricted: false,
-            tcp_offset,
-            goal_frame: GoalFrame::Tcp,
-        }
-    }
-
-    #[test]
-    fn stationary_tcp_pitch_rotation_keeps_tcp_position_invariant() {
-        let tcp_offset = [0.04, 0.0, 0.0];
-        let input = inspect_input_with_tcp(tcp_offset);
-        let start_tcp = start_pose(&input);
-        let start_end = input.arm.fk(&input.q0);
-        let dr = kinematics::rpy_to_r(0.0, 0.25, 0.0);
-        let goal_tcp = Pose::new(kinematics::mat_mul(&start_tcp.r, &dr), start_tcp.p);
-        let path = plan_cartesian_opts(
-            &input,
-            goal_tcp,
-            Speed::default(),
-            PathOpts::default(),
-        )
-        .expect("stationary TCP pitch rotation must succeed");
-        assert!(path.q.len() >= 3);
-        for (i, q_f32) in path.q.iter().enumerate() {
-            let q: [f64; 6] = std::array::from_fn(|j| f64::from(q_f32[j]));
-            let p_tcp = end_to_tcp(&input.arm.fk(&q), &tcp_offset).p;
-            let err = kinematics::norm(&kinematics::sub(&p_tcp, &start_tcp.p));
-            assert!(
-                err < kinematics::PAR.tol_pos,
-                "sample {i} TCP drifted by {err:.6} m >= tol_pos"
-            );
-        }
-        let final_q: [f64; 6] = std::array::from_fn(|j| f64::from(path.last()[j]));
-        let end_disp = kinematics::norm(&kinematics::sub(&input.arm.fk(&final_q).p, &start_end.p));
-        assert!(
-            end_disp > 0.005,
-            "end_link must orbit around TCP pivot, moved only {end_disp:.5} m"
-        );
-    }
-
-    #[test]
-    fn move_relative_camera_frame_keeps_raw_end_link_camera_axes() {
-        let mut input = inspect_input_with_tcp([0.05, 0.0, 0.0]);
-        input.cam.rot_deg = 90.0;
-        input.cam.tilt_deg = 0.0;
-        let start_end = input.arm.fk(&input.q0);
-        let start_tcp = end_to_tcp(&start_end, &input.tcp_offset);
-        let rec = input.arm.r_end_cam(&input.cam, f64::from(input.cam.tilt_deg));
-        let rc = kinematics::cam_rotation(&start_end, &rec);
-        let dz_cam = 0.02;
-        let spec = GoalSpec::Relative {
-            frame: RelFrame::Camera,
-            d: [0.0, 0.0, dz_cam],
-            dyaw: 0.0,
-            dpitch: 0.0,
-            droll: 0.0,
-            level: false,
-            auto_yaw: None,
-        };
-        let (goal, opts) = resolve_goal_opts(&input, &spec);
-        let path = plan_cartesian_opts(&input, goal, Speed::default(), opts)
-            .expect("camera-frame relative move with TCP offset must succeed");
-        let final_q: [f64; 6] = std::array::from_fn(|j| f64::from(path.last()[j]));
-        let actual_delta = kinematics::sub(
-            &end_to_tcp(&input.arm.fk(&final_q), &input.tcp_offset).p,
-            &start_tcp.p,
-        );
-        let z_cam = kinematics::column(&rc, 2);
-        let expected_delta = [z_cam[0] * dz_cam, z_cam[1] * dz_cam, z_cam[2] * dz_cam];
-        let diff = kinematics::norm(&kinematics::sub(&actual_delta, &expected_delta));
-        assert!(diff < 1e-3, "camera-axis displacement diff={diff:.6}");
-    }
-
-    #[test]
-    fn max_reach_checks_tcp_offset_when_nonzero() {
-        let mut input = inspect_input_with_tcp([0.05, 0.0, 0.0]);
-        // At q = [0; 6] (HOME), end_link +X points radially forward (+X_base), so tcp_offset increases reach.
-        input.q0 = [0.0; 6];
-        let end_pose = input.arm.fk(&input.q0);
-        let end_r = kinematics::shoulder_reach_from(&end_pose.p, &kinematics::SHOULDER_RZ);
-        let tcp_p = end_to_tcp(&end_pose, &input.tcp_offset).p;
-        let tcp_r = kinematics::shoulder_reach_from(&tcp_p, &kinematics::SHOULDER_RZ);
-        assert!(tcp_r > end_r + 0.04, "end_r={end_r:.4}, tcp_r={tcp_r:.4}");
-        let mut ws = input.ws.unwrap();
-        ws.max_reach_m = Some(((end_r + tcp_r) * 0.5) as f32);
-        let viol = kinematics::workspace_violation_pose_at_tcp(
-            &end_pose,
-            &ws,
-            &input.cam,
-            kinematics::SHOULDER_RZ,
-            &input.tcp_offset,
-        );
-        let w = viol.worst.expect("tcp_origin must trigger reach violation");
-        assert_eq!(w.limit, "reach");
-        assert!((w.value - tcp_r).abs() < 1e-6);
-    }
-}
+mod tests;

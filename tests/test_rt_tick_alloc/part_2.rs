@@ -113,9 +113,10 @@ fn gripper_short_stall_error_and_grasp_squeeze_settle_are_zero_alloc() {
     )
     .unwrap();
 
+    grasp_gm.apply_close_torque_override(Some(0.30)).unwrap();
     commanded[g_idx] = -2.0;
     measured[g_idx] = -2.0;
-    torques[g_idx] = 0.72;
+    torques[g_idx] = 0.24;
     let enter_ctx = StepCtx {
         dt: 0.01,
         time_scale: 1.0,
@@ -142,7 +143,13 @@ fn gripper_short_stall_error_and_grasp_squeeze_settle_are_zero_alloc() {
     let mut total_f = 0u64;
     for tick in 0..800 {
         commanded[g_idx] = out.positions[g_idx];
-        torques[g_idx] = 0.65 + ((tick % 7) as f32) * 0.02;
+        // Wire advance, cap trip, unloaded ramp ticks, then a full settle window.
+        torques[g_idx] = match tick {
+            0..=3 => 0.24,
+            4 => 0.32,
+            5..=14 => 0.0,
+            _ => 0.12 + ((tick % 7) as f32) * 0.005,
+        };
         let sq_ctx = StepCtx {
             dt: 0.01,
             time_scale: 1.0,

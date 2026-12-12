@@ -782,6 +782,7 @@ async fn b2_pr_p_gripper_refusals_missing_torque_feedback_and_zero_quantized_spe
     s_arr[..snap.commanded_positions.len()].copy_from_slice(&snap.commanded_positions);
     let mut slot = PlanSlot::default();
     slot.set(Primitive::Action(StagedAction::Gripper {
+        close_torque_nm: None,
         learn: armd::rt_core::requests::actions::StagedLearn::Opening,
         child: None,
         dof: snap.commanded_positions.len() as u8,
@@ -878,6 +879,7 @@ async fn b2_pr_p_gripper_refusals_missing_torque_feedback_and_zero_quantized_spe
     s_arr2[..snap2.commanded_positions.len()].copy_from_slice(&snap2.commanded_positions);
     let mut slot2 = PlanSlot::default();
     slot2.set(Primitive::Action(StagedAction::Gripper {
+        close_torque_nm: None,
         learn: armd::rt_core::requests::actions::StagedLearn::Opening,
         child: None,
         dof: snap2.commanded_positions.len() as u8,

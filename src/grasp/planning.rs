@@ -22,6 +22,7 @@ pub struct GraspRequest {
     pub label: String,
     pub box_norm: [f64; 4],
     pub frame_id: Option<u64>,
+    pub close_torque_nm: Option<f32>,
     /// Effective setup: base, then the task's overrides, then the request's (no `tasks`).
     pub setup: GraspSetup,
     pub tag: Option<String>,
@@ -41,7 +42,7 @@ pub struct GraspRequest {
     pub measurement_ref: Option<String>,
 }
 
-/// Body of `/api/v1/action/grasp`: `{label, box_norm, frame_id?, ts_ms?, task?, overrides?, tag?}`.
+/// Body of `/api/v1/action/grasp`: `{label, box_norm, frame_id?, ts_ms?, task?, overrides?, tag?, close_torque_nm?}`.
 /// The setup is `base`, then the overrides of `task`, then `overrides`.
 pub fn parse_grasp(body: &Value, base: &GraspSetup) -> Result<GraspRequest, MotionError> {
     let bad = |m: &str| MotionError::InvalidCommand(m.to_string());
@@ -88,8 +89,14 @@ pub fn parse_grasp(body: &Value, base: &GraspSetup) -> Result<GraspRequest, Moti
     };
     let approach = crate::backlash::parse_request(body)?;
     let measurement_ref = super::multiview::parse_measurement_ref(body)?;
+    let close_torque_nm = match body.get("close_torque_nm") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_f64().map(|n| n as f32).filter(|n| n.is_finite() && *n > 0.0)
+            .ok_or_else(|| bad("close_torque_nm must be a positive finite number"))?),
+    };
     Ok(GraspRequest {
         label,
+        close_torque_nm,
         box_norm,
         frame_id,
         setup,
@@ -481,6 +488,13 @@ fn prepare_from_env_parts(
     let adaptive = request.planner == Planner::Adaptive;
     let source = request.planner_source;
     check_availability(&request, &env.config).map_err(|e| if adaptive { adaptive_planner_err("snapshot", source, e) } else { e })?;
+    if request.close_torque_nm.is_some() {
+        let policy = env.config.gripper_policy.as_ref()
+            .filter(|_| env.config.active_tool.kind == "gripper")
+            .ok_or_else(|| MotionError::Unsupported("close_torque_nm requires a gripper tool".into()))?;
+        policy.validate_close_torque_override(request.close_torque_nm)
+            .map_err(|why| MotionError::InvalidCommand(why.into()))?;
+    }
     check_static_task_requirements(&request)?;
     let input = plan_input().map_err(|e| if adaptive { adaptive_planner_err("request", source, e) } else { e })?;
     let mut pending = PendingGrasp {

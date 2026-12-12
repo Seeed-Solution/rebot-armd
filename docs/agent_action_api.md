@@ -34,7 +34,7 @@ WS 正常路由时，未知帧的 `generation` 缺失、无效或为 0 时，若
 | `/api/v1/action/gripper` | `{"command":"open"\|"close"\|"move", "fraction":0..1? (move only; 0 closed, 1 open), "grasp":bool? (close only, default true), "speed":rad/s? (≤2.0, default 1.0), "timeout_s":? (≤30; default max(6, expected duration + 2 s), expected duration = travel / speed + 0.5 s + settle_ms, e.g. 8.5 s for the full 5.7 rad stroke at 1 rad/s; an explicit value applies as given), "tag"?}` |
 | `/api/v1/action/gripper_zero_check` | `{"store_offset":bool? (default false), "threshold_rad":float? (default 0.10), "tag":str?}` — see [Gripper zero check and calibration](#gripper-zero-check-and-calibration--夹爪零位检查与标定) |
 | `/api/v1/gripper/calibration` | `{"offset_rad":float?, "jaw_opening":{"points":[[rad,m],...],"calibrated":bool?}?}` (WS command, lease required; REST `GET` exposed without lease) — see [Gripper zero check and calibration](#gripper-zero-check-and-calibration--夹爪零位检查与标定) |
-| `/api/v1/action/grasp` | `{"label":str, "box_norm":[x0,y0,x1,y1], "frame_id":int?, "ts_ms":number?, "overrides":{setup fields}?, "dry_run":bool? (default false), "approach":"same_side"\|"direct"?, "tag"?}` — see [Grasp](#grasp--点框抓取) |
+| `/api/v1/action/grasp` | `{"label":str, "box_norm":[x0,y0,x1,y1], "frame_id":int?, "ts_ms":number?, "close_torque_nm":number?, "overrides":{setup fields}?, "dry_run":bool? (default false), "approach":"same_side"\|"direct"?, "tag"?}` — see [Grasp](#grasp--点框抓取) |
 | `/api/v1/grasp/setup` | grasp setup patch, see [Grasp setup](#grasp-setup--抓取设置) (not an action: acknowledged without `action_id`) |
 | `/api/v1/grasp/measure` | `{"label"?, "min_score"?, "pipelines"?}` — depth measurement at the current pose, no lease, no motion; see [Depth measurement](#depth-measurement--深度测量) |
 | `/api/v1/action/measure_multiview` | `{"label"?, "min_score"?, "target": {"box_norm", "frame_id"?}?, "views": 2..5?, "baseline_m": 0.03..0.12?, "speed_scale": 0.1..0.5?, "return_to_start": bool?, "settle_min_s": 0.5..3.0?}` — motion-stereo measurement from views around the object (lease, operator session); see [Multi-view measurement](#multi-view-measurement--多视角测量) |
@@ -289,6 +289,10 @@ armd 根据实测关节力矩、速度和数据手册电机参数估算电机电
 `/api/v1/action/grasp` 抓取用户在画面中选中的物体：请求给出检测框（归一化 `box_norm`、类别 `label`，可选帧号），动作完成后物体被抬起，或以失败码结束。
 
 Needs a 7-DOF profile with `kinematics`, `gripper_policy` and `grasp` (the built-in `rebot-dm` has all three); otherwise `UNSUPPORTED`.
+
+For gripper grasps, optional `close_torque_nm` sets the closing torque limit in N·m for this grasp, including any regrip. Both top-down and adaptive grasps accept positive values from `holding_torque_nm` through `max_close_torque_nm` inclusive. Omit it or pass `null` to use the tool profile. Suction tools and profiles without a closing limit reject an override. The request never changes the stored profile. The software reacts to measured torque, so the initial contact peak can exceed the limit. A limit near the lower bound may leave too little torque to confirm a hold after contact.
+
+夹爪抓取可用 `close_torque_nm` 设置单次抓取的闭合力矩上限（N·m），同次重新夹持也沿用该限制。俯抓和自适应抓取都接受 `holding_torque_nm` 至 `max_close_torque_nm` 之间的正值，含两端。省略或传入 `null` 时沿用工具配置。吸盘和未配置闭合上限的工具拒绝指定此值。请求不会写入工具配置。软件根据实测力矩响应，接触瞬间的峰值可能超过上限。上限接近下界时，接触后恢复的力矩可能不足以确认夹持。
 
 ### Before the ack / 应答之前
 

@@ -868,6 +868,188 @@ fn very_stiff_grasp_stays_under_the_cap_after_the_impact() {
     }
 }
 
+#[test]
+fn grasp_close_cap_checks_both_owner_constructors_before_any_change() {
+    use armd::motion::GripperMotion;
+
+    let profile = GripperPolicy::rebot_dm();
+    let limit = ArmConfig::rebot_dm().limits[6].clone();
+    for rt in [false, true] {
+        let build = |policy, grasp| {
+            let request = close(grasp);
+            if rt {
+                GripperMotion::try_with_close_speed_limit_static(request, policy, limit.clone(), -2.0, 0, None).unwrap()
+            } else {
+                GripperMotion::try_with_close_speed_limit(request, policy, limit.clone(), -2.0, 0, None).unwrap()
+            }
+        };
+        let mut motion = build(profile.clone(), true);
+        motion.apply_close_torque_override(None).unwrap();
+        motion.apply_close_torque_override(Some(1.0)).unwrap();
+        assert_eq!(motion.policy, profile);
+        for invalid in [f32::NAN, f32::INFINITY, 0.0, -0.1, 0.01, 1.01] {
+            assert!(motion.apply_close_torque_override(Some(invalid)).is_err());
+            assert_eq!(motion.policy, profile);
+            assert_eq!(motion.elapsed, 0.0);
+        }
+        motion.apply_close_torque_override(Some(0.4)).unwrap();
+        assert_eq!(motion.policy.max_close_torque_nm, Some(0.4));
+        assert_eq!(motion.policy.contact_torque_nm, Some(0.3));
+        assert!(motion.apply_close_torque_override(Some(0.5)).is_err());
+        assert_eq!(motion.policy.max_close_torque_nm, Some(0.4));
+        motion.apply_close_torque_override(Some(profile.holding_torque_nm)).unwrap();
+        assert_eq!(motion.policy.max_close_torque_nm, Some(profile.holding_torque_nm));
+        assert!(motion.policy.contact_torque_nm.unwrap() < profile.holding_torque_nm);
+
+        let mut nongrasp = build(profile.clone(), false);
+        assert!(nongrasp.apply_close_torque_override(Some(0.4)).is_err());
+        assert_eq!(nongrasp.policy, profile);
+        let uncapped = GripperPolicy { max_close_torque_nm: None, contact_torque_nm: None, ..profile.clone() };
+        let mut no_limit = build(uncapped.clone(), true);
+        assert!(no_limit.apply_close_torque_override(Some(0.4)).is_err());
+        no_limit.apply_close_torque_override(None).unwrap();
+        assert_eq!(no_limit.policy, uncapped);
+    }
+}
+
+#[test]
+fn reduced_cap_first_impact_at_squeeze_timeout_holds_measured_jaw() {
+    use armd::motion::{GripperMotion, StepCtx, StepStatus};
+
+    let jaw = -2.0;
+    for speed_limit in [None, Some(0.10)] {
+        for cap in [None, Some(0.30)] {
+            let mut motion = GripperMotion::try_with_close_speed_limit(
+                close(true), GripperPolicy::rebot_dm(), ArmConfig::rebot_dm().limits[6].clone(),
+                jaw, 0, speed_limit,
+            ).unwrap();
+            motion.apply_close_torque_override(cap).unwrap();
+            motion.timeout_s = 1.5 * DT;
+            let mut step = |command, torque| motion.step(&StepCtx {
+                dt: DT, time_scale: 1.0, measured: &[jaw], measured_velocities: &[0.0],
+                commanded: &[command], commanded_velocities: &[0.0], torques: &[torque],
+                loads: &[0.0], feedback_fresh: true, torque_feedback: true, load_feedback: false,
+                gripper_stalled: true, gripper_stall_sign: 1.0, gripper_force_capped: cap.is_some() && torque > 0.30,
+            });
+            let squeeze = step(jaw, 0.0);
+            assert_eq!(squeeze.status, StepStatus::Running);
+            assert!(squeeze.positions[0] > jaw);
+            // The supervisor has already snapped the command back on the over-cap tick.
+            let out = step(if cap.is_some() { jaw } else { squeeze.positions[0] }, 0.32);
+            assert!(matches!(out.status, StepStatus::Failed { code: "GRIPPER_TIMEOUT", .. }));
+            assert_eq!(out.velocities[0], 0.0);
+            let expected = match (cap, speed_limit) {
+                (Some(_), _) => jaw,
+                (None, None) => jaw + 0.15,
+                (None, Some(_)) => jaw + 0.004,
+            };
+            assert!((out.positions[0] - expected).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn low_cap_grasp_samples_holding_after_snap_back_and_finishes_if_unloaded() {
+    use armd::motion::{GripperMotion, StepCtx, StepStatus};
+
+    let jaw = -2.0;
+    let limit = ArmConfig::rebot_dm().limits[6].clone();
+    let lower_bound = GripperPolicy::rebot_dm().holding_torque_nm;
+    for (cap, stiffness) in [(0.30, 6.0), (0.15, 6.0), (0.30, 0.0), (lower_bound, 6.0)] {
+        let policy = GripperPolicy::rebot_dm();
+        let threshold = policy.holding_torque_nm;
+        let settle_ticks = (policy.settle_ms as f64 / (1000.0 * DT)).round() as usize;
+        let mut motion = GripperMotion::try_with_close_speed_limit(
+            close(true), policy, limit.clone(), jaw, 0, Some(0.10),
+        ).unwrap();
+        motion.apply_close_torque_override(Some(cap)).unwrap();
+        let mut step = |command, torque| motion.step(&StepCtx {
+            dt: DT, time_scale: 1.0, measured: &[jaw], measured_velocities: &[0.0],
+            commanded: &[command], commanded_velocities: &[0.0], torques: &[torque],
+            loads: &[0.0], feedback_fresh: true, torque_feedback: true, load_feedback: false,
+            gripper_stalled: true, gripper_stall_sign: 1.0, gripper_force_capped: false,
+        });
+
+        // The stalled close starts squeezing. The impact on the first wire step
+        // trips the cap, and retreating to the measured jaw unloads it completely.
+        let squeeze = step(jaw, 0.0);
+        assert!(squeeze.positions[0] > jaw);
+        let snap = step(squeeze.positions[0], 0.32);
+        assert_eq!(snap.positions[0], jaw);
+        let mut command = snap.positions[0];
+        let mut first_holding_tick = None;
+        let wait_ticks = (0.8 / DT).round() as usize;
+        for tick in 0..=wait_ticks + settle_ticks {
+            let tau = stiffness * (command - jaw);
+            assert!((0.0..=cap).contains(&tau));
+            if tau >= threshold {
+                first_holding_tick.get_or_insert(tick);
+            }
+            let out = step(command, tau);
+            command = out.positions[0];
+            if let StepStatus::Done { holding, .. } = out.status {
+                let can_hold = stiffness > 0.0 && cap > lower_bound;
+                assert_eq!(holding, Some(can_hold));
+                if cap == lower_bound {
+                    assert!(tau > 0.0 && tau < threshold, "rebuilt torque {tau}");
+                }
+                if can_hold {
+                    let first = first_holding_tick.expect("ramp rebuilt holding torque");
+                    assert!(first > settle_ticks / 2, "pre-ramp samples would dominate the median");
+                    if cap == 0.15 {
+                        assert!(tau > 0.085, "low-cap ramp stopped too early at {tau} N·m");
+                    }
+                } else {
+                    assert!(first_holding_tick.is_none());
+                }
+                let samples = tick + 1 - first_holding_tick.unwrap_or(wait_ticks);
+                assert_eq!(samples, settle_ticks, "impact must not count toward settling");
+                break;
+            }
+            assert_eq!(out.status, StepStatus::Running);
+            assert!(tick < wait_ticks + settle_ticks, "capped grasp did not finish");
+        }
+    }
+}
+
+#[test]
+fn reduced_cap_grasp_requires_a_contiguous_settle_window_after_impact() {
+    use armd::motion::{GripperMotion, StepCtx, StepStatus};
+
+    let jaw = -2.0;
+    let mut motion = GripperMotion::try_with_close_speed_limit(
+        close(true), GripperPolicy::rebot_dm(), ArmConfig::rebot_dm().limits[6].clone(),
+        jaw, 0, Some(0.10),
+    ).unwrap();
+    motion.apply_close_torque_override(Some(0.30)).unwrap();
+    assert_eq!(motion.policy.settle_ms, 300);
+    let mut command = jaw;
+    let mut step = |torque| {
+        let out = motion.step(&StepCtx {
+            dt: 0.01, time_scale: 1.0, measured: &[jaw], measured_velocities: &[0.0],
+            commanded: &[command], commanded_velocities: &[0.0], torques: &[torque],
+            loads: &[0.0], feedback_fresh: true, torque_feedback: true, load_feedback: false,
+            gripper_stalled: true, gripper_stall_sign: 1.0, gripper_force_capped: false,
+        });
+        command = out.positions[0];
+        out.status
+    };
+    assert_eq!(step(0.0), StepStatus::Running);
+    assert_eq!(step(0.32), StepStatus::Running);
+    for _ in 0..5 {
+        assert_eq!(step(0.0), StepStatus::Running);
+    }
+    // The first high tick ends recovery. The next 300 ms contain ten high and twenty low ticks.
+    for tick in 0..30 {
+        let status = step(if tick % 3 == 0 { 0.12 } else { 0.0 });
+        if tick == 29 {
+            assert!(matches!(status, StepStatus::Done { holding: Some(false), .. }), "{status:?}");
+        } else {
+            assert_eq!(status, StepStatus::Running);
+        }
+    }
+}
+
 /// CapRamp: steps keep the predicted torque at or below the hold torque for the estimated
 /// stiffness, the estimate only grows with observed steps, and the third trip on a contact
 /// ends the ramping.
