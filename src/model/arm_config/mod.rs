@@ -159,9 +159,12 @@ pub struct ArmConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tx_budget_ms: Option<u64>,
     /// Maximum consecutive control ticks with a pending CAN TX deferral before latching
-    /// `CAN_TX_STALLED`. None defaults to `ceil(45 ms / period)` (3 ticks at 50 Hz).
+    /// `CAN_TX_STALLED`. Defaults to `ceil(frame_max_age / period) + 1` (4 ticks at 50 Hz with 45 ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tx_stall_ticks: Option<u32>,
+    /// Maximum age of a queued Damiao CAN TX frame in milliseconds (45..=500, default 45).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_frame_max_age_ms: Option<u64>,
     /// Speed cap for every planned motion (actions, jog, home, park); None = no cap.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed_cap: Option<SpeedCap>,
@@ -354,6 +357,7 @@ impl Default for ArmConfig {
             control_mode: None,
             tx_budget_ms: None,
             tx_stall_ticks: None,
+            tx_frame_max_age_ms: None,
             speed_cap: None,
             jog_speed_scale_max: None,
             jog_lag: None,

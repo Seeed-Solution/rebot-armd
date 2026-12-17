@@ -555,13 +555,20 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
             }) {
                 break 'send_body Err(TxRefusal::BuildRefused);
             }
-            if deadline.is_some_and(|d| d.passed(tx_started_mark))
-                || (budgeted
-                    && !effective_bypass.bypasses_release_deadline()
-                    && (self.tick_tx.is_some_and(|p| tx_started_mark >= p.deadline)
-                        || self.tx_release_deadline.is_some_and(|cap| tx_started_mark >= cap)))
-            {
+            if deadline.is_some_and(|d| d.passed(tx_started_mark)) {
                 break 'send_body Err(TxRefusal::DeadlinePassed);
+            }
+            if budgeted
+                && !effective_bypass.bypasses_release_deadline()
+                && self.active_release_cutoff_deadline().is_some_and(|d| d.passed(tx_started_mark))
+            {
+                // Queued targets and holds can retry next tick until their own deadline.
+                // Control operations such as recovery probes use DeadlinePassed for timeouts.
+                let refusal = match kind {
+                    TxKind::Target | TxKind::MeasuredHold(_) | TxKind::RollbackHold(_) => TxRefusal::Deferred,
+                    _ => TxRefusal::DeadlinePassed,
+                };
+                break 'send_body Err(refusal);
             }
             if budgeted {
                 if !effective_bypass.bypasses_ledger() {
@@ -1066,6 +1073,9 @@ impl<C: CanTransport> DamiaoArmDriver<C> {
                 }
                 Err(TxRefusal::DeadlinePassed) => {
                     let now = self.now();
+                    if !entry_deadline.passed(now) {
+                        break;
+                    }
                     let _ = self.pending_tx.pop_front();
                     let age = now.saturating_duration_since(entry.queued_at);
                     oldest_expired = Some(oldest_expired.map_or(age, |o| o.max(age)));

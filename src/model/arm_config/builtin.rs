@@ -73,6 +73,7 @@ impl ArmConfig {
             control_mode: None,
             tx_budget_ms: Some(10),
             tx_stall_ticks: None,
+            tx_frame_max_age_ms: None,
             speed_cap: None,
             jog_speed_scale_max: None,
             jog_lag: None,
