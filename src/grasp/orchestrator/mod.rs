@@ -3,7 +3,7 @@ mod close;
 #[cfg(feature = "ibvs-mask")]
 pub(super) mod ibvs_mask;
 mod outcome;
-use outcome::GraspOutcome;
+pub(in crate::grasp) use outcome::GraspOutcome;
 pub mod gate;
 mod multiview;
 mod probes;
@@ -417,8 +417,12 @@ impl Orchestrator {
         self.update_action_if_legacy(|a| a.width_source = Some(source.into())).await;
     }
 
-    /// Dispatches suction, Phase B adaptive execution, or legacy visual-servo execution.
-    async fn run_selected(&self, planned: &PlannedGrasp) -> Result<GraspOutcome, Stop> {
+    /// Dispatches registered plugin execution, suction, Phase B adaptive execution, or legacy visual-servo execution.
+    async fn run_selected_with_plugin(
+        &self,
+        planned: &PlannedGrasp,
+        plugin: Option<&dyn super::plugin::GraspStrategyPlugin>,
+    ) -> Result<GraspOutcome, Stop> {
         self.report_multiview_evidence(planned).await;
         if let Some(gate) = planned
             .fresh_target_gate
@@ -430,9 +434,8 @@ impl Orchestrator {
                 .await
                 .map_err(crate::macro_action::arm_fail)?;
         }
-        #[cfg(feature = "ibvs-mask")]
-        if planned.request.planner == super::Planner::IbvsMask {
-            return Box::pin(ibvs_mask::execute(self, planned)).await;
+        if let Some(plugin) = plugin {
+            return plugin.execute(self, planned).await;
         }
         let result = if planned.suction {
             self.run_suction(planned).await
@@ -1163,12 +1166,54 @@ pub(in crate::grasp) async fn run(
     sup: Arc<ArmSupervisor>,
     source: Arc<dyn DetectionSource>,
     id: u64,
-    mut planned: PlannedGrasp,
+    planned: PlannedGrasp,
     stamp: crate::supervisor::AdmissionStamp,
     deadline: Instant,
 ) {
+    Box::pin(run_with_registry(
+        sup,
+        source,
+        id,
+        planned,
+        stamp,
+        deadline,
+        super::plugin::StrategyRegistry::global(),
+    ))
+    .await;
+}
+
+pub(in crate::grasp) async fn run_with_registry(
+    sup: Arc<ArmSupervisor>,
+    source: Arc<dyn DetectionSource>,
+    id: u64,
+    mut planned: PlannedGrasp,
+    stamp: crate::supervisor::AdmissionStamp,
+    deadline: Instant,
+    registry: &super::plugin::StrategyRegistry,
+) {
     use crate::rt_core::requests::actions::{FinishState, HeldUpdate};
     let setup = planned.request.setup.clone();
+    let ctx = MacroCtx {
+        sup: sup.clone(), id, stamp, deadline, phase_timeout_s: setup.phase_timeout_s, timeout_code: "GRASP_TIMEOUT",
+        timeout_message: format!("Grasp did not finish within {:.0} s", setup.timeout_s),
+    };
+    let plugin = match planned.request.planner.resolve_plugin_in(registry) {
+        Ok(plugin) => plugin,
+        Err(err) => {
+            let api = crate::api::rest::ApiError::from(err);
+            let code = api.code.unwrap_or(api.error);
+            ctx.finish(
+                FinishState::Failed,
+                Some(&code),
+                Some(api.message),
+                None,
+                None,
+                HeldUpdate::Unchanged,
+            )
+            .await;
+            return;
+        }
+    };
     // one view for the whole grasp: the plan's model, frames only of its instance, MacroCtx stops it
     let source: Arc<dyn DetectionSource> = crate::camera_orientation::bind_action(id, planned.request.view.clone(), source);
     let cam = CamModel::resolved(&planned.input.arm, &setup, &planned.input.cam, &planned.request.view);
@@ -1182,10 +1227,6 @@ pub(in crate::grasp) async fn run(
     let depth_available = mode.as_ref().is_ok_and(|m| m.depth_available);
     let generation = mode.as_ref().ok().and_then(|m| m.models.as_ref()).map(|pm| pm.generation);
     let (instance_id, vision) = mode.map_or((None, Ok(None)), |m| (m.instance_id, m.vision));
-    let ctx = MacroCtx {
-        sup: sup.clone(), id, stamp, deadline, phase_timeout_s: setup.phase_timeout_s, timeout_code: "GRASP_TIMEOUT",
-        timeout_message: format!("Grasp did not finish within {:.0} s", setup.timeout_s),
-    };
     let contact_end_m = if ctx.is_executor() {
         sup.hub()
             .prep_env()
@@ -1194,13 +1235,16 @@ pub(in crate::grasp) async fn run(
         sup.inner().read().await.config.effective_physical_contact_end_m()
     };
     let base_envelope = envelope_with_contact(planned.input.ws.as_ref(), &planned.input.cam, &cam.rec, contact_end_m);
-    #[cfg(feature = "ibvs-mask")]
-    let base_envelope = {
+    let base_envelope = if plugin
+        .as_ref()
+        .is_some_and(|p| p.policy().requires_tcp_in_envelope)
+        && !base_envelope.contains(&planned.input.tcp_offset)
+    {
         let mut points = base_envelope;
-        if planned.request.planner == super::Planner::IbvsMask && !points.contains(&planned.input.tcp_offset) {
-            points.push(planned.input.tcp_offset);
-        }
+        points.push(planned.input.tcp_offset);
         points
+    } else {
+        base_envelope
     };
     let (envelope, rigid_envelope) = if planned.suction {
         let spec = setup.suction_spec();
@@ -1245,7 +1289,7 @@ pub(in crate::grasp) async fn run(
         let hold = crate::measure_multiview::CameraHold::start(
             source.clone(), true, format!("armd-grasp-{id}"),
         ).await;
-        let result = orch.run_selected(&planned).await;
+        let result = orch.run_selected_with_plugin(&planned, plugin.as_deref()).await;
         hold.release().await;
         result
     } else { match vision {
@@ -1254,11 +1298,11 @@ pub(in crate::grasp) async fn run(
         Ok(Some(prev)) => {
             let want = VisionMode { mode: grasp_mode(&prev.mode).to_string(), enabled: true };
             if want == prev {
-                orch.run_selected(&planned).await
+                orch.run_selected_with_plugin(&planned, plugin.as_deref()).await
             } else {
                 match source.set_vision_mode(&want).await {
                     Ok(()) => {
-                        let r = orch.run_selected(&planned).await;
+                        let r = orch.run_selected_with_plugin(&planned, plugin.as_deref()).await;
                         if let Err(e) = source.set_vision_mode(&prev).await {
                             tracing::warn!("Grasp could not restore vision mode {} (enabled {}): {e}", prev.mode, prev.enabled);
                         }
@@ -1276,7 +1320,7 @@ pub(in crate::grasp) async fn run(
                 Err(e) => Err(e),
             };
             let r = match &enabled_by_us {
-                Ok(_) => orch.run_selected(&planned).await,
+                Ok(_) => orch.run_selected_with_plugin(&planned, plugin.as_deref()).await,
                 Err(e) => Err(fail("DETECTION_UNAVAILABLE", format!("Cannot read the detection state: {e}"))),
             };
             if enabled_by_us == Ok(true) {

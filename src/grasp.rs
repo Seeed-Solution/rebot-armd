@@ -35,10 +35,12 @@ pub mod multiview;
 mod orchestrator;
 mod perception;
 mod planning;
+pub(crate) mod plugin;
 mod setup;
 pub mod suction;
 mod tasks;
 
+pub(crate) use backend::backend_capabilities_filtered;
 pub use backend::{
     backend_capabilities, check_availability, parse_explicit_strategy, Planner, PlannerSource,
     ResolvedPlanner,

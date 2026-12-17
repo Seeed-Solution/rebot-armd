@@ -230,3 +230,29 @@ async fn ibvs_begin_rechecks_owner_before_installing_a_prepared_plan() {
     }
     scene.stop();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ibvs_companion_payload_and_malformed_frame_id() {
+    for owner in Owner::BOTH {
+        let sc = calibrated_scene(owner).await;
+        let src = RecordingSource::unreachable();
+        let companion_box = json!({
+            "strategy": "ibvs",
+            "label": "object",
+            "box_norm": [0.47, 0.47, 0.53, 0.53],
+        });
+        let dry = grasp::dry_run_task(&sc.sup, &src, &companion_box).await.fields();
+        assert_eq!(dry["reachable"], true, "{owner:?}: {dry:?}");
+        assert_eq!(dry["planner"], "ibvs_mask");
+        assert_eq!(src.mode_calls.load(Ordering::SeqCst), 0);
+
+        assert_refused(
+            &sc,
+            json!({"strategy": "ibvs", "point_norm": [0.5, 0.5], "frame_id": "bad"}),
+            "INVALID_COMMAND",
+            "frame_id",
+        )
+        .await;
+        sc.stop();
+    }
+}

@@ -922,9 +922,10 @@ async fn gripper_move_phase(
         .await
 }
 
-pub(super) async fn execute(
+pub(in crate::grasp) async fn execute(
     orch: &Orchestrator,
     planned: &PlannedGrasp,
+    requires_lift_settled: bool,
 ) -> Result<GraspOutcome, Stop> {
     orch.sup.require_ibvs_simulation().await.map_err(arm_fail)?;
     let s = &orch.setup;
@@ -1096,7 +1097,8 @@ pub(super) async fn execute(
                 let view = aperture::view(&frame, feature, pose)?;
                 descend(orch, planned, &policy, max_w, view, pivot, bottom).await?;
                 return Ok(GraspOutcome::new(
-                    orch.close_and_lift(planned).await?,
+                    orch.close_and_lift_with_policy(planned, requires_lift_settled)
+                        .await?,
                     label,
                     &req.setup,
                 ));

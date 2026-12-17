@@ -11,7 +11,6 @@ use super::{
     PlannedGrasp,
 };
 
-#[cfg(feature = "ibvs-mask")]
 fn require_simulation(allowed: bool) -> Result<(), ArmError> {
     if allowed {
         return Ok(());
@@ -175,7 +174,25 @@ pub fn begin_with_stamp(
     stamp: crate::supervisor::AdmissionStamp,
     supervisor: &Arc<ArmSupervisor>,
     source: Arc<dyn DetectionSource>,
+    planned: PlannedGrasp,
+) -> Result<(u64, f64), ArmError> {
+    begin_with_stamp_with_registry(
+        inner,
+        stamp,
+        supervisor,
+        source,
+        planned,
+        super::plugin::StrategyRegistry::global(),
+    )
+}
+
+pub(in crate::grasp) fn begin_with_stamp_with_registry(
+    inner: &mut SupervisorInner,
+    stamp: crate::supervisor::AdmissionStamp,
+    supervisor: &Arc<ArmSupervisor>,
+    source: Arc<dyn DetectionSource>,
     mut planned: PlannedGrasp,
+    registry: &super::plugin::StrategyRegistry,
 ) -> Result<(u64, f64), ArmError> {
     if planned.suction {
         super::check_suction_tool_io_ready(supervisor)?;
@@ -183,9 +200,13 @@ pub fn begin_with_stamp(
     use crate::rt_core::requests::actions::{
         ActionStamp, OwnerCheckCtx, DEFAULT_ACTION_DEADLINE,
     };
-    #[cfg(feature = "ibvs-mask")]
-    if planned.request.planner == super::Planner::IbvsMask {
-        require_simulation(inner.ibvs_simulation())?;
+    let plugin = planned.request.planner.resolve_plugin_in(registry)?;
+    if plugin.as_ref().is_some_and(|p| p.policy().requires_simulation) {
+        #[cfg(feature = "ibvs-mask")]
+        let allowed = inner.ibvs_simulation();
+        #[cfg(not(feature = "ibvs-mask"))]
+        let allowed = false;
+        require_simulation(allowed)?;
     }
     recheck_multiview_inner(inner, supervisor, &planned, stamp.estop_epoch, Some(stamp.lease_gen))?;
     let deadline = Instant::now() + Duration::from_secs_f64(planned.request.setup.timeout_s);
@@ -315,18 +336,45 @@ async fn begin_executor_inner(
     supervisor: &Arc<ArmSupervisor>,
     stamp: crate::supervisor::AdmissionStamp,
     source: Arc<dyn DetectionSource>,
+    planned: PlannedGrasp,
+    policy: crate::rt_core::reply_router::ExternalDestinationPolicy,
+    require_ack_commit: bool,
+    wire_tracker: Option<Arc<crate::rt_core::reply_router::WsWireAckTracker>>,
+) -> Result<((u64, f64), crate::rt_core::reply_router::AckCommitGuard), ArmError> {
+    Box::pin(begin_executor_inner_with_registry(
+        supervisor,
+        stamp,
+        source,
+        planned,
+        policy,
+        require_ack_commit,
+        wire_tracker,
+        super::plugin::StrategyRegistry::global(),
+    ))
+    .await
+}
+
+pub(in crate::grasp) async fn begin_executor_inner_with_registry(
+    supervisor: &Arc<ArmSupervisor>,
+    stamp: crate::supervisor::AdmissionStamp,
+    source: Arc<dyn DetectionSource>,
     mut planned: PlannedGrasp,
     policy: crate::rt_core::reply_router::ExternalDestinationPolicy,
     require_ack_commit: bool,
     wire_tracker: Option<Arc<crate::rt_core::reply_router::WsWireAckTracker>>,
+    registry: &super::plugin::StrategyRegistry,
 ) -> Result<((u64, f64), crate::rt_core::reply_router::AckCommitGuard), ArmError> {
     use crate::rt_core::requests::actions::{ActionStamp, DEFAULT_ACTION_DEADLINE};
     if planned.suction {
         super::check_suction_tool_io_ready(supervisor)?;
     }
-    #[cfg(feature = "ibvs-mask")]
-    if planned.request.planner == super::Planner::IbvsMask {
-        supervisor.require_ibvs_simulation().await?;
+    let plugin = planned.request.planner.resolve_plugin_in(registry)?;
+    if plugin.as_ref().is_some_and(|p| p.policy().requires_simulation) {
+        #[cfg(feature = "ibvs-mask")]
+        let allowed = supervisor.published_config().await?.ibvs_simulation;
+        #[cfg(not(feature = "ibvs-mask"))]
+        let allowed = false;
+        require_simulation(allowed)?;
     }
     recheck_multiview_executor(supervisor, &planned, &stamp)?;
     let handle = supervisor.executor_handle().ok_or_else(|| ArmError::Rejected {

@@ -296,13 +296,7 @@ impl Capabilities {
         let grasp_measure = false;
         let grasp = grasp_measure && config.gripper_policy.is_some();
         #[cfg(not(target_arch = "wasm32"))]
-        let grasp_backends = crate::grasp::backend_capabilities(config);
-        #[cfg(all(feature = "ibvs-mask", not(target_arch = "wasm32")))]
-        let grasp_backends = {
-            let mut backends = grasp_backends;
-            backends.retain(|b| b.name != crate::grasp::Planner::IbvsMask.name());
-            backends
-        };
+        let grasp_backends = crate::grasp::backend_capabilities_filtered(config, false);
         #[cfg(target_arch = "wasm32")]
         let grasp_backends = Vec::new();
         #[cfg(all(feature = "policy-runtime", not(target_arch = "wasm32")))]

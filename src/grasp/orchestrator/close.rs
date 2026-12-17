@@ -2,6 +2,14 @@ use super::*;
 
 impl Orchestrator {
     pub(super) async fn close_and_lift(&self, planned: &PlannedGrasp) -> Result<(bool, Option<f32>), Stop> {
+        self.close_and_lift_with_policy(planned, false).await
+    }
+
+    pub(super) async fn close_and_lift_with_policy(
+        &self,
+        planned: &PlannedGrasp,
+        requires_lift_settled: bool,
+    ) -> Result<(bool, Option<f32>), Stop> {
         let s = &self.setup;
         let closed = self.gripper_phase_with_torque("close", 0.8, GripperCommand::Close, planned.request.close_torque_nm).await?;
         if let Some(w) = self.held_width_m().await {
@@ -17,9 +25,11 @@ impl Orchestrator {
         let p = self.tcp_pose().await.p;
         let _lift = self.move_arm_in(GoalFrame::Tcp, "lift", lift_to(p), s.descend_speed_mps).await?;
         #[cfg(feature = "ibvs-mask")]
-        if planned.request.planner == crate::grasp::Planner::IbvsMask {
+        if requires_lift_settled {
             ibvs_mask::require_settled("lift", _lift)?;
         }
+        #[cfg(not(feature = "ibvs-mask"))]
+        let _ = (requires_lift_settled, _lift);
         if !holding {
             return Err(fail("NOT_HOLDING", format!("Jaws closed without holding the object (gap {:.2} rad)", closed.gripper_gap_rad.unwrap_or(0.0))));
         }

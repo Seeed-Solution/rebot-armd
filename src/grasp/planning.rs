@@ -7,7 +7,7 @@ use crate::kinematics::{self, Mat3, Pose, Vec3};
 use crate::motion::{self, GoalFrame, MotionError, PlanInput};
 use crate::supervisor::{ArmError, ArmSupervisor};
 
-use super::backend::{body_requests_adaptive, check_availability, parse_explicit_planner};
+use super::backend::{body_requests_adaptive, parse_explicit_planner};
 use super::{
     box_centre, camera_down_mode, camera_down_pose, check_static_task_requirements, look_down,
     refuse_calibrated_request, run_preflight, CamModel, DetectionSource, GraspSetup,
@@ -56,6 +56,7 @@ pub struct GraspRequest {
 
 mod request;
 pub use request::parse_grasp;
+pub(in crate::grasp) use request::parse_grasp_with_registry;
 
 /// Adaptive grasp preparation state captured under the owner snapshot (`strategy: "adaptive"`).
 pub struct PendingAdaptive {
@@ -379,11 +380,12 @@ fn shared_env(
     }))
 }
 
-fn prepare_from_env_parts(
+pub(in crate::grasp) fn prepare_from_env_parts(
     env: &crate::rt_core::requests::actions::ActionPrepEnv,
     commanded_positions: &[f32],
     plan_input: impl FnOnce() -> Result<PlanInput, ArmError>,
     body: &Value,
+    registry: &super::plugin::StrategyRegistry,
 ) -> Result<PendingGrasp, ArmError> {
     let req_adaptive = body_requests_adaptive(body);
     let wrap = |phase: &'static str, e: ArmError| {
@@ -430,11 +432,11 @@ fn prepare_from_env_parts(
         };
         policy.open_rad
     };
-    let mut request = parse_grasp(body, &base).map_err(|e| wrap("request", e.into()))?;
+    let mut request = parse_grasp_with_registry(body, &base, registry).map_err(|e| wrap("request", e.into()))?;
     request.view = crate::camera_orientation::bind_checked(body, env.calibration.as_ref(), Some(&request.stored_setup))?; // stored setup incl. the task's overrides (fix8 1); request overrides ride on the box generation (fix9 5)
     let adaptive = request.planner == Planner::Adaptive;
     let source = request.planner_source;
-    check_availability(&request, &env.config).map_err(|e| if adaptive { adaptive_planner_err("snapshot", source, e) } else { e })?;
+    super::backend::check_availability_in(&request, &env.config, registry).map_err(|e| if adaptive { adaptive_planner_err("snapshot", source, e) } else { e })?;
     if request.close_torque_nm.is_some() {
         let policy = env.config.gripper_policy.as_ref()
             .filter(|_| env.config.active_tool.kind == "gripper")
@@ -468,10 +470,8 @@ fn prepare_from_env_parts(
         }
         return Ok(pending);
     }
-    #[cfg(feature = "ibvs-mask")]
-    if pending.request.planner == Planner::IbvsMask {
-        super::orchestrator::ibvs_mask::check_camera(env, &pending.request)?;
-        super::orchestrator::ibvs_mask::check_generation(body, &pending.request)?;
+    if let Some(plugin) = pending.request.planner.resolve_plugin_in(registry)? {
+        plugin.prepare_check(env, body, &pending.request)?;
         return Ok(pending);
     }
     let state = shared_env(env, commanded_positions, &pending, body, adaptive);
@@ -525,6 +525,7 @@ fn prepare_from_snapshot_inner(
         &snap.commanded_positions,
         || snap.plan_input_in(GoalFrame::EndLink),
         body,
+        super::plugin::StrategyRegistry::global(),
     )?;
     pending.log_ctx.admission_request_id = Some(snap.stamp.admission.request_id);
     pending.log_ctx.connection_id = Some(snap.stamp.admission.connection_id);
@@ -550,12 +551,14 @@ fn prepare_from_read_only(
     ro: &crate::rt_core::requests::actions::ReadOnlySnapshot,
     store: &crate::measure_multiview::MultiviewEvidenceStore,
     body: &Value,
+    registry: &super::plugin::StrategyRegistry,
 ) -> Result<PendingGrasp, ArmError> {
     let mut pending = prepare_from_env_parts(
         &ro.env,
         &ro.commanded_positions,
         || ro.plan_input_in(GoalFrame::EndLink),
         body,
+        registry,
     )?;
     let adaptive = pending.request.planner == Planner::Adaptive;
     let source = pending.request.planner_source;
@@ -740,9 +743,23 @@ fn plan_suction_top_down(
 /// Outside the lock: estimate the target from the box-centre ray and plan the approach
 /// (legacy) or select & preflight the whole adaptive route (`strategy: "adaptive"`).
 pub fn plan(pending: PendingGrasp) -> Result<PlannedGrasp, ArmError> {
-    #[cfg(feature = "ibvs-mask")]
-    if pending.request.planner == Planner::IbvsMask {
-        return super::orchestrator::ibvs_mask::plan(pending);
+    plan_with_registry(pending, super::plugin::StrategyRegistry::global())
+}
+
+pub(in crate::grasp) fn plan_with_registry(
+    pending: PendingGrasp,
+    registry: &super::plugin::StrategyRegistry,
+) -> Result<PlannedGrasp, ArmError> {
+    let plugin = pending.request.planner.resolve_plugin_in(registry)?;
+    plan_with_plugin(pending, plugin)
+}
+
+pub(in crate::grasp) fn plan_with_plugin(
+    pending: PendingGrasp,
+    plugin: Option<std::sync::Arc<dyn super::plugin::GraspStrategyPlugin>>,
+) -> Result<PlannedGrasp, ArmError> {
+    if let Some(plugin) = plugin {
+        return plugin.plan(pending);
     }
     let PendingGrasp {
         input,
@@ -1094,6 +1111,15 @@ pub async fn dry_run_task_with_context(
     log_ctx: crate::grasp_select::SelectionLogContext,
 ) -> DryRun {
     let epoch0 = crate::camera_orientation::epoch();
+    let result = Box::pin(dry_run_plan(supervisor, body, log_ctx)).await;
+    Box::pin(dry_run_consume_with_source(source, result, epoch0)).await
+}
+
+pub(in crate::grasp) async fn dry_run_consume_with_source(
+    source: &dyn DetectionSource,
+    result: DryRunPlanResult,
+    epoch0: u64,
+) -> DryRun {
     let DryRunPlanResult {
         mut reachable,
         mut code,
@@ -1107,7 +1133,7 @@ pub async fn dry_run_task_with_context(
         evidence_from,
         multiview_fallback_reason,
         fresh_target_gate,
-    } = dry_run_plan(supervisor, body, log_ctx).await;
+    } = result;
 
     let mut cached_mode = None;
     let mut gate_failed = false;
@@ -1198,23 +1224,42 @@ pub async fn dry_run_task_with_context(
 /// or a lock-free [`crate::rt_core::requests::actions::ReadOnlySnapshot`] on `OWNER_EXECUTOR`,
 /// and runs off-lock in `spawn_blocking`): never starts motion or actuator output, so no
 /// `Admitted` token is required.
-struct DryRunPlanResult {
-    reachable: bool,
-    code: Option<String>,
-    message: Option<String>,
+pub(in crate::grasp) struct DryRunPlanResult {
+    pub(in crate::grasp) reachable: bool,
+    pub(in crate::grasp) code: Option<String>,
+    pub(in crate::grasp) message: Option<String>,
     /// Populated only when a task explicitly selected `planner` (omitted otherwise to keep
     /// 1.6.3 default / `strategy` dry-run replies byte-identical).
-    planner: Option<Planner>,
+    pub(in crate::grasp) planner: Option<Planner>,
     /// True when the adaptive selector chose a chord route (`SelectedRoute::Chord`), matching
     /// `planned.adaptive.is_some()` in live `preflight`.
-    selected_chord: bool,
-    task_refusal: Option<String>,
-    preflight_spec: Option<PreflightSpec>,
-    adaptive: Option<Value>,
-    admission: Option<serde_json::Map<String, Value>>,
-    evidence_from: Option<&'static str>,
-    multiview_fallback_reason: Option<String>,
-    fresh_target_gate: Option<super::multiview::FreshTargetGate>,
+    pub(in crate::grasp) selected_chord: bool,
+    pub(in crate::grasp) task_refusal: Option<String>,
+    pub(in crate::grasp) preflight_spec: Option<PreflightSpec>,
+    pub(in crate::grasp) adaptive: Option<Value>,
+    pub(in crate::grasp) admission: Option<serde_json::Map<String, Value>>,
+    pub(in crate::grasp) evidence_from: Option<&'static str>,
+    pub(in crate::grasp) multiview_fallback_reason: Option<String>,
+    pub(in crate::grasp) fresh_target_gate: Option<super::multiview::FreshTargetGate>,
+}
+
+impl DryRunPlanResult {
+    fn rejected(code: Option<String>, message: Option<String>, planner: Option<Planner>) -> Self {
+        Self {
+            reachable: false,
+            code,
+            message,
+            planner,
+            selected_chord: false,
+            task_refusal: None,
+            preflight_spec: None,
+            adaptive: None,
+            admission: None,
+            evidence_from: None,
+            multiview_fallback_reason: None,
+            fresh_target_gate: None,
+        }
+    }
 }
 
 /// The admission evidence of a legacy plan result: `jaw` on a pass, the structured refusal
@@ -1243,35 +1288,27 @@ async fn dry_run_plan(
     body: &Value,
     log_ctx: crate::grasp_select::SelectionLogContext,
 ) -> DryRunPlanResult {
-    let rejected = |e: ArmError| {
-        let api = ApiError::from(e);
-        (false, api.code.or(Some(api.error)), Some(api.message))
-    };
+    Box::pin(dry_run_plan_with_registry(supervisor, body, log_ctx, super::plugin::StrategyRegistry::global())).await
+}
+
+async fn dry_run_plan_with_registry(
+    supervisor: &Arc<ArmSupervisor>,
+    body: &Value,
+    log_ctx: crate::grasp_select::SelectionLogContext,
+    registry: &super::plugin::StrategyRegistry,
+) -> DryRunPlanResult {
+    let rejected = |e: ArmError| { let api = ApiError::from(e); (false, api.code.or(Some(api.error)), Some(api.message)) };
     // Preserve 1.6.3 validation order: validate `strategy` before body/snapshot checks.
-    if let Some(Err(e)) = body.is_object().then(|| parse_explicit_planner(body)) {
-        let e: ArmError = e.into();
-        let (reachable, code, message) = rejected(e);
-        return DryRunPlanResult {
-            reachable,
-            code,
-            message,
-            planner: None,
-            selected_chord: false,
-            task_refusal: None,
-            preflight_spec: None,
-            adaptive: None,
-            admission: None,
-            evidence_from: None,
-            multiview_fallback_reason: None,
-            fresh_target_gate: None,
-        };
+    if let Some(Err(e)) = body.is_object().then(|| super::backend::parse_explicit_planner_in(body, registry)) {
+        let (_, code, message) = rejected(e.into());
+        return DryRunPlanResult::rejected(code, message, None);
     }
     // Adaptive requests carry `legacy` directly from `select_adaptive_route`'s single shared
     // `plan_legacy_top_down` call; top_down requests run `plan(pending)` once.
     let store = supervisor.multiview_evidence();
     let pending_res: Result<PendingGrasp, ArmError> =
         match crate::rt_core::requests::actions::ReadOnlySnapshot::capture(supervisor).await {
-            Ok(ro) => prepare_from_read_only(&ro, store, body),
+            Ok(ro) => prepare_from_read_only(&ro, store, body, registry),
             Err(e) => Err(e),
         };
     let pending_res = pending_res.and_then(|p| {
@@ -1281,111 +1318,7 @@ async fn dry_run_plan(
         Ok(p)
     });
     match pending_res {
-        Ok(mut pending) => {
-            let has_mv_ref = pending.request.measurement_ref.is_some();
-            let fresh_target_gate = pending.fresh_target_gate.take();
-            let report = pending.request.planner_source == PlannerSource::Task;
-            #[cfg(feature = "ibvs-mask")]
-            let report = report || pending.request.planner == Planner::IbvsMask;
-            let planner = report.then_some(pending.request.planner);
-            let preflight_spec = Some(PreflightSpec::from_request(&pending.request));
-            let pa = pending.adaptive.take();
-            let joined = tokio::task::spawn_blocking(move || {
-                match pa {
-                    Some(pa) => {
-                        let sel = crate::grasp_select::select_adaptive_route(
-                            &pa.snapshot,
-                            &pa.gripper_policy,
-                            &pa.gripper_limit,
-                            pa.close_speed_limit,
-                            pa.has_gravity_model,
-                        );
-                        let summary = sel.summary();
-                        let summary_json = summary.to_json();
-                        summary.log_info_with_json(&summary_json, &log_ctx, None, true);
-                        (None, Some((pa.snapshot, sel, summary_json)))
-                    }
-                    None => {
-                        let legacy_mv = pending
-                            .shared
-                            .as_ref()
-                            .map(|sh| snapshot_multiview_outcome(&sh.snapshot));
-                        let legacy = plan(pending);
-                        (Some((legacy, legacy_mv)), None)
-                    }
-                }
-            }).await;
-            match joined {
-                Ok((Some((legacy, legacy_mv)), None)) => {
-                    let admission = admission_fields(&legacy);
-                    let (evidence_from, multiview_fallback_reason) = if has_mv_ref {
-                        match legacy_mv {
-                            Some((_, ef, fr)) => (Some(ef), fr),
-                            None => (Some("single_view"), None),
-                        }
-                    } else {
-                        (None, None)
-                    };
-                    let (reachable, code, message) = match legacy { Ok(_) => (true, None, None), Err(e) => rejected(e) };
-                    DryRunPlanResult {
-                        reachable, code, message, planner, selected_chord: false,
-                        task_refusal: None, preflight_spec, adaptive: None, admission,
-                        evidence_from, multiview_fallback_reason, fresh_target_gate,
-                    }
-                }
-                Ok((None, Some((snap, sel, summary_json)))) => {
-                    let selected_chord = matches!(sel.route, Some(crate::grasp_select::SelectedRoute::Chord(_)));
-                    let v = sel.to_json_with_summary_json(&snap, summary_json);
-                    let evidence_from = has_mv_ref.then(|| {
-                        if v.get("evidence_from").and_then(Value::as_str) == Some("multiview") {
-                            "multiview"
-                        } else {
-                            "single_view"
-                        }
-                    });
-                    let multiview_fallback_reason = v
-                        .get("multiview_fallback_reason")
-                        .and_then(Value::as_str)
-                        .map(str::to_string);
-                    let reachable = sel.reachable();
-                    let code = sel.selection.code;
-                    let message = sel.selection.message;
-                    DryRunPlanResult {
-                        reachable, code, message, planner, selected_chord,
-                        task_refusal: None, preflight_spec, adaptive: Some(v), admission: None,
-                        evidence_from, multiview_fallback_reason, fresh_target_gate,
-                    }
-                }
-                Ok(_) => DryRunPlanResult {
-                    reachable: false,
-                    code: Some("INTERNAL".into()),
-                    message: Some("planner returned unexpected variant".into()),
-                    planner,
-                    selected_chord: false,
-                    task_refusal: None,
-                    preflight_spec,
-                    adaptive: None,
-                    admission: None,
-                    evidence_from: None,
-                    multiview_fallback_reason: None,
-                    fresh_target_gate: None,
-                },
-                Err(e) => DryRunPlanResult {
-                    reachable: false,
-                    code: Some("INTERNAL".into()),
-                    message: Some(format!("planner task failed: {e}")),
-                    planner,
-                    selected_chord: false,
-                    task_refusal: None,
-                    preflight_spec,
-                    adaptive: None,
-                    admission: None,
-                    evidence_from: None,
-                    multiview_fallback_reason: None,
-                    fresh_target_gate: None,
-                },
-            }
-        }
+        Ok(pending) => Box::pin(dry_run_finalize_pending(pending, log_ctx, registry)).await,
         Err(e) => {
             let (failing_phase, existing_refusal, err_planner, adaptive_tag, task_refusal) = match &e {
                 ArmError::Detailed { details, .. } => {
@@ -1438,5 +1371,125 @@ async fn dry_run_plan(
                 fresh_target_gate: None,
             }
         }
+    }
+}
+
+pub(in crate::grasp) async fn dry_run_finalize_pending(
+    mut pending: PendingGrasp,
+    log_ctx: crate::grasp_select::SelectionLogContext,
+    registry: &super::plugin::StrategyRegistry,
+) -> DryRunPlanResult {
+    let rejected = |e: ArmError| { let api = ApiError::from(e); (false, api.code.or(Some(api.error)), Some(api.message)) };
+    let plugin = match pending.request.planner.resolve_plugin_in(registry) {
+        Ok(plugin) => plugin,
+        Err(e) => {
+            let (_, code, message) = rejected(e);
+            let planner = (pending.request.planner_source == PlannerSource::Task)
+                .then_some(pending.request.planner);
+            return DryRunPlanResult::rejected(code, message, planner);
+        }
+    };
+    let has_mv_ref = pending.request.measurement_ref.is_some();
+    let fresh_target_gate = pending.fresh_target_gate.take();
+    let report = pending.request.planner_source == PlannerSource::Task || plugin.is_some();
+    let planner = report.then_some(pending.request.planner);
+    let preflight_spec = Some(PreflightSpec::from_request(&pending.request));
+    let pa = pending.adaptive.take();
+    let joined = tokio::task::spawn_blocking(move || match pa {
+        Some(pa) => {
+            let sel = crate::grasp_select::select_adaptive_route(
+                &pa.snapshot,
+                &pa.gripper_policy,
+                &pa.gripper_limit,
+                pa.close_speed_limit,
+                pa.has_gravity_model,
+            );
+            let summary = sel.summary();
+            let summary_json = summary.to_json();
+            summary.log_info_with_json(&summary_json, &log_ctx, None, true);
+            (None, Some((pa.snapshot, sel, summary_json)))
+        }
+        None => {
+            let legacy_mv = pending
+                .shared
+                .as_ref()
+                .map(|sh| snapshot_multiview_outcome(&sh.snapshot));
+            let legacy = plan_with_plugin(pending, plugin);
+            (Some((legacy, legacy_mv)), None)
+        }
+    })
+    .await;
+    match joined {
+        Ok((Some((legacy, legacy_mv)), None)) => {
+            let admission = admission_fields(&legacy);
+            let (evidence_from, multiview_fallback_reason) = if has_mv_ref {
+                match legacy_mv {
+                    Some((_, ef, fr)) => (Some(ef), fr),
+                    None => (Some("single_view"), None),
+                }
+            } else {
+                (None, None)
+            };
+            let (reachable, code, message) = match legacy {
+                Ok(_) => (true, None, None),
+                Err(e) => rejected(e),
+            };
+            DryRunPlanResult {
+                reachable,
+                code,
+                message,
+                planner,
+                selected_chord: false,
+                task_refusal: None,
+                preflight_spec,
+                adaptive: None,
+                admission,
+                evidence_from,
+                multiview_fallback_reason,
+                fresh_target_gate,
+            }
+        }
+        Ok((None, Some((snap, sel, summary_json)))) => {
+            let selected_chord = matches!(sel.route, Some(crate::grasp_select::SelectedRoute::Chord(_)));
+            let v = sel.to_json_with_summary_json(&snap, summary_json);
+            let evidence_from = has_mv_ref.then(|| {
+                if v.get("evidence_from").and_then(Value::as_str) == Some("multiview") {
+                    "multiview"
+                } else {
+                    "single_view"
+                }
+            });
+            let multiview_fallback_reason = v
+                .get("multiview_fallback_reason")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let reachable = sel.reachable();
+            let code = sel.selection.code;
+            let message = sel.selection.message;
+            DryRunPlanResult {
+                reachable,
+                code,
+                message,
+                planner,
+                selected_chord,
+                task_refusal: None,
+                preflight_spec,
+                adaptive: Some(v),
+                admission: None,
+                evidence_from,
+                multiview_fallback_reason,
+                fresh_target_gate,
+            }
+        }
+        Ok(_) => DryRunPlanResult::rejected(
+            Some("INTERNAL".into()),
+            Some("planner returned unexpected variant".into()),
+            planner,
+        ),
+        Err(e) => DryRunPlanResult::rejected(
+            Some("INTERNAL".into()),
+            Some(format!("planner task failed: {e}")),
+            planner,
+        ),
     }
 }

@@ -3,6 +3,14 @@ use super::*;
 /// Body of `/api/v1/action/grasp`: `{label, box_norm, frame_id?, ts_ms?, task?, overrides?, tag?, close_torque_nm?}`.
 /// The setup is `base`, then the overrides of `task`, then `overrides`.
 pub fn parse_grasp(body: &Value, base: &GraspSetup) -> Result<GraspRequest, MotionError> {
+    parse_grasp_with_registry(body, base, super::super::plugin::StrategyRegistry::global())
+}
+
+pub(crate) fn parse_grasp_with_registry(
+    body: &Value,
+    base: &GraspSetup,
+    registry: &super::super::plugin::StrategyRegistry,
+) -> Result<GraspRequest, MotionError> {
     let bad = |m: &str| MotionError::InvalidCommand(m.to_string());
     #[cfg(feature = "ibvs-mask")]
     let point_norm = match body.get("point_norm") {
@@ -59,13 +67,24 @@ pub fn parse_grasp(body: &Value, base: &GraspSetup) -> Result<GraspRequest, Moti
         models = t.models.clone();
         task_planner = t.planner;
     }
-    let resolved = Planner::resolve(body, task.as_deref(), task_planner)?;
+    let resolved = Planner::resolve_in(body, task.as_deref(), task_planner, registry)?;
+    let plugin: Option<std::sync::Arc<dyn super::super::plugin::GraspStrategyPlugin>> =
+        match resolved.planner {
+            Planner::TopDown | Planner::Adaptive => None,
+            #[cfg(feature = "ibvs-mask")]
+            Planner::IbvsMask => Some(registry.get(resolved.planner.name()).ok_or_else(|| {
+                MotionError::Unsupported(format!(
+                    "grasp strategy {:?} is not registered",
+                    resolved.planner.name()
+                ))
+            })?),
+        };
     let mut stored_setup = Box::new(setup.clone());
     // the selected task travels with it, so its image-space overrides count as stored camera
     // calibration also when they equal the profile's values (fix10 4)
     if let Some(t) = task.as_ref().and_then(|n| base.tasks.get(n).map(|t| (n, t))) { stored_setup.tasks.insert(t.0.clone(), t.1.clone()); }
     #[cfg(feature = "ibvs-mask")]
-    if point_norm.is_some() && resolved.planner != Planner::IbvsMask {
+    if point_norm.is_some() && !plugin.as_ref().is_some_and(|p| p.policy().supports_point_norm) {
         return Err(bad("point_norm without box_norm requires ibvs_mask"));
     }
     match body.get("overrides") {
@@ -84,9 +103,15 @@ pub fn parse_grasp(body: &Value, base: &GraspSetup) -> Result<GraspRequest, Moti
         Some(v) => Some(v.as_f64().map(|n| n as f32).filter(|n| n.is_finite() && *n > 0.0)
             .ok_or_else(|| bad("close_torque_nm must be a positive finite number"))?),
     };
-    #[cfg(feature = "ibvs-mask")]
-    if resolved.planner == Planner::IbvsMask && measurement_ref.is_some() {
-        return Err(MotionError::Unsupported("ibvs_mask does not support measurement_ref".into()));
+    if measurement_ref.is_some()
+        && plugin
+            .as_ref()
+            .is_some_and(|p| !p.policy().supports_measurement_ref)
+    {
+        return Err(MotionError::Unsupported(format!(
+            "{} does not support measurement_ref",
+            resolved.planner.name()
+        )));
     }
     Ok(GraspRequest {
         #[cfg(feature = "ibvs-mask")]

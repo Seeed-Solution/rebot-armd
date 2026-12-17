@@ -1,6 +1,8 @@
 //! Grasp planner backend selection, resolution, and device availability.
 //! Planners share admission, macro-action execution and terminal publication.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -9,6 +11,7 @@ use crate::model::{ArmConfig, GraspBackendCapability};
 use crate::motion::MotionError;
 use crate::supervisor::ArmError;
 
+use super::plugin::{GraspStrategyPlugin, StrategyRegistry};
 use super::{GraspRequest, TASK_UNSUPPORTED};
 
 /// Grasp planner backend (`GraspTask.planner`).
@@ -74,6 +77,28 @@ impl Planner {
         }
     }
 
+    pub(crate) fn from_canonical_plugin(name: &str) -> Option<Self> {
+        match name {
+            #[cfg(feature = "ibvs-mask")]
+            "ibvs_mask" => Some(Self::IbvsMask),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn resolve_plugin_in(
+        self,
+        #[cfg_attr(not(feature = "ibvs-mask"), allow(unused_variables))] registry: &StrategyRegistry,
+    ) -> Result<Option<Arc<dyn GraspStrategyPlugin>>, ArmError> {
+        match self {
+            Self::TopDown | Self::Adaptive => Ok(None),
+            #[cfg(feature = "ibvs-mask")]
+            Self::IbvsMask => registry.get(self.name()).map(Some).ok_or_else(|| {
+                MotionError::Unsupported(format!("grasp strategy {:?} is not registered", self.name()))
+                    .into()
+            }),
+        }
+    }
+
     /// Resolve the planner once from the request body's compatibility alias `strategy`
     /// (`"legacy"` | `"adaptive"`) and the optional task's explicit `planner`.
     ///
@@ -88,7 +113,16 @@ impl Planner {
         task_name: Option<&str>,
         task_planner: Option<Planner>,
     ) -> Result<ResolvedPlanner, MotionError> {
-        let req_strategy = parse_explicit_planner(body)?;
+        Self::resolve_in(body, task_name, task_planner, StrategyRegistry::global())
+    }
+
+    pub(crate) fn resolve_in(
+        body: &Value,
+        task_name: Option<&str>,
+        task_planner: Option<Planner>,
+        registry: &StrategyRegistry,
+    ) -> Result<ResolvedPlanner, MotionError> {
+        let req_strategy = parse_explicit_planner_in(body, registry)?;
         match (task_planner, req_strategy) {
             (Some(tp), Some(rp)) => {
                 if tp != rp {
@@ -118,6 +152,14 @@ impl Planner {
     /// Static profile availability of this planner (`Ok(())` or the human-readable reason it is
     /// unavailable on `config`).
     pub fn availability(self, config: &ArmConfig) -> Result<(), String> {
+        self.availability_in(config, StrategyRegistry::global())
+    }
+
+    pub(crate) fn availability_in(
+        self,
+        config: &ArmConfig,
+        #[cfg_attr(not(feature = "ibvs-mask"), allow(unused_variables))] registry: &StrategyRegistry,
+    ) -> Result<(), String> {
         let is_suction = config.active_tool.kind == "suction";
         let jaw_grasp = grasp_supported(config);
         let suction_grasp = is_suction
@@ -126,7 +168,10 @@ impl Planner {
             && config.grasp.is_some();
         match self {
             #[cfg(feature = "ibvs-mask")]
-            Self::IbvsMask => super::orchestrator::ibvs_mask::availability(config),
+            Self::IbvsMask => match registry.get(self.name()) {
+                Some(plugin) => plugin.availability(config),
+                None => Err(format!("grasp strategy {:?} is not registered", self.name())),
+            },
             Self::TopDown => {
                 if jaw_grasp || suction_grasp {
                     Ok(())
@@ -169,9 +214,19 @@ pub fn parse_explicit_strategy(body: &Value) -> Result<Option<Strategy>, MotionE
 }
 
 pub(super) fn parse_explicit_planner(body: &Value) -> Result<Option<Planner>, MotionError> {
-    #[cfg(feature = "ibvs-mask")]
-    if body.get("strategy").and_then(Value::as_str).and_then(Planner::from_name) == Some(Planner::IbvsMask) {
-        return Ok(Some(Planner::IbvsMask));
+    parse_explicit_planner_in(body, StrategyRegistry::global())
+}
+
+pub(crate) fn parse_explicit_planner_in(
+    body: &Value,
+    registry: &StrategyRegistry,
+) -> Result<Option<Planner>, MotionError> {
+    if let Some(s) = body.get("strategy").and_then(Value::as_str) {
+        if let Some(canonical) = registry.resolve_name(s) {
+            if let Some(planner) = Planner::from_canonical_plugin(canonical) {
+                return Ok(Some(planner));
+            }
+        }
     }
     parse_explicit_strategy(body).map(|strategy| strategy.map(Planner::from_strategy))
 }
@@ -184,28 +239,61 @@ pub(super) fn body_requests_adaptive(body: &Value) -> bool {
 
 /// Compiled-in grasp backend capabilities for `config` (`capabilities.grasp_backends`).
 pub fn backend_capabilities(config: &ArmConfig) -> Vec<GraspBackendCapability> {
-    Planner::ALL
+    backend_capabilities_filtered(config, true)
+}
+
+pub(crate) fn backend_capabilities_filtered(
+    config: &ArmConfig,
+    include_sim: bool,
+) -> Vec<GraspBackendCapability> {
+    backend_capabilities_in(config, include_sim, StrategyRegistry::global())
+}
+
+pub(crate) fn backend_capabilities_in(
+    config: &ArmConfig,
+    include_sim: bool,
+    registry: &StrategyRegistry,
+) -> Vec<GraspBackendCapability> {
+    let mut caps: Vec<GraspBackendCapability> = [Planner::TopDown, Planner::Adaptive]
         .into_iter()
-        .map(|p| match p.availability(config) {
-            Ok(()) => GraspBackendCapability {
-                name: p.name().to_string(),
-                available: true,
-                reason: None,
-            },
-            Err(why) => GraspBackendCapability {
-                name: p.name().to_string(),
-                available: false,
-                reason: Some(why),
-            },
-        })
-        .collect()
+        .map(|p| capability_entry(p.name(), p.availability_in(config, registry)))
+        .collect();
+    for plugin in registry.list() {
+        if include_sim || !plugin.policy().requires_simulation {
+            caps.push(capability_entry(plugin.name(), plugin.availability(config)));
+        }
+    }
+    caps
+}
+
+fn capability_entry(name: &str, availability: Result<(), String>) -> GraspBackendCapability {
+    match availability {
+        Ok(()) => GraspBackendCapability {
+            name: name.to_string(),
+            available: true,
+            reason: None,
+        },
+        Err(why) => GraspBackendCapability {
+            name: name.to_string(),
+            available: false,
+            reason: Some(why),
+        },
+    }
 }
 
 /// Verify that `request.planner` is supported on `config`, mapping a task-sourced unavailability
 /// to `TASK_UNSUPPORTED` (with task, planner, and remedy) and a `strategy`-sourced one to the
 /// existing `UNSUPPORTED` error.
 pub fn check_availability(request: &GraspRequest, config: &ArmConfig) -> Result<(), ArmError> {
-    let Err(why) = request.planner.availability(config) else {
+    check_availability_in(request, config, StrategyRegistry::global())
+}
+
+pub(crate) fn check_availability_in(
+    request: &GraspRequest,
+    config: &ArmConfig,
+    registry: &StrategyRegistry,
+) -> Result<(), ArmError> {
+    let Err(why) = request.planner.availability_in(config, registry) else {
         return Ok(());
     };
     if request.planner_source == PlannerSource::Task {
