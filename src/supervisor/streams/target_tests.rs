@@ -106,6 +106,59 @@ impl Rig {
 fn close(a: Option<f32>, b: f32) -> bool { a.is_some_and(|a| (a - b).abs() < 1e-6) }
 
 #[test]
+fn only_accepted_servo_frames_refresh_both_lease_clocks() {
+    for rt in [false, true] {
+        let mut r = rig();
+        let epoch = r.epoch();
+        let target = r.pose(0.001);
+        let core = &mut r.fx.core;
+        let before = std::time::Instant::now() - Duration::from_secs(1);
+        core.active_lease.as_mut().unwrap().acquired_at = before;
+        core.last_heartbeat = before;
+
+        for positions in [&[][..], target.as_slice()] {
+            let stamp = core.current_admission_stamp();
+            let admitted = core.check_admission(stamp).unwrap();
+            let accepted = if rt {
+                SupervisorInner::servo_slice_rt(admitted, positions, epoch, 0, 0, 0, r.gen,
+                    std::time::Instant::now() + SERVO_TARGET_TTL).is_ok()
+            } else {
+                SupervisorInner::servo_slice(admitted, positions, epoch).is_ok()
+            };
+            let lease = core.active_lease.as_ref().unwrap();
+            assert_eq!(accepted, !positions.is_empty());
+            assert_eq!(lease.acquired_at, core.last_heartbeat);
+            if accepted {
+                assert!(core.servo_stream_active);
+                assert!(lease.acquired_at > before);
+                assert_eq!(lease.last_valid_motion_instant, Some(lease.acquired_at));
+                assert_eq!(core.active_lease_gen_at(before + core.lease_timeout), r.gen);
+            } else {
+                assert_eq!(lease.acquired_at, before);
+                assert_eq!(lease.last_valid_motion_instant, None);
+            }
+        }
+    }
+}
+
+#[test]
+fn touching_an_expired_or_fenced_lease_preserves_both_clocks() {
+    let mut r = rig();
+    let core = &mut r.fx.core;
+    let acquired = core.active_lease.as_ref().unwrap().acquired_at;
+    let heartbeat = core.last_heartbeat;
+    let expiry = acquired + core.lease_timeout;
+    assert!(core.touch_active_lease_at(expiry).is_none());
+    assert_eq!(core.active_lease.as_ref().unwrap().acquired_at, acquired);
+    assert_eq!(core.last_heartbeat, heartbeat);
+
+    core.atomic_fenced_lease_gen.store(r.gen, std::sync::atomic::Ordering::SeqCst);
+    assert!(core.touch_active_lease_at(acquired + Duration::from_millis(1)).is_none());
+    assert_eq!(core.active_lease.as_ref().unwrap().acquired_at, acquired);
+    assert_eq!(core.last_heartbeat, heartbeat);
+}
+
+#[test]
 fn a_servo_burst_coalesces_to_the_newest_frame_and_is_applied_once() {
     let mut r = rig();
     let q0 = r.fx.core.commanded_positions[0];

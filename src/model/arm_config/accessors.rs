@@ -1,19 +1,26 @@
 use super::*;
 
 impl ArmConfig {
-    /// Minimum (and default) consecutive deferred control ticks before latching `CAN_TX_STALLED`:
-    /// `ceil(frame_max_age / period) + 1` with `frame_max_age = 45 ms` (`DAMIAO_TX_FRAME_MAX_AGE`),
-    /// ensuring a single deferral never latches before a queued frame can reach 45 ms age
-    /// (e.g. 2 at 10 Hz, 3 at 25 Hz, 4 at 50 Hz, 6 at 100 Hz).
+    /// Maximum age of a queued Damiao CAN TX frame in milliseconds. Defaults to 45 ms.
+    pub fn resolved_tx_frame_max_age_ms(&self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        let default_ms = crate::driver::DAMIAO_TX_FRAME_MAX_AGE.as_millis() as u64;
+        #[cfg(target_arch = "wasm32")]
+        let default_ms = 45;
+        self.tx_frame_max_age_ms.unwrap_or(default_ms)
+    }
+
+    /// Minimum consecutive deferred control ticks before latching `CAN_TX_STALLED`,
+    /// computed as `ceil(frame_max_age / period) + 1`.
     pub fn min_tx_stall_ticks(&self) -> u32 {
         let hz = u64::from(self.control_frequency_hz.max(1));
-        let ceil_age_ticks = (45u64.saturating_mul(hz).saturating_add(999)) / 1000;
+        let ceil_age_ticks = self.resolved_tx_frame_max_age_ms().saturating_mul(hz).div_ceil(1000);
         (ceil_age_ticks + 1) as u32
     }
 
     /// Consecutive ticks with a pending CAN TX deferral before latching `CAN_TX_STALLED`.
-    /// Defaults to [`Self::min_tx_stall_ticks`] (`ceil(45 ms / period) + 1`: 4 ticks at 50 Hz,
-    /// 2 ticks at 10 Hz). Values below the minimum are rejected by [`Self::validate`] and clamped
+    /// Defaults to [`Self::min_tx_stall_ticks`] (4 ticks at 50 Hz with the default frame age).
+    /// Values below the minimum are rejected by [`Self::validate`] and clamped
     /// at runtime as defense-in-depth.
     pub fn resolved_tx_stall_ticks(&self) -> u32 {
         let min_ticks = self.min_tx_stall_ticks();
@@ -42,12 +49,12 @@ impl ArmConfig {
             )
     }
 
-    /// Damiao per-tick CAN TX budget derived from this profile (`tx_budget_ms` overrides
-    /// `DAMIAO_TX_MAX_DURATION`; `max_frames = 16`, `frame_max_age = 45 ms`).
+    /// Damiao per-tick CAN TX budget with the profile's start cutoff and frame age limit.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn damiao_tx_budget(&self) -> crate::driver::TxBudget {
         crate::driver::TxBudget {
             max_duration: std::time::Duration::from_millis(self.resolved_tx_budget_ms()),
+            frame_max_age: std::time::Duration::from_millis(self.resolved_tx_frame_max_age_ms()),
             ..crate::driver::TxBudget::default()
         }
     }

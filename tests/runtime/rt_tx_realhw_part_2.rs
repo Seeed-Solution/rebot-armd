@@ -39,6 +39,11 @@ fn profile_tx_budget_and_stall_ticks_validation() {
     cfg.tx_budget_ms = Some(45);
     assert!(cfg.validate().is_ok());
     assert_eq!(cfg.damiao_tx_budget().max_duration, ms(45));
+    cfg.tx_frame_max_age_ms = Some(48);
+    cfg.tx_budget_ms = Some(48);
+    cfg.validate().unwrap();
+    cfg.tx_budget_ms = Some(49);
+    assert!(cfg.validate().is_err());
 
     let mut cfg2 = ArmConfig::rebot_dm();
     for bad in [0, 1, 2, 3] {
@@ -89,6 +94,27 @@ fn profile_tx_budget_and_stall_ticks_validation() {
     );
     cfg2.tx_stall_ticks = Some(2);
     assert!(cfg2.validate().is_ok());
+}
+
+#[test]
+fn profile_tx_frame_max_age() {
+    let mut cfg = ArmConfig::rebot_dm();
+    assert_eq!(cfg.control_frequency_hz, 50);
+    assert_eq!(cfg.tx_frame_max_age_ms, None);
+    assert_eq!(cfg.damiao_tx_budget().frame_max_age, ms(45));
+    assert_eq!(cfg.min_tx_stall_ticks(), 4);
+
+    cfg.control_frequency_hz = 40;
+    cfg.tx_frame_max_age_ms = Some(120);
+    cfg.validate().unwrap();
+    assert_eq!(cfg.damiao_tx_budget().frame_max_age, ms(120));
+    assert_eq!(cfg.min_tx_stall_ticks(), 6);
+
+    for age_ms in [44, 501] {
+        cfg.tx_frame_max_age_ms = Some(age_ms);
+        let err = cfg.validate().unwrap_err();
+        assert!(err.contains("tx_frame_max_age_ms"), "{err}");
+    }
 }
 
 /// B3 + TX-realhw integration: `FaultKind::CanTxStalled` latched via `SafetyManager::latch`
@@ -446,6 +472,141 @@ fn dual_owner_can_tx_stalled_clear_requires_tx_probe_and_post_probe_feedback() {
     }
 }
 
+#[test]
+fn dual_owner_clear_fault_probe_survives_idle_stopped_ticks() {
+    let clear_fault = |rig: &mut DualRig| {
+        let deadline = rig.clock.now() + ms(200);
+        match &mut rig.owner {
+            RigOwner::Executor { fx, .. } => fx.core.clear_fault_executor(deadline),
+            RigOwner::Legacy(inner) => inner.clear_fault(),
+        }
+    };
+    let probe_confirmed = |rig: &DualRig| {
+        rig.inner().driver.as_ref().unwrap().read().unwrap().tx().tx_probe_confirmed()
+    };
+
+    for owner in [Owner::Executor, Owner::Legacy] {
+        for enobufs in [false, true] {
+            let mut rig = DualRig::new(owner, base_cfg(), None);
+            rig.bus.with(|s| s.immediate_replies = true);
+            rig.inner_mut().disable_torque().unwrap();
+            for _ in 0..12 {
+                if !rig.inner().disable_pending {
+                    break;
+                }
+                rig.step();
+            }
+            assert!(!rig.inner().disable_pending, "{owner:?}: torque disable must be confirmed");
+            let stopped = rig.inner().safety.stopped_flag();
+            rig.inner_mut().driver.as_mut().unwrap().write().unwrap().set_abort_flag(stopped);
+            rig.inner_mut().safety.trigger_fault_coded(FaultCode::CanTxStalled, FaultReason::CanTxStalled);
+
+            // The immediate reply is drained at the probe's post-write boundary.
+            let err = clear_fault(&mut rig).unwrap_err();
+            assert!(err.to_string().contains("CAN TX probe sent"), "{owner:?}: {err}");
+            assert!(!probe_confirmed(&rig));
+
+            // Only the round-robin status polls supply feedback during the cockpit's 260 ms wait.
+            rig.bus.clear_log();
+            for _ in 0..13 {
+                rig.step_dt(DT, false);
+            }
+            let frames = rig.bus.tx_log();
+            assert!(frames.iter().all(|f| f.id == 0x7FF && f.data[2] == 0xCC), "{owner:?}: {frames:?}");
+            for motor in 1..=7 {
+                assert!(frames.iter().any(|f| f.data[0] == motor), "{owner:?}: missing refresh for motor {motor}");
+            }
+            assert!(probe_confirmed(&rig), "{owner:?}: refresh feedback must confirm the original probe");
+
+            if enobufs {
+                rig.bus.with(|s| s.tx_enobufs = true);
+                rig.step_dt(DT, false);
+                assert!(!probe_confirmed(&rig), "{owner:?}: ENOBUFS must invalidate the confirmed probe");
+                let err = clear_fault(&mut rig).unwrap_err();
+                assert!(err.to_string().contains("ENOBUFS"), "{owner:?}: {err}");
+                assert_eq!(rig.inner().safety.fault_code(), Some(FaultCode::CanTxStalled));
+            } else {
+                assert_eq!(clear_fault(&mut rig).unwrap(), SafetyState::Idle, "{owner:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn dual_owner_clear_fault_probe_survives_torqued_hold_ticks() {
+    use armd::driver::EnableState;
+    use armd::safety::ClearRefusal;
+    use armd::transport::CanFrame;
+
+    let is_j1_probe = |f: &CanFrame| f.id == 0x7FF && f.data[..3] == [1, 0, 0xCC];
+    let clear_fault = |rig: &mut DualRig| {
+        let deadline = rig.clock.now() + ms(200);
+        match &mut rig.owner {
+            RigOwner::Legacy(inner) => inner.clear_fault(),
+            RigOwner::Executor { fx, .. } => fx.core.clear_fault_executor(deadline),
+        }
+    };
+    let assert_torqued = |rig: &DualRig| {
+        assert!(rig.inner().is_torqued);
+        let drv = rig.inner().driver.as_ref().unwrap().read().unwrap();
+        assert_eq!(drv.enable_state(), EnableState::Enabled);
+    };
+    let probe_confirmed = |rig: &DualRig| {
+        rig.inner().driver.as_ref().unwrap().read().unwrap().tx().tx_probe_confirmed()
+    };
+
+    for owner in [Owner::Legacy, Owner::Executor] {
+        for hold_enobufs in [false, true] {
+            let mut rig = DualRig::new(owner, base_cfg(), None);
+            let stopped = rig.inner().safety.stopped_flag();
+            rig.inner_mut().driver.as_mut().unwrap().write().unwrap().set_abort_flag(stopped);
+            rig.bus.with(|s| {
+                s.immediate_replies = true;
+                s.tx_enobufs = true;
+            });
+            for _ in 0..rig.inner().config.resolved_tx_stall_ticks() {
+                rig.step();
+            }
+            assert_eq!(rig.inner().safety.fault_code(), Some(FaultCode::CanTxStalled), "{owner:?}");
+            assert_torqued(&rig);
+
+            rig.bus.with(|s| s.tx_enobufs = false);
+            rig.step();
+            rig.bus.clear_log();
+            let need_feedback = Err(ClearRefusal::TxProbeFeedbackRequired.into_safety_error());
+            assert_eq!(clear_fault(&mut rig), need_feedback, "{owner:?}");
+            assert!(rig.bus.tx_log().iter().any(is_j1_probe), "{owner:?}: missing J1 probe");
+            assert!(!probe_confirmed(&rig));
+
+            // Let the hold frames themselves elicit fresh feedback after the probe's RX boundary.
+            for _ in 0..3 {
+                rig.bus.clear_log();
+                rig.step_dt(DT, false);
+                assert!(rig.bus.tx_log().iter().any(|f| f.id == 0x101), "{owner:?}: missing J1 hold");
+                assert_torqued(&rig);
+            }
+            assert!(probe_confirmed(&rig), "{owner:?}: J1 feedback must confirm the original probe");
+
+            if hold_enobufs {
+                // Fail only the J1 hold write so a status poll cannot invalidate the probe first.
+                rig.bus.with(|s| s.backpressure_tx_ids.push(0x101));
+                rig.step_dt(DT, false);
+                assert!(!probe_confirmed(&rig));
+                rig.bus.with(|s| s.backpressure_tx_ids.clear());
+                rig.step_dt(DT, false);
+                // Even with the queue drained and feedback fresh, a new probe must be sent.
+                rig.bus.clear_log();
+                assert_eq!(clear_fault(&mut rig), need_feedback, "{owner:?}");
+                assert!(rig.bus.tx_log().iter().any(is_j1_probe), "{owner:?}: missing replacement probe");
+                assert_eq!(rig.inner().safety.fault_code(), Some(FaultCode::CanTxStalled));
+            } else {
+                assert_eq!(clear_fault(&mut rig), Ok(SafetyState::Idle), "{owner:?}");
+            }
+            assert_torqued(&rig);
+        }
+    }
+}
+
 /// Round-2 Item 3:
 /// At 10 Hz (period = 100 ms), `min_tx_stall_ticks() == default == ceil(45/100) + 1 = 2`:
 /// - `tx_stall_ticks = 1` is rejected at profile load (`validate()`).
@@ -548,6 +709,83 @@ fn dual_owner_10hz_single_deferral_does_not_latch_sustained_does() {
             "{owner:?}: expected '2 consecutive ticks' in stall message, got: {msg}"
         );
     }
+}
+
+#[test]
+fn fresh_targets_defer_when_cutoff_is_reached_at_final_tx_gate() {
+    let clock = MockClock::new();
+    let limits = dm_limits();
+    let bus = FakeBus::with_clock(&limits, clock.clone());
+    bus.with(|s| {
+        s.immediate_replies = true;
+        s.push_all_feedback();
+    });
+    let pause_ms = Arc::new(AtomicU64::new(0));
+    let hook_pause = pause_ms.clone();
+    let hook_clock = clock.clone();
+    let mut drv = DamiaoArmDriver::new_without_timeout_check(bus.clone(), (1..=7).collect())
+        .with_joint_limits(limits)
+        .unwrap()
+        .with_tx_budget(TxBudget {
+            max_frames: DAMIAO_TX_MAX_FRAMES,
+            max_duration: ms(12),
+            frame_max_age: ms(160),
+        })
+        .with_before_final_tx_gate_hook(Arc::new(move |frame| {
+            if frame.id == 0x101 {
+                hook_clock.advance(ms(hook_pause.swap(0, Ordering::SeqCst)));
+            }
+        }));
+    drv.read_joint_states().unwrap();
+    drv.check_mapping_ranges();
+    drv.set_torque(true).unwrap();
+
+    let targets = vec![JointTarget::position(0.0); 7];
+    // Hit the tick budget alone, then the earlier release cutoff alone.
+    for (release_cap, pause) in [(None, 12), (Some(ms(9)), 9)] {
+        let start = clock.now();
+        drv.begin_tx_tick();
+        drv.set_tx_release_deadline(release_cap.map(|cap| start + cap));
+        bus.clear_log();
+        reset_tx_metrics();
+        pause_ms.store(pause, Ordering::SeqCst);
+        assert_eq!(
+            drv.write_joint_targets_bounded(&targets).unwrap(),
+            TxBatchOutcome::Deferred { pending: 7 }
+        );
+        assert_eq!(drv.pending_tx_len(), 7);
+        assert_eq!(drv.oldest_pending_tx_age(), Some(ms(pause)));
+        assert_eq!(take_tx_metrics().dropped_stale, 0);
+        assert!(bus.tx_log().is_empty());
+
+        clock.advance(start + ms(20) - clock.now());
+        drv.set_tx_release_deadline(None);
+        drv.begin_tx_tick();
+        assert_eq!(drv.drain_pending_tx().unwrap(), TxBatchOutcome::Complete);
+        assert_eq!(drv.pending_tx_len(), 0);
+        assert_eq!(drv.last_target_tx_sent_mask(), 0x7f);
+    }
+
+    // Exercise the supervisor's stall decision with the same pre-transmit preemption.
+    let mut inner = SupervisorInner::new(base_cfg()).with_driver(Box::new(drv));
+    inner.lease_enabled = false;
+    inner.tick(DT);
+    let admitted = inner.check_admission(inner.current_admission_stamp()).unwrap();
+    SupervisorInner::enable_torque(admitted).unwrap();
+    bus.with(|s| s.push_all_feedback());
+    let start = clock.now();
+    pause_ms.store(12, Ordering::SeqCst);
+    inner.tick_with_release_deadline(DT, start, start + ms(20));
+    assert_eq!(pause_ms.load(Ordering::SeqCst), 0, "first target must reach the final TX gate");
+    assert_eq!(inner.driver.as_ref().unwrap().read().unwrap().tx().pending_motion_tx_len(), 7);
+    assert!(inner.safety.state().is_operational(), "{:?}", inner.safety.fault());
+
+    clock.advance(start + ms(20) - clock.now());
+    bus.with(|s| s.push_all_feedback());
+    let next = clock.now();
+    inner.tick_with_release_deadline(DT, next, next + ms(20));
+    assert_eq!(inner.driver.as_ref().unwrap().read().unwrap().tx().pending_motion_tx_len(), 0);
+    assert!(inner.safety.state().is_operational(), "{:?}", inner.safety.fault());
 }
 
 /// Round-3 Item 1:

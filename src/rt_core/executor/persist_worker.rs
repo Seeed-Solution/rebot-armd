@@ -245,7 +245,8 @@ pub(super) fn start_persist_worker(
                 let wd_gen = snap.rt.watchdog_park_pending_gen;
                 if wd_gen != 0 {
                     let key = (wd_gen, snap.rt.watchdog_park_pending_attempt);
-                    if last_sent_watchdog_park != Some(key) {
+                    if last_sent_watchdog_park != Some(key) && !watchdog_plan_tx.is_full() {
+                        tracing::warn!("Watchdog: lease expired while torqued, planning automatic park (gen={}, attempt={})", key.0, key.1);
                         let plan = match hub_watch.motion_config().and_then(|cfg| {
                             super::requests::motion::MotionPlanSnapshot::from_published(&snap, cfg)
                         }) {
@@ -262,6 +263,9 @@ pub(super) fn start_persist_worker(
                             },
                             None => Err(crate::safety::BoundedText::new("watchdog park snapshot or motion config unavailable")),
                         };
+                        if let Err(ref reason) = plan {
+                            tracing::warn!("Watchdog park plan failed (gen={}): {}", key.0, reason.as_str());
+                        }
                         if watchdog_plan_tx.push(WatchdogParkPlan { generation: key.0, attempt: key.1, plan }).is_ok() {
                             last_sent_watchdog_park = Some(key);
                         }
